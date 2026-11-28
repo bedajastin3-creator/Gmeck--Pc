@@ -411,6 +411,12 @@ export const Sidebar: React.FC = () => {
           icon: ClipboardList,
           iconColor: 'text-cyan-400',
         },
+        {
+          id: 'INVENTORY_AUDIT',
+          label: 'Inventory Audit',
+          icon: History,
+          iconColor: 'text-amber-400',
+        },
       ],
     },
     {

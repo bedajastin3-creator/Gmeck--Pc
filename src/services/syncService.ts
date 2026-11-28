@@ -44,6 +44,7 @@ const OP_ORDER: Record<string, number> = {
   UPSERT_STOCK_TRANSFER: 4,
 
   // Tier 5 — sales & downstream
+  RECORD_MOVEMENT: 5,
   CREATE_PURCHASE_RETURN: 5,
   CREATE_SALE: 5,
   UPDATE_SALE: 5,

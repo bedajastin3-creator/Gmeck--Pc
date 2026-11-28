@@ -182,35 +182,48 @@ export class SalesService {
       items: saleItems,
     };
 
-    const updatedProducts = products.map(prod => {
-      const soldItem = saleItems.find(si => si.productId === prod.id && prod.shopId === params.shopId);
-      if (soldItem) {
-        return {
-          ...prod,
-          currentStock: prod.currentStock - soldItem.quantity,
-          updatedAt: nowTimestamp,
-        };
+    const runningStock = new Map<string, number>();
+    products.forEach(p => {
+      if (p.shopId === params.shopId) {
+        runningStock.set(p.id, Number(p.currentStock || 0));
       }
-      return prod;
     });
+
     const newMovements = saleItems.map(item => {
-      const prod = products.find(p => p.id === item.productId)!;
+      const prevQty = runningStock.get(item.productId) ?? Number(products.find(p => p.id === item.productId)?.currentStock || 0);
+      const nextQty = Number((prevQty - item.quantity).toFixed(4));
+      runningStock.set(item.productId, nextQty);
       return {
-        id: generateUUID(),
+        id: `sale-mov-${saleId}-${item.id}`,
         shopId: params.shopId,
         shopName: shop.name,
         productId: item.productId,
         productName: item.productName,
-        previousQty: prod.currentStock,
+        previousQty: prevQty,
         changeQty: -item.quantity,
-        newQty: prod.currentStock - item.quantity,
+        newQty: nextQty,
         type: 'SALE' as const,
         reason: `Sale ${receiptNumber} (${currentUser.name}) [${shop.name}]`,
+        costValue: Number((item.quantity * item.purchasePrice).toFixed(2)),
         referenceId: saleId,
         userId: currentUser.id,
         userName: currentUser.name,
         createdAt: txTimestamp,
       };
+    });
+
+    const updatedProducts = products.map(prod => {
+      if (prod.shopId === params.shopId && runningStock.has(prod.id)) {
+        const finalStock = runningStock.get(prod.id)!;
+        if (finalStock !== prod.currentStock) {
+          return {
+            ...prod,
+            currentStock: finalStock,
+            updatedAt: nowTimestamp,
+          };
+        }
+      }
+      return prod;
     });
 
     const commit = await SyncService.commitOperation({
@@ -290,24 +303,26 @@ export class SalesService {
       return { success: false, error: 'Sale has already been voided.' };
     }
 
+    const voidedAt = new Date().toISOString();
     const nextProducts = [...db.getProducts()];
     const returnMovements = [];
 
-    for (const item of targetSale.items) {
+    for (let idx = 0; idx < targetSale.items.length; idx++) {
+      const item = targetSale.items[idx];
       const prodIndex = nextProducts.findIndex(p => p.id === item.productId && p.shopId === targetSale.shopId);
       if (prodIndex !== -1) {
         const prod = nextProducts[prodIndex];
-        const prevQty = prod.currentStock;
-        const newQty = prevQty + item.quantity;
+        const prevQty = Number(prod.currentStock || 0);
+        const newQty = Number((prevQty + item.quantity).toFixed(4));
 
         nextProducts[prodIndex] = {
           ...prod,
           currentStock: newQty,
-          updatedAt: new Date().toISOString(),
+          updatedAt: voidedAt,
         };
 
         returnMovements.push({
-          id: generateUUID(),
+          id: `void-mov-${saleId}-${item.productId}-${idx}`,
           shopId: targetSale.shopId,
           shopName: targetSale.shopName,
           productId: prod.id,
@@ -317,10 +332,11 @@ export class SalesService {
           newQty,
           type: 'VOID_RETURN' as const,
           reason: `Restocked from voided sale ${targetSale.receiptNumber}: ${voidReason.trim()}`,
+          costValue: Number((item.quantity * (item.purchasePrice || prod.purchasePrice || 0)).toFixed(2)),
           referenceId: saleId,
           userId: currentUser.id,
           userName: currentUser.name,
-          createdAt: new Date().toISOString(),
+          createdAt: voidedAt,
         });
       }
     }
@@ -329,7 +345,13 @@ export class SalesService {
       operation: 'VOID_SALE',
       entityType: 'SALE',
       entityId: saleId,
-      payload: { saleId, voidReason, voidedBy: currentUser.name },
+      payload: {
+        saleId,
+        voidReason,
+        voidedBy: currentUser.name,
+        voidedByUserId: currentUser.id,
+        voidedAt,
+      },
     });
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
@@ -520,35 +542,67 @@ export class SalesService {
   ) {
     const products = db.getProducts();
     const sales = db.getSales();
+    const nowIso = new Date().toISOString();
 
-    const updatedProducts = [...products];
+    const oldQtyByProd = new Map<string, number>();
+    const newQtyByProd = new Map<string, number>();
+    const costByProd = new Map<string, number>();
+
     for (const oldItem of sale.items) {
-      const prodIndex = updatedProducts.findIndex(p => p.id === oldItem.productId);
-      if (prodIndex !== -1) {
-        updatedProducts[prodIndex] = {
-          ...updatedProducts[prodIndex],
-          currentStock: updatedProducts[prodIndex].currentStock + oldItem.quantity,
-          updatedAt: new Date().toISOString(),
-        };
-      }
+      oldQtyByProd.set(oldItem.productId, (oldQtyByProd.get(oldItem.productId) || 0) + oldItem.quantity);
+      costByProd.set(oldItem.productId, Number(oldItem.purchasePrice || 0));
+    }
+    for (const newItem of newValues.items) {
+      newQtyByProd.set(newItem.productId, (newQtyByProd.get(newItem.productId) || 0) + newItem.quantity);
+      costByProd.set(newItem.productId, Number(newItem.purchasePrice || costByProd.get(newItem.productId) || 0));
     }
 
-    for (const newItem of newValues.items) {
-      const prodIndex = updatedProducts.findIndex(p => p.id === newItem.productId);
+    const updatedProducts = [...products];
+    const editMovements: import('../types').InventoryMovement[] = [];
+    const touchedIds = new Set<string>([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
+
+    for (const productId of touchedIds) {
+      const oldQty = oldQtyByProd.get(productId) || 0;
+      const newQty = newQtyByProd.get(productId) || 0;
+      const netStockDelta = Number((oldQty - newQty).toFixed(4));
+      if (Math.abs(netStockDelta) <= 0.0001) continue;
+
+      const prodIndex = updatedProducts.findIndex(p => p.id === productId);
       if (prodIndex !== -1) {
+        const prod = updatedProducts[prodIndex];
+        const prevQty = Number(prod.currentStock || 0);
+        const nextQty = Number((prevQty + netStockDelta).toFixed(4));
         updatedProducts[prodIndex] = {
-          ...updatedProducts[prodIndex],
-          currentStock: updatedProducts[prodIndex].currentStock - newItem.quantity,
-          updatedAt: new Date().toISOString(),
+          ...prod,
+          currentStock: nextQty,
+          updatedAt: nowIso,
         };
+        const unitCost = costByProd.get(productId) ?? Number(prod.purchasePrice || 0);
+        editMovements.push({
+          id: `saleedit-${sale.id}-${nowIso}-${productId}`,
+          shopId: sale.shopId,
+          shopName: sale.shopName,
+          productId: prod.id,
+          productName: prod.name,
+          previousQty: prevQty,
+          changeQty: netStockDelta,
+          newQty: nextQty,
+          type: 'CORRECTION',
+          reason: `Sale Edit ${sale.receiptNumber}${reason ? `: ${reason}` : ''}`,
+          costValue: Number((Math.abs(netStockDelta) * unitCost).toFixed(2)),
+          referenceId: sale.id,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          createdAt: nowIso,
+        });
       }
     }
 
     const updatedSales = [...sales];
     const saleIndex = updatedSales.findIndex(s => s.id === sale.id);
-    let updatedSale: Sale | null = null;
+    let updatedSale: (Sale & { editedByUserId?: string; editedByName?: string }) | null = null;
     if (saleIndex !== -1) {
-      const editNote = `\n[Edited by ${currentUser.name} at ${new Date().toISOString()}${reason ? ` - Reason: ${reason}` : ''}]`;
+      const editNote = `\n[Edited by ${currentUser.name} at ${nowIso}${reason ? ` - Reason: ${reason}` : ''}]`;
       updatedSale = {
         ...sale,
         items: newValues.items,
@@ -559,11 +613,13 @@ export class SalesService {
         amountReceived: newValues.amountReceived,
         change: newValues.change,
         notes: (sale.notes || '') + editNote,
+        editedByUserId: currentUser.id,
+        editedByName: currentUser.name,
       };
       updatedSales[saleIndex] = updatedSale;
     }
 
-    return { updatedProducts, updatedSales, updatedSale };
+    return { updatedProducts, updatedSales, updatedSale, editMovements };
   }
 
   /**
@@ -583,7 +639,7 @@ export class SalesService {
     currentUser: User,
     reason?: string
   ): Promise<{ success: boolean; error?: string }> {
-    const { updatedProducts, updatedSales, updatedSale } = this.buildSaleEditMutation(
+    const { updatedProducts, updatedSales, updatedSale, editMovements } = this.buildSaleEditMutation(
       sale,
       newValues,
       currentUser,
@@ -602,6 +658,9 @@ export class SalesService {
       }
 
       db.saveProducts(updatedProducts);
+      if (editMovements.length > 0) {
+        db.saveMovements([...editMovements, ...db.getMovements()]);
+      }
       db.saveSales(updatedSales);
 
       db.addAuditLog({
@@ -700,6 +759,9 @@ export class SalesService {
     db.saveSaleEditRequests?.(updatedRequests);
     if (saleEditMutation && saleEditMutation.updatedSale) {
       db.saveProducts(saleEditMutation.updatedProducts);
+      if (saleEditMutation.editMovements.length > 0) {
+        db.saveMovements([...saleEditMutation.editMovements, ...db.getMovements()]);
+      }
       db.saveSales(saleEditMutation.updatedSales);
       db.addAuditLog({
         id: generateUUID(),

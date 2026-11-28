@@ -852,6 +852,14 @@ export class StoreService {
       entityId: transfer.id,
       payload: transfer,
     });
+    for (const mov of applyRes.movements) {
+      ops.push({
+        operation: 'RECORD_MOVEMENT',
+        entityType: 'INVENTORY',
+        entityId: mov.id,
+        payload: mov,
+      });
+    }
 
     const commit = await SyncService.commitOperations(ops);
     if (!commit.success) {
@@ -1037,6 +1045,14 @@ export class StoreService {
       entityId: updatedTransfer.id,
       payload: updatedTransfer,
     });
+    for (const mov of applyRes.movements) {
+      ops.push({
+        operation: 'RECORD_MOVEMENT',
+        entityType: 'INVENTORY',
+        entityId: mov.id,
+        payload: mov,
+      });
+    }
 
     const commit = await SyncService.commitOperations(ops);
     if (!commit.success) {
@@ -1133,6 +1149,9 @@ export class StoreService {
     if (hasProductUpdates) {
       db.saveProducts(workingProducts);
     }
+    db.saveMovements(
+      db.getMovements().filter(m => !(m.referenceId === transferId && m.type === 'STORE_TRANSFER'))
+    );
     db.saveStockTransfers(transfers.filter(t => t.id !== transferId));
 
     db.addAuditLog({

@@ -46,7 +46,7 @@ export class InventoryService {
       return { success: false, error: 'Permission Denied: This product belongs to a shop outside your access scope.' };
     }
 
-    const safeNewQty = Math.max(0, Math.round(Number(newQuantity) || 0));
+    const safeNewQty = Math.max(0, Number((Number(newQuantity) || 0).toFixed(4)));
     const allStores = db.getStores();
     const shop = db.getShops().find(s => s.id === prod.shopId);
     const floorStoreIds = new Set(allStores.filter(s => s.isShopFloor).map(s => s.id));

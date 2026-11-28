@@ -283,8 +283,9 @@ export class PurchaseService {
           ? Number(itemInput.sellingPrice.toFixed(2))
           : prod.sellingPrice;
 
+      const purchaseItemId = generateUUID();
       purchaseItems.push({
-        id: generateUUID(),
+        id: purchaseItemId,
         productId: prod.id,
         productName: prod.name,
         quantity: itemInput.quantity,
@@ -325,7 +326,7 @@ export class PurchaseService {
           : shop.name;
 
       movementsToAdd.push({
-        id: generateUUID(),
+        id: `pur-mov-${purchaseId}-${purchaseItemId}`,
         shopId: targetShopId,
         shopName: shop.name,
         storeId: targetStore && !targetStore.isShopFloor ? targetStore.id : undefined,
@@ -465,25 +466,20 @@ export class PurchaseService {
         ? shopStores.find(s => s.id === current.storeId && !s.isShopFloor)
         : undefined;
 
-      // 1. Reverse OLD purchase quantities from Store or Shop Floor
+      const oldQtyByProd = new Map<string, number>();
       for (const oldItem of current.items) {
-        const prodIndex = products.findIndex(p => p.id === oldItem.productId);
-        if (prodIndex !== -1) {
-          const { updatedProduct } = adjustProductDestinationStock(
-            products[prodIndex],
-            -oldItem.quantity,
-            targetStore,
-            shopStores,
-            { now }
-          );
-          products[prodIndex] = updatedProduct;
-        }
+        oldQtyByProd.set(
+          oldItem.productId,
+          (oldQtyByProd.get(oldItem.productId) || 0) + Number(oldItem.quantity || 0)
+        );
       }
 
-      // 2. Apply NEW quantities with latest buy/sell prices
       const purchaseItems: PurchaseItem[] = [];
-      const movementsToAdd: InventoryMovement[] = [];
-      const priceChanges: Array<{ product: Product; oldPrice: number; newPrice: number }> = [];
+      const newQtyByProd = new Map<string, number>();
+      const newMetaByProd = new Map<
+        string,
+        { unitCost: number; sellingPrice: number; productName: string }
+      >();
       let totalAmount = 0;
 
       for (const itemInput of updates.items) {
@@ -520,53 +516,83 @@ export class PurchaseService {
           total: itemTotal,
         });
 
+        newQtyByProd.set(
+          itemInput.productId,
+          (newQtyByProd.get(itemInput.productId) || 0) + Number(itemInput.quantity || 0)
+        );
+        newMetaByProd.set(itemInput.productId, {
+          unitCost: itemInput.unitCost,
+          sellingPrice: resolvedSellPrice,
+          productName: prod.name,
+        });
+      }
+
+      const movementsToAdd: InventoryMovement[] = [];
+      const priceChanges: Array<{ product: Product; oldPrice: number; newPrice: number }> = [];
+      const allTouchedProductIds = new Set<string>([
+        ...oldQtyByProd.keys(),
+        ...newQtyByProd.keys(),
+      ]);
+
+      for (const productId of allTouchedProductIds) {
+        const prodIndex = products.findIndex(p => p.id === productId);
+        if (prodIndex === -1) continue;
+        const prod = products[prodIndex];
+        const oldQty = oldQtyByProd.get(productId) || 0;
+        const newQty = newQtyByProd.get(productId) || 0;
+        const netDelta = Number((newQty - oldQty).toFixed(4));
+        const meta = newMetaByProd.get(productId);
         const oldSellingPrice = prod.sellingPrice;
-        const { updatedProduct, previousQty, newQty } = adjustProductDestinationStock(
+
+        const {
+          updatedProduct,
+          previousQty,
+          newQty: finalQty,
+        } = adjustProductDestinationStock(
           prod,
-          itemInput.quantity,
+          netDelta,
           targetStore,
           shopStores,
           {
-            newPurchasePrice: itemInput.unitCost,
-            newSellingPrice: resolvedSellPrice,
+            newPurchasePrice: meta?.unitCost,
+            newSellingPrice: meta?.sellingPrice,
             now,
           }
         );
 
         products[prodIndex] = updatedProduct;
 
-        if (
-          itemInput.sellingPrice !== undefined &&
-          Math.abs(resolvedSellPrice - oldSellingPrice) > 0.001
-        ) {
+        if (meta && Math.abs(meta.sellingPrice - oldSellingPrice) > 0.001) {
           priceChanges.push({
             product: updatedProduct,
             oldPrice: oldSellingPrice,
-            newPrice: resolvedSellPrice,
+            newPrice: meta.sellingPrice,
           });
         }
 
-        movementsToAdd.push({
-          id: generateUUID(),
-          shopId: current.shopId,
-          shopName: current.shopName,
-          storeId: targetStore ? targetStore.id : undefined,
-          productId: itemInput.productId,
-          productName: prod.name,
-          previousQty,
-          changeQty: itemInput.quantity,
-          newQty,
-          type: 'PURCHASE_EDIT',
-          reason: `Corrected PO ${current.purchaseNumber} - quantity/price adjusted`,
-          costValue: itemTotal,
-          referenceId: purchaseId,
-          userId: currentUser.id,
-          userName: currentUser.name,
-          createdAt: now,
-        });
+        if (Math.abs(netDelta) > 0.0001) {
+          movementsToAdd.push({
+            id: `puredit-mov-${purchaseId}-${now}-${productId}`,
+            shopId: current.shopId,
+            shopName: current.shopName,
+            storeId: targetStore ? targetStore.id : undefined,
+            productId,
+            productName: meta?.productName || prod.name,
+            previousQty,
+            changeQty: netDelta,
+            newQty: finalQty,
+            type: 'PURCHASE_EDIT',
+            reason: `Corrected PO ${current.purchaseNumber} (${netDelta > 0 ? '+' : ''}${netDelta})`,
+            costValue: Number((Math.abs(netDelta) * (meta?.unitCost ?? prod.purchasePrice ?? 0)).toFixed(2)),
+            referenceId: purchaseId,
+            userId: currentUser.id,
+            userName: currentUser.name,
+            createdAt: now,
+          });
+        }
       }
 
-      const updatedPurchase: Purchase = {
+      const updatedPurchase: Purchase & { editedByUserId?: string; editedByName?: string } = {
         ...current,
         supplierName: updates.supplierName?.trim() || current.supplierName,
         supplierPhone: cleanPhone,
@@ -580,6 +606,8 @@ export class PurchaseService {
         items: purchaseItems,
         totalAmount: Number(totalAmount.toFixed(2)),
         updatedAt: now,
+        editedByUserId: currentUser.id,
+        editedByName: currentUser.name,
       };
 
       const commit = await SyncService.commitOperation({
@@ -700,7 +728,9 @@ export class PurchaseService {
     const movementsToAdd: InventoryMovement[] = [];
     let revertedUnits = 0;
 
-    for (const item of current.items || []) {
+    const itemsList = current.items || [];
+    for (let idx = 0; idx < itemsList.length; idx++) {
+      const item = itemsList[idx];
       const qty = Number(item.quantity || 0);
       if (qty <= 0) continue;
       revertedUnits += qty;
@@ -718,14 +748,14 @@ export class PurchaseService {
         products[prodIndex] = updatedProduct;
 
         movementsToAdd.push({
-          id: generateUUID(),
+          id: `purvoid-mov-${purchaseId}-${item.productId}-${idx}`,
           shopId: current.shopId,
           shopName: current.shopName,
           storeId: targetStore ? targetStore.id : undefined,
           productId: prod.id,
           productName: prod.name,
           previousQty,
-          changeQty: -(previousQty - newQty),
+          changeQty: Number((newQty - previousQty).toFixed(4)),
           newQty,
           type: 'VOID_RETURN',
           reason: `Voided PO ${current.purchaseNumber} (${cleanReason})`,
@@ -742,7 +772,17 @@ export class PurchaseService {
       operation: 'DELETE_PURCHASE',
       entityType: 'PURCHASE',
       entityId: purchaseId,
-      payload: { id: purchaseId, reason: cleanReason },
+      payload: {
+        id: purchaseId,
+        reason: cleanReason,
+        shopId: current.shopId,
+        shopName: current.shopName,
+        storeId: current.storeId,
+        purchaseNumber: current.purchaseNumber,
+        voidedByUserId: currentUser.id,
+        voidedByName: currentUser.name,
+        voidedAt: now,
+      },
     });
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };

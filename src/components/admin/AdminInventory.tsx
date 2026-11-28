@@ -51,6 +51,7 @@ import {
 } from '../../utils/permissions';
 import { AdminAdjustInventory } from './AdminAdjustInventory';
 import { AdminAdjustmentList } from './AdminAdjustmentList';
+import { AdminInventoryAudit } from './AdminInventoryAudit';
 
 const PAGE_SIZE = 10;
 
@@ -103,6 +104,8 @@ export const AdminInventory: React.FC = () => {
   const [viewingProduct, setViewingProduct] = useState<Product | null>(null);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const [auditProductId, setAuditProductId] = useState<string | null>(null);
+  const keepAuditProductRef = React.useRef(false);
 
   // Per-shop inventory filter override (defaults to active menu inventoryFilter: ALL / SHOP / STORE)
   const [shopLocationFilters, setShopLocationFilters] = useState<
@@ -170,10 +173,30 @@ export const AdminInventory: React.FC = () => {
     setShopLocationFilters({});
     setVisibleCounts({});
     setActiveTabState('stock');
+    if (keepAuditProductRef.current) {
+      keepAuditProductRef.current = false;
+    } else if (inventoryFilter !== 'INVENTORY_AUDIT' || inventoryNavTick > 0) {
+      setAuditProductId(null);
+    }
   }, [inventoryFilter, inventoryNavTick]);
 
   if (!currentUser) return null;
   if (!hasAdminAccess(currentUser) && !currentUser.permissions?.canManageInventory) return null;
+
+  const platformAdmin = isPlatformAdmin(currentUser);
+  const shopAdmin = isShopAdmin(currentUser);
+  const allShops = dbState.shops || [];
+  const shops = platformAdmin
+    ? allShops
+    : shopAdmin
+      ? getAdminManagedShops(currentUser, allShops)
+      : allShops.filter(s => (currentUser.assignedShopIds || []).includes(s.id));
+
+  const openProductAudit = (productId: string | null) => {
+    keepAuditProductRef.current = Boolean(productId);
+    setAuditProductId(productId);
+    setInventoryFilter('INVENTORY_AUDIT');
+  };
 
   if (inventoryFilter === 'ADJUST') {
     return <AdminAdjustInventory />;
@@ -181,19 +204,25 @@ export const AdminInventory: React.FC = () => {
   if (inventoryFilter === 'ADJUSTMENT_LIST') {
     return <AdminAdjustmentList />;
   }
+  if (inventoryFilter === 'INVENTORY_AUDIT') {
+    return (
+      <AdminInventoryAudit
+        shops={shops}
+        platformAdmin={platformAdmin}
+        initialProductId={auditProductId}
+        onSelectProductFilter={pid => setAuditProductId(pid)}
+        onBackToInventory={() => {
+          setAuditProductId(null);
+          setInventoryFilter('ALL');
+        }}
+      />
+    );
+  }
 
   const baseInventoryScope: ShopLocationFilter =
     inventoryFilter === 'SHOP' || inventoryFilter === 'STORE' ? inventoryFilter : 'ALL';
 
-  const platformAdmin = isPlatformAdmin(currentUser);
-  const shopAdmin = isShopAdmin(currentUser);
   const settings = dbState.settings;
-  const allShops = dbState.shops || [];
-  const shops = platformAdmin
-    ? allShops
-    : shopAdmin
-      ? getAdminManagedShops(currentUser, allShops)
-      : allShops.filter(s => (currentUser.assignedShopIds || []).includes(s.id));
   const visibleShopIdSet = new Set(shops.map(s => s.id));
   const visibleProducts = (dbState.products || []).filter(
     p => platformAdmin || (!!p.shopId && visibleShopIdSet.has(p.shopId))
@@ -1349,13 +1378,23 @@ export const AdminInventory: React.FC = () => {
         <td className="py-3 px-4 text-right font-mono text-emerald-400 font-bold">
           {formatCurrency(totalSellVal, settings.currencySymbol)}
         </td>
-        <td className="py-3 px-4 text-right">
-          <button
-            onClick={() => openAdjustModalForProduct(p.id, mode)}
-            className="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-[11px] font-semibold transition"
-          >
-            Adjust
-          </button>
+        <td className="py-3 px-4 text-right whitespace-nowrap">
+          <div className="inline-flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => openProductAudit(p.id)}
+              title="Audit stock history for this product"
+              className="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 transition"
+            >
+              <History className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => openAdjustModalForProduct(p.id, mode)}
+              className="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-[11px] font-semibold transition"
+            >
+              Adjust
+            </button>
+          </div>
         </td>
       </tr>
     );
@@ -1410,12 +1449,22 @@ export const AdminInventory: React.FC = () => {
             </div>
           </div>
 
-          <button
-            onClick={() => openAdjustModalForProduct(p.id, mode)}
-            className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600 active:bg-blue-700 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-semibold shrink-0 transition"
-          >
-            Adjust
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => openProductAudit(p.id)}
+              title="Audit stock history for this product"
+              className="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 transition"
+            >
+              <History className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => openAdjustModalForProduct(p.id, mode)}
+              className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600 active:bg-blue-700 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-semibold transition"
+            >
+              Adjust
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-3 gap-2 text-center text-xs">
@@ -1511,43 +1560,54 @@ export const AdminInventory: React.FC = () => {
             </p>
           </div>
 
-          {/* Global Scope Selector: All / Shop / Store */}
-          <div className="grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 rounded-xl p-1 text-xs font-semibold shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => handleSetGlobalInventoryScope('ALL')}
-              className={`px-3 py-1.5 rounded-lg transition ${
-                activeValuationScope === 'ALL'
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+              onClick={() => openProductAudit(null)}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-xs font-semibold transition"
             >
-              All
+              <History className="w-3.5 h-3.5" />
+              <span>Inventory Audit</span>
             </button>
-            <button
-              type="button"
-              onClick={() => handleSetGlobalInventoryScope('SHOP')}
-              className={`flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg transition ${
-                activeValuationScope === 'SHOP'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Store className="w-3.5 h-3.5" />
-              <span>Shop</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSetGlobalInventoryScope('STORE')}
-              className={`flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg transition ${
-                activeValuationScope === 'STORE'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Warehouse className="w-3.5 h-3.5" />
-              <span>Store</span>
-            </button>
+
+            {/* Global Scope Selector: All / Shop / Store */}
+            <div className="grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 rounded-xl p-1 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => handleSetGlobalInventoryScope('ALL')}
+                className={`px-3 py-1.5 rounded-lg transition ${
+                  activeValuationScope === 'ALL'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetGlobalInventoryScope('SHOP')}
+                className={`flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg transition ${
+                  activeValuationScope === 'SHOP'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" />
+                <span>Shop</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetGlobalInventoryScope('STORE')}
+                className={`flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg transition ${
+                  activeValuationScope === 'STORE'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Warehouse className="w-3.5 h-3.5" />
+                <span>Store</span>
+              </button>
+            </div>
           </div>
         </div>
 

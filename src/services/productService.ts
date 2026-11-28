@@ -332,7 +332,7 @@ export class ProductService {
         operation: 'CREATE_PRODUCT',
         entityType: 'PRODUCT',
         entityId: newProduct.id,
-        payload: newProduct,
+        payload: initialMovement ? { ...newProduct, _hasInitialMovement: true } : newProduct,
       },
     ];
     if (initialMovement) {
@@ -580,14 +580,70 @@ export class ProductService {
           }
         : null;
 
-    const commit = await SyncService.commitOperation({
-      operation: 'UPDATE_PRODUCT',
-      entityType: 'PRODUCT',
-      entityId: id,
-      payload: productAuditEntry
-        ? { ...updatedProduct, _productAudit: productAuditEntry }
-        : updatedProduct,
-    });
+    const directStockMovements: import('../types').InventoryMovement[] = [];
+    const oldFloorQty = Number(current.currentStock || 0);
+    const newFloorQty = Number(updatedProduct.currentStock || 0);
+    if (Math.abs(newFloorQty - oldFloorQty) > 0.0001) {
+      const diff = Number((newFloorQty - oldFloorQty).toFixed(4));
+      directStockMovements.push({
+        id: generateUUID(),
+        shopId: updatedProduct.shopId,
+        shopName: targetShop?.name || undefined,
+        productId: updatedProduct.id,
+        productName: updatedProduct.name,
+        previousQty: oldFloorQty,
+        changeQty: diff,
+        newQty: newFloorQty,
+        type: 'ADJUSTMENT',
+        costValue: Number((Math.abs(diff) * Number(updatedProduct.purchasePrice || 0)).toFixed(2)),
+        reason: `Direct floor stock edit in Product Details [${targetShop?.name || 'Shop'}]`,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt: nowIso,
+      });
+    }
+
+    const oldStoreQty = Number(current.storeStock || 0);
+    const newStoreQty = Number(updatedProduct.storeStock || 0);
+    if (Math.abs(newStoreQty - oldStoreQty) > 0.0001) {
+      const diff = Number((newStoreQty - oldStoreQty).toFixed(4));
+      directStockMovements.push({
+        id: generateUUID(),
+        shopId: updatedProduct.shopId,
+        shopName: targetShop?.name || undefined,
+        storeId: updatedProduct.storeId || current.storeId || undefined,
+        productId: updatedProduct.id,
+        productName: updatedProduct.name,
+        previousQty: oldStoreQty,
+        changeQty: diff,
+        newQty: newStoreQty,
+        type: 'ADJUSTMENT',
+        costValue: Number((Math.abs(diff) * Number(updatedProduct.purchasePrice || 0)).toFixed(2)),
+        reason: `Direct store stock edit in Product Details [${targetShop?.name || 'Shop'}]`,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt: nowIso,
+      });
+    }
+
+    const updateOps: CloudOperation[] = [
+      {
+        operation: 'UPDATE_PRODUCT',
+        entityType: 'PRODUCT',
+        entityId: id,
+        payload: productAuditEntry
+          ? { ...updatedProduct, _productAudit: productAuditEntry }
+          : updatedProduct,
+      },
+      ...directStockMovements.map(m => ({
+        operation: 'RECORD_MOVEMENT',
+        entityType: 'INVENTORY',
+        entityId: m.id,
+        payload: m,
+      })),
+    ];
+
+    const commit = await SyncService.commitOperations(updateOps);
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
@@ -595,6 +651,10 @@ export class ProductService {
     const nextProducts = [...products];
     nextProducts[index] = updatedProduct;
     db.saveProducts(nextProducts);
+
+    if (directStockMovements.length > 0) {
+      db.saveMovements([...directStockMovements, ...db.getMovements()]);
+    }
 
     if (productAuditEntry) {
       db.addProductAuditLog(productAuditEntry);
