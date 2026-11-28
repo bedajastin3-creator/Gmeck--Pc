@@ -277,6 +277,12 @@ export const Sidebar: React.FC = () => {
           icon: FolderTree,
           iconColor: 'text-amber-400',
         },
+        {
+          id: 'product_audit',
+          label: 'Product Audit',
+          icon: History,
+          iconColor: 'text-amber-400',
+        },
       ],
     },
     {
@@ -709,6 +715,7 @@ export const Sidebar: React.FC = () => {
                                       | 'add_product'
                                       | 'category_list'
                                       | 'add_category'
+                                      | 'product_audit'
                                   );
                                 }
                               }}

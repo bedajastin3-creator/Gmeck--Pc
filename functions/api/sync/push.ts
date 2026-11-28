@@ -210,6 +210,11 @@ async function processOperation(db: any, op: any) {
       await deleteCustomerRecord(db, payload);
       break;
 
+    // ── PRODUCT AUDIT LOGS ──
+    case 'CREATE_PRODUCT_AUDIT':
+      await insertProductAuditLog(db, payload);
+      break;
+
     default:
       throw new Error(`Unknown operation: ${operation}`);
   }
@@ -473,6 +478,68 @@ async function ensureProductStoreColumns(db: any): Promise<boolean> {
   return hasProductStoreColumns;
 }
 
+let productAuditTableReady = false;
+
+async function ensureProductAuditLogsTable(db: any): Promise<void> {
+  if (productAuditTableReady) return;
+  await db
+    .prepare(
+      `
+      CREATE TABLE IF NOT EXISTS product_audit_logs (
+        id TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL,
+        product_name TEXT NOT NULL,
+        product_sku TEXT,
+        shop_id TEXT NOT NULL,
+        shop_name TEXT,
+        action TEXT NOT NULL,
+        edited_by_user_id TEXT NOT NULL,
+        edited_by_name TEXT NOT NULL,
+        changes_json TEXT NOT NULL DEFAULT '[]',
+        summary TEXT,
+        created_at TEXT NOT NULL
+      )
+    `
+    )
+    .run();
+  productAuditTableReady = true;
+}
+
+async function insertProductAuditLog(db: any, audit: any): Promise<void> {
+  if (!audit || !audit.productId) return;
+  await ensureProductAuditLogsTable(db);
+  const now = new Date().toISOString();
+  const changesArr = Array.isArray(audit.changes) ? audit.changes : [];
+  await db
+    .prepare(
+      `
+      INSERT INTO product_audit_logs (
+        id, product_id, product_name, product_sku,
+        shop_id, shop_name, action,
+        edited_by_user_id, edited_by_name,
+        changes_json, summary, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `
+    )
+    .bind(
+      audit.id || crypto.randomUUID(),
+      audit.productId,
+      audit.productName || 'Product',
+      audit.productSku || null,
+      audit.shopId || '',
+      audit.shopName || null,
+      audit.action || 'EDIT_PRODUCT',
+      audit.editedByUserId || 'system',
+      audit.editedByName || 'Staff',
+      JSON.stringify(changesArr),
+      audit.summary || null,
+      audit.createdAt || now
+    )
+    .run();
+}
+
 async function upsertProduct(db: any, product: any, operation?: string) {
   const hasExplicitStoreStock =
     product.storeStock !== undefined && product.storeStock !== null;
@@ -661,6 +728,18 @@ async function upsertProduct(db: any, product: any, operation?: string) {
           img.updatedAt || new Date().toISOString()
         )
         .run();
+    }
+  }
+
+  if (
+    product._productAudit &&
+    Array.isArray(product._productAudit.changes) &&
+    product._productAudit.changes.length > 0
+  ) {
+    try {
+      await insertProductAuditLog(db, product._productAudit);
+    } catch (auditErr: any) {
+      console.warn('[Push] Product audit log insert skipped:', auditErr?.message || auditErr);
     }
   }
 }

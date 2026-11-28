@@ -293,6 +293,24 @@ export async function onRequestGet(context: any) {
     }
 
     // ═══════════════════════════════════════════════════════
+    // PRODUCT AUDIT LOGS (safe fallback if table not yet created)
+    // ═══════════════════════════════════════════════════════
+    try {
+      const productAuditResult = hasSince
+        ? await env.DB.prepare(
+            'SELECT * FROM product_audit_logs WHERE created_at > ? ORDER BY created_at DESC'
+          )
+            .bind(since)
+            .all()
+        : await env.DB.prepare(
+            'SELECT * FROM product_audit_logs ORDER BY created_at DESC'
+          ).all();
+      state.productAuditLogs = productAuditResult.results || [];
+    } catch {
+      state.productAuditLogs = [];
+    }
+
+    // ═══════════════════════════════════════════════════════
     // SETTINGS
     // ═══════════════════════════════════════════════════════
     const settingsResult = await env.DB.prepare(

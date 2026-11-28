@@ -479,6 +479,28 @@ export interface AuditLog {
   createdAt?: string;
 }
 
+export interface ProductAuditChange {
+  field: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+}
+
+export interface ProductAuditLog {
+  id: string;
+  productId: string;
+  productName: string;
+  productSku?: string;
+  shopId: string;
+  shopName?: string;
+  action: 'EDIT_PRODUCT' | 'STATUS_CHANGE';
+  editedByUserId: string;
+  editedByName: string;
+  changes: ProductAuditChange[];
+  summary?: string;
+  createdAt: string;
+}
+
 export type SyncOperation =
   | 'CREATE_PRODUCT'
   | 'UPDATE_PRODUCT'

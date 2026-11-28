@@ -1,6 +1,14 @@
 import { db } from '../db/storage';
-import { Product, ProductImage, ProductStatus, User } from '../types';
+import {
+  Product,
+  ProductAuditChange,
+  ProductAuditLog,
+  ProductImage,
+  ProductStatus,
+  User,
+} from '../types';
 import { generateUUID } from '../utils/crypto';
+import { formatCurrency } from '../utils/formatters';
 import { normalizeProductImages } from '../utils/imageUtils';
 import { CloudflareApi } from './cloudflareApi';
 import { CloudOperation, SyncService } from './syncService';
@@ -412,19 +420,173 @@ export class ProductService {
       ? (finalImages[0].thumbnailUrl || finalImages[0].dataUrl)
       : (updates.imageUrl !== undefined ? updates.imageUrl : (finalImages ? undefined : current.imageUrl));
 
+    const nowIso = new Date().toISOString();
     const updatedProduct: Product = {
       ...current,
       ...updates,
       images: finalImages,
       imageUrl: finalImageUrl,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     };
+
+    const currencySymbol = db.getSettings()?.currencySymbol || 'TSh';
+    const allShops = db.getShops();
+    const allCategories = db.getCategories();
+    const changes: ProductAuditChange[] = [];
+
+    if (current.shopId !== updatedProduct.shopId) {
+      const oldShop = allShops.find(s => s.id === current.shopId)?.name || current.shopId || '—';
+      const newShop =
+        allShops.find(s => s.id === updatedProduct.shopId)?.name || updatedProduct.shopId || '—';
+      changes.push({ field: 'shopId', label: 'Shop', oldValue: oldShop, newValue: newShop });
+    }
+    if ((current.name || '').trim() !== (updatedProduct.name || '').trim()) {
+      changes.push({
+        field: 'name',
+        label: 'Product Name',
+        oldValue: current.name || '—',
+        newValue: updatedProduct.name || '—',
+      });
+    }
+    if ((current.variation || '').trim() !== (updatedProduct.variation || '').trim()) {
+      changes.push({
+        field: 'variation',
+        label: 'Variation',
+        oldValue: current.variation?.trim() || 'None',
+        newValue: updatedProduct.variation?.trim() || 'None',
+      });
+    }
+    if ((current.sku || '').trim() !== (updatedProduct.sku || '').trim()) {
+      changes.push({
+        field: 'sku',
+        label: 'SKU',
+        oldValue: current.sku || '—',
+        newValue: updatedProduct.sku || '—',
+      });
+    }
+    if ((current.barcode || '').trim() !== (updatedProduct.barcode || '').trim()) {
+      changes.push({
+        field: 'barcode',
+        label: 'Barcode',
+        oldValue: current.barcode || '—',
+        newValue: updatedProduct.barcode || '—',
+      });
+    }
+    if (current.categoryId !== updatedProduct.categoryId) {
+      const oldCat =
+        allCategories.find(c => c.id === current.categoryId)?.name || current.categoryId || '—';
+      const newCat =
+        allCategories.find(c => c.id === updatedProduct.categoryId)?.name ||
+        updatedProduct.categoryId ||
+        '—';
+      changes.push({
+        field: 'categoryId',
+        label: 'Category',
+        oldValue: oldCat,
+        newValue: newCat,
+      });
+    }
+    if (Number(current.purchasePrice || 0) !== Number(updatedProduct.purchasePrice || 0)) {
+      changes.push({
+        field: 'purchasePrice',
+        label: 'Buying Price',
+        oldValue: formatCurrency(Number(current.purchasePrice || 0), currencySymbol),
+        newValue: formatCurrency(Number(updatedProduct.purchasePrice || 0), currencySymbol),
+      });
+    }
+    if (Number(current.sellingPrice || 0) !== Number(updatedProduct.sellingPrice || 0)) {
+      changes.push({
+        field: 'sellingPrice',
+        label: 'Selling Price',
+        oldValue: formatCurrency(Number(current.sellingPrice || 0), currencySymbol),
+        newValue: formatCurrency(Number(updatedProduct.sellingPrice || 0), currencySymbol),
+      });
+    }
+    if (Number(current.currentStock || 0) !== Number(updatedProduct.currentStock || 0)) {
+      changes.push({
+        field: 'currentStock',
+        label: 'Floor Stock',
+        oldValue: `${Number(current.currentStock || 0)} ${current.unit || 'pcs'}`,
+        newValue: `${Number(updatedProduct.currentStock || 0)} ${updatedProduct.unit || 'pcs'}`,
+      });
+    }
+    if (Number(current.storeStock || 0) !== Number(updatedProduct.storeStock || 0)) {
+      changes.push({
+        field: 'storeStock',
+        label: 'Store Stock',
+        oldValue: `${Number(current.storeStock || 0)} ${current.unit || 'pcs'}`,
+        newValue: `${Number(updatedProduct.storeStock || 0)} ${updatedProduct.unit || 'pcs'}`,
+      });
+    }
+    if (Number(current.minStock || 0) !== Number(updatedProduct.minStock || 0)) {
+      changes.push({
+        field: 'minStock',
+        label: 'Min Threshold',
+        oldValue: String(Number(current.minStock || 0)),
+        newValue: String(Number(updatedProduct.minStock || 0)),
+      });
+    }
+    if ((current.unit || 'pcs') !== (updatedProduct.unit || 'pcs')) {
+      changes.push({
+        field: 'unit',
+        label: 'Unit',
+        oldValue: current.unit || 'pcs',
+        newValue: updatedProduct.unit || 'pcs',
+      });
+    }
+    if (current.status !== updatedProduct.status) {
+      changes.push({
+        field: 'status',
+        label: 'Status',
+        oldValue: current.status,
+        newValue: updatedProduct.status,
+      });
+    }
+
+    const oldImgSig = (current.images || [])
+      .map(img => img.imageId || img.dataUrl)
+      .join('|');
+    const newImgSig = (updatedProduct.images || [])
+      .map(img => img.imageId || img.dataUrl)
+      .join('|');
+    if (oldImgSig !== newImgSig) {
+      const oldCount = (current.images || []).length;
+      const newCount = (updatedProduct.images || []).length;
+      changes.push({
+        field: 'images',
+        label: 'Images',
+        oldValue: `${oldCount} image${oldCount === 1 ? '' : 's'}`,
+        newValue: `${newCount} image${newCount === 1 ? '' : 's'}`,
+      });
+    }
+
+    const targetShop = allShops.find(s => s.id === updatedProduct.shopId);
+    const isStatusOnly = changes.length === 1 && changes[0].field === 'status';
+    const productAuditEntry: ProductAuditLog | null =
+      changes.length > 0
+        ? {
+            id: generateUUID(),
+            productId: updatedProduct.id,
+            productName: updatedProduct.name,
+            productSku: updatedProduct.sku || undefined,
+            shopId: updatedProduct.shopId,
+            shopName: targetShop?.name || undefined,
+            action: isStatusOnly ? 'STATUS_CHANGE' : 'EDIT_PRODUCT',
+            editedByUserId: currentUser.id,
+            editedByName: currentUser.name,
+            changes,
+            summary: changes.map(c => `${c.label}: ${c.oldValue} -> ${c.newValue}`).join('; '),
+            createdAt: nowIso,
+          }
+        : null;
 
     const commit = await SyncService.commitOperation({
       operation: 'UPDATE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: id,
-      payload: updatedProduct,
+      payload: productAuditEntry
+        ? { ...updatedProduct, _productAudit: productAuditEntry }
+        : updatedProduct,
     });
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
@@ -434,15 +596,27 @@ export class ProductService {
     nextProducts[index] = updatedProduct;
     db.saveProducts(nextProducts);
 
+    if (productAuditEntry) {
+      db.addProductAuditLog(productAuditEntry);
+    }
+
     db.addAuditLog({
       id: generateUUID(),
       userId: currentUser.id,
       userName: currentUser.name,
       action: 'UPDATE_PRODUCT',
-      details: `Updated product '${updatedProduct.name}' (Price: $${updatedProduct.sellingPrice})`,
+      details:
+        changes.length > 0
+          ? `Updated '${updatedProduct.name}': ${changes
+              .map(c => `${c.label} (${c.oldValue} -> ${c.newValue})`)
+              .join(', ')}`
+          : `Updated product '${updatedProduct.name}' (Price: ${formatCurrency(
+              updatedProduct.sellingPrice,
+              currencySymbol
+            )})`,
       entityType: 'PRODUCT',
       entityId: id,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
     });
 
     return { success: true, product: updatedProduct };

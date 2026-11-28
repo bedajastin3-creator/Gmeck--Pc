@@ -1084,6 +1084,48 @@ export class SyncService {
       );
     }
 
+    // Apply product audit logs
+    if (Array.isArray(cloudData.productAuditLogs)) {
+      const mergedMap = isFullPull
+        ? new Map<string, any>()
+        : new Map(db.getProductAuditLogs().map(l => [l.id, l]));
+
+      cloudData.productAuditLogs.forEach((raw: any) => {
+        if (!raw?.id) return;
+        let parsedChanges: any[] = [];
+        try {
+          parsedChanges =
+            typeof raw.changes_json === 'string'
+              ? JSON.parse(raw.changes_json)
+              : Array.isArray(raw.changes)
+                ? raw.changes
+                : [];
+        } catch {
+          parsedChanges = [];
+        }
+
+        mergedMap.set(raw.id, {
+          id: raw.id,
+          productId: raw.product_id || raw.productId || '',
+          productName: raw.product_name || raw.productName || 'Product',
+          productSku: raw.product_sku || raw.productSku || undefined,
+          shopId: raw.shop_id || raw.shopId || '',
+          shopName: raw.shop_name || raw.shopName || undefined,
+          action: raw.action === 'STATUS_CHANGE' ? 'STATUS_CHANGE' : 'EDIT_PRODUCT',
+          editedByUserId: raw.edited_by_user_id || raw.editedByUserId || '',
+          editedByName: raw.edited_by_name || raw.editedByName || 'Staff',
+          changes: Array.isArray(parsedChanges) ? parsedChanges : [],
+          summary: raw.summary || undefined,
+          createdAt: raw.created_at || raw.createdAt || new Date().toISOString(),
+        });
+      });
+
+      const mergedAuditList = Array.from(mergedMap.values()).sort((a, b) =>
+        (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+      db.saveProductAuditLogs(mergedAuditList);
+    }
+
     // Reconstruct per-store stock breakdown from movements/purchases when missing after cloud pull
     this.reconcileStoreStocksFromMovements();
     db.setCloudLoaded(true);

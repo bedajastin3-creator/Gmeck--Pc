@@ -18,6 +18,7 @@ import {
   StockTransfer,
   PurchaseReturn,
   CustomerRecord,
+  ProductAuditLog,
 } from '../types';
 import { INITIAL_SETTINGS } from './seedData';
 
@@ -41,6 +42,7 @@ export interface DatabaseState {
   stockTransfers: StockTransfer[];
   purchaseReturns: PurchaseReturn[];
   customerRecords?: CustomerRecord[];
+  productAuditLogs?: ProductAuditLog[];
 }
 
 type DBListener = () => void;
@@ -107,6 +109,7 @@ class MemoryDatabase {
       stockTransfers: [],
       purchaseReturns: [],
       customerRecords: [],
+      productAuditLogs: [],
     };
     this.cloudLoaded = false;
     return this.memoryCache;
@@ -300,6 +303,25 @@ class MemoryDatabase {
     this.notify();
   }
 
+  // --- Product Edit Audit Logs (persisted in Cloudflare D1) ---
+  public getProductAuditLogs(): ProductAuditLog[] {
+    return this.getState().productAuditLogs || [];
+  }
+
+  public saveProductAuditLogs(logs: ProductAuditLog[]): void {
+    if (!this.memoryCache) this.init();
+    this.memoryCache!.productAuditLogs = logs;
+    this.notify();
+  }
+
+  public addProductAuditLog(log: ProductAuditLog): void {
+    if (!this.memoryCache) this.init();
+    const current = this.memoryCache!.productAuditLogs || [];
+    if (current.some(item => item.id === log.id)) return;
+    this.memoryCache!.productAuditLogs = [log, ...current];
+    this.notify();
+  }
+
   // --- Import History (in-memory session trace) ---
   public getImportHistory(): ImportHistoryItem[] {
     return this.getState().importHistory || [];
@@ -490,6 +512,7 @@ class MemoryDatabase {
         stockTransfers: d.stockTransfers || [],
         purchaseReturns: d.purchaseReturns || [],
         customerRecords: d.customerRecords || [],
+        productAuditLogs: d.productAuditLogs || [],
       };
       this.notify();
       return {
@@ -589,6 +612,7 @@ class MemoryDatabase {
       stockTransfers: [],
       purchaseReturns: [],
       customerRecords: [],
+      productAuditLogs: [],
     };
     this.notify();
   }

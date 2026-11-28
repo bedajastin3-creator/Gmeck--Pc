@@ -28,6 +28,7 @@ import { formatCurrency } from '../../utils/formatters';
 import { ProductThumbnail } from '../common/ProductThumbnail';
 import { ProductImageViewerModal } from '../common/ProductImageViewerModal';
 import { ProductImageUpload } from '../common/ProductImageUpload';
+import { ProductAuditView } from './ProductAuditView';
 import {
   getAdminManagedShops,
   hasAdminAccess,
@@ -63,6 +64,7 @@ export const AdminProducts: React.FC = () => {
   // Product edit / delete state
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [auditProductIdFilter, setAuditProductIdFilter] = useState<string | null>(null);
 
   // Product Form Fields
   const [productShopId, setProductShopId] = useState('');
@@ -124,6 +126,21 @@ export const AdminProducts: React.FC = () => {
   const allProducts = (dbState.products || []).filter(
     p => platformAdmin || (!!p.shopId && visibleShopIdSet.has(p.shopId))
   );
+
+  const visibleProductIdSet = new Set(allProducts.map(p => p.id));
+  const scopedProductAuditLogs = (dbState.productAuditLogs || []).filter(
+    log =>
+      platformAdmin ||
+      (!!log.shopId && visibleShopIdSet.has(log.shopId)) ||
+      visibleProductIdSet.has(log.productId)
+  );
+  const auditCountByProductId = new Map<string, number>();
+  for (const log of scopedProductAuditLogs) {
+    auditCountByProductId.set(
+      log.productId,
+      (auditCountByProductId.get(log.productId) || 0) + 1
+    );
+  }
 
   const products = allProducts.filter(p => {
     if (shopFilter !== 'ALL' && p.shopId !== shopFilter) return false;
@@ -257,6 +274,9 @@ export const AdminProducts: React.FC = () => {
       } else {
         setEditingProduct(null);
         setEditingCategory(null);
+        if (productsSubTab === 'product_audit') {
+          setAuditProductIdFilter(null);
+        }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -292,6 +312,11 @@ export const AdminProducts: React.FC = () => {
     setEditingProduct(null);
     setFormError('');
     setProductsSubTab('product_list');
+  };
+
+  const openProductAuditPage = (productId?: string) => {
+    setAuditProductIdFilter(productId || null);
+    setProductsSubTab('product_audit');
   };
 
   const handleProductShopChange = (newShopId: string) => {
@@ -677,6 +702,30 @@ export const AdminProducts: React.FC = () => {
           </span>
         </td>
         <td className="py-3.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+          {(() => {
+            const editCount = auditCountByProductId.get(product.id) || 0;
+            return (
+              <button
+                type="button"
+                onClick={() => openProductAuditPage(product.id)}
+                className={`p-1.5 rounded-lg transition inline-flex items-center gap-1 ${
+                  editCount > 0
+                    ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/25'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200'
+                }`}
+                title={
+                  editCount > 0
+                    ? `View ${editCount} edit audit record${editCount === 1 ? '' : 's'}`
+                    : 'View product edit audit'
+                }
+              >
+                <History className="w-3.5 h-3.5" />
+                {editCount > 0 && (
+                  <span className="text-[10px] font-mono font-bold">{editCount}</span>
+                )}
+              </button>
+            );
+          })()}
           {canEdit && (
             <>
               <button
@@ -845,6 +894,24 @@ export const AdminProducts: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5">
+            {(() => {
+              const editCount = auditCountByProductId.get(product.id) || 0;
+              return (
+                <button
+                  type="button"
+                  onClick={() => openProductAuditPage(product.id)}
+                  className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition ${
+                    editCount > 0
+                      ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/25'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                  }`}
+                  title="View product edit audit"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span>{editCount > 0 ? `Audit (${editCount})` : 'Audit'}</span>
+                </button>
+              );
+            })()}
             {canEdit && (
               <>
                 <button
@@ -1496,6 +1563,32 @@ export const AdminProducts: React.FC = () => {
     );
   }
 
+  // ─────────────────────────────────────────────────────────────
+  // VIEW 2.5: FULL-PAGE PRODUCT AUDIT (EDIT HISTORY)
+  // ─────────────────────────────────────────────────────────────
+  if (productsSubTab === 'product_audit') {
+    return (
+      <ProductAuditView
+        shops={shops}
+        platformAdmin={platformAdmin}
+        initialProductId={auditProductIdFilter}
+        onClearProductFilter={() => setAuditProductIdFilter(null)}
+        onBackToList={() => {
+          setAuditProductIdFilter(null);
+          setProductsSubTab('product_list');
+        }}
+        onOpenProductEdit={
+          canEdit
+            ? productId => {
+                const target = allProducts.find(p => p.id === productId);
+                if (target) openEditProductPage(target);
+              }
+            : undefined
+        }
+      />
+    );
+  }
+
   const isCategoryListView = productsSubTab === 'category_list';
 
   return (
@@ -1517,7 +1610,7 @@ export const AdminProducts: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex bg-slate-900 border border-slate-800 rounded-xl p-1 text-xs">
+          <div className="flex flex-wrap bg-slate-900 border border-slate-800 rounded-xl p-1 text-xs gap-1">
             <button
               onClick={() => setProductsSubTab('product_list')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition ${
@@ -1542,6 +1635,19 @@ export const AdminProducts: React.FC = () => {
               <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[10px] font-mono">
                 {categories.length}
               </span>
+            </button>
+            <button
+              id="admin-product-audit-btn"
+              onClick={() => openProductAuditPage()}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition text-amber-300 hover:text-white hover:bg-amber-600/20"
+            >
+              <History className="w-3.5 h-3.5 text-amber-400" />
+              <span>Product Audit</span>
+              {scopedProductAuditLogs.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-500/30 text-amber-300 text-[10px] font-mono">
+                  {scopedProductAuditLogs.length}
+                </span>
+              )}
             </button>
           </div>
 

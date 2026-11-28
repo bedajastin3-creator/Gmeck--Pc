@@ -11,7 +11,12 @@ import { CachedHomeSnapshot, HomeCacheService } from '../services/homeCacheServi
 export type StoresSubTab = 'stores' | 'inventory' | 'transfer' | 'list' | 'transfer_view';
 export type ShopsSubTab = 'list' | 'add';
 export type InventoryFilter = 'ALL' | 'SHOP' | 'STORE' | 'ADJUST' | 'ADJUSTMENT_LIST';
-export type ProductsSubTab = 'product_list' | 'add_product' | 'category_list' | 'add_category';
+export type ProductsSubTab =
+  | 'product_list'
+  | 'add_product'
+  | 'category_list'
+  | 'add_category'
+  | 'product_audit';
 export type PurchasesSubTab = 'list' | 'add' | 'returns' | 'suppliers';
 export type ExpensesSubTab = 'list' | 'add';
 export type SellersSubTab = 'list' | 'add';
