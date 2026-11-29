@@ -1519,10 +1519,11 @@ export const AdminStores: React.FC = () => {
         return;
       }
       if (transferStatus === 'COMPLETED' && nextQty > available) {
+        const srcLabel = selectedSourceLocation?.name || 'Source location';
         addToast({
           type: 'warning',
-          title: 'Stock Limit Reached',
-          description: `Only ${available.toLocaleString()} ${product.unit} available for "${product.name}".`,
+          title: 'Insufficient Source Stock',
+          description: `${srcLabel} has ${available.toLocaleString()} ${product.unit || 'pcs'} of "${product.name}", you cannot transfer ${nextQty}.`,
         });
         return;
       }
@@ -1632,10 +1633,12 @@ export const AdminStores: React.FC = () => {
       if (firstBad.isInvalidPrice) {
         setTransferError(`Enter a valid price (0 or greater) for "${firstBad.product.name}".`);
       } else if (firstBad.isExceeding) {
+        const srcLabel = selectedSourceLocation?.name || 'Selected source';
+        const unit = firstBad.product.unit || 'pcs';
         setTransferError(
           firstBad.available <= 0
-            ? `Only 0 ${firstBad.product.unit || 'pcs'} available for "${firstBad.product.name}". Enter 0 to copy it to the destination with 0 quantity.`
-            : `Quantity for "${firstBad.product.name}" (${firstBad.parsedQty}) exceeds available stock (${firstBad.available} ${firstBad.product.unit || 'pcs'}).`
+            ? `${srcLabel} has 0 ${unit} of "${firstBad.product.name}", you cannot transfer ${firstBad.parsedQty}. Enter 0 to copy it to the destination with 0 quantity.`
+            : `${srcLabel} has ${firstBad.available} ${unit} of "${firstBad.product.name}", you cannot transfer ${firstBad.parsedQty}.`
         );
       } else {
         setTransferError(
@@ -2132,32 +2135,6 @@ export const AdminStores: React.FC = () => {
       if (!res.success) {
         setEditProdError(res.error || 'Failed to update product.');
         return;
-      }
-
-      const oldTotal =
-        Number(editingProduct.currentStock || 0) + Number(editingProduct.storeStock || 0);
-      const newTotal = floorStk + nextStoreStockTotal;
-      if (oldTotal !== newTotal) {
-        const shopName = accessibleShops.find(s => s.id === editingProduct.shopId)?.name;
-        const adjMovement: InventoryMovement = {
-          id: generateUUID(),
-          shopId: editingProduct.shopId,
-          shopName,
-          storeId: selectedInventoryStore?.id || primaryStoreId,
-          productId: editingProduct.id,
-          productName: cleanName,
-          previousQty: oldTotal,
-          changeQty: newTotal - oldTotal,
-          newQty: newTotal,
-          type: 'ADJUSTMENT',
-          reason: `Manual edit in Stores Inventory${
-            selectedInventoryStore ? ` (${selectedInventoryStore.name})` : ''
-          }`,
-          userId: currentUser.id,
-          userName: currentUser.name,
-          createdAt: new Date().toISOString(),
-        };
-        db.saveMovements([adjMovement, ...db.getMovements()]);
       }
 
       addToast({
@@ -3645,18 +3622,26 @@ export const AdminStores: React.FC = () => {
                                     {entry.available.toLocaleString()} {entry.product.unit || 'pcs'}
                                   </span>
                                 </div>
+                                {entry.isExceeding && (
+                                  <div className="text-[10px] text-rose-400 font-semibold mt-0.5">
+                                    {selectedSourceLocation?.name || 'Source'} has {entry.available}{' '}
+                                    {entry.product.unit || 'pcs'}, you cannot transfer{' '}
+                                    {entry.parsedQty}.
+                                  </div>
+                                )}
                               </div>
 
                               <div className="w-[112px] shrink-0 flex items-center gap-1">
                                 <input
                                   type="number"
                                   min="0"
+                                  step="any"
                                   max={
                                     transferStatus === 'COMPLETED'
                                       ? entry.available
                                       : undefined
                                   }
-                                  inputMode="numeric"
+                                  inputMode="decimal"
                                   value={entry.qtyStr}
                                   onChange={e =>
                                     handleChangeSelectedTransferQty(

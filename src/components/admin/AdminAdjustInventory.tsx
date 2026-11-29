@@ -61,7 +61,7 @@ const CATEGORY_OPTIONS: { value: AdjustmentCategory; label: string; short: strin
 ];
 
 export const AdminAdjustInventory: React.FC = () => {
-  const { currentUser, dbState, addToast, openInventoryFilter } = useApp();
+  const { currentUser, dbState, addToast, openInventoryFilter, pullLatestNow } = useApp();
 
   const [selectedLocationFilter, setSelectedLocationFilter] = useState<string>('ALL');
   const [batchCategory, setBatchCategory] = useState<AdjustmentCategory>('CORRECTION');
@@ -254,9 +254,9 @@ export const AdminAdjustInventory: React.FC = () => {
       }
 
       const qty = hasStockKey
-        ? Math.max(0, Number(p.storeStocks?.[st.id] || 0))
+        ? Number(p.storeStocks?.[st.id] ?? 0)
         : hasDetailKey
-          ? Math.max(0, Number(p.storeDetails?.[st.id]?.quantity || 0))
+          ? Number(p.storeDetails?.[st.id]?.quantity ?? 0)
           : isLegacyFallback
             ? rawStoreStock
             : 0;
@@ -274,8 +274,9 @@ export const AdminAdjustInventory: React.FC = () => {
       });
     }
 
+    const rawShopQty = Number(p.currentStock || 0);
     const hasShopFloor =
-      Math.max(0, Number(p.currentStock || 0)) > 0 ||
+      rawShopQty !== 0 ||
       shopFloorHistoryProductIds.has(p.id) ||
       warehouseLocations.length === 0 ||
       selectedLocationFilter === `SHOP:${p.shopId}`;
@@ -289,7 +290,7 @@ export const AdminAdjustInventory: React.FC = () => {
         shopName,
         label: `Shop: ${shopName}`,
         shortLabel: `${shopName} (Shop)`,
-        currentQty: Math.max(0, Number(p.currentStock || 0)),
+        currentQty: rawShopQty,
       });
     }
     for (const wl of warehouseLocations) {
@@ -316,7 +317,7 @@ export const AdminAdjustInventory: React.FC = () => {
         shopName,
         label: `Shop: ${shopName}`,
         shortLabel: `${shopName} (Shop)`,
-        currentQty: Math.max(0, Number(p.currentStock || 0)),
+        currentQty: Number(p.currentStock || 0),
       });
       seenKeys.add(shopFloorKey);
     }
@@ -328,9 +329,9 @@ export const AdminAdjustInventory: React.FC = () => {
       if (seenKeys.has(storeKey)) continue;
       const qty =
         p.storeStocks && st.id in p.storeStocks
-          ? Math.max(0, Number(p.storeStocks[st.id] || 0))
+          ? Number(p.storeStocks[st.id] ?? 0)
           : p.storeDetails && st.id in p.storeDetails
-            ? Math.max(0, Number(p.storeDetails[st.id]?.quantity || 0))
+            ? Number(p.storeDetails[st.id]?.quantity ?? 0)
             : 0;
       result.push({
         key: storeKey,
@@ -433,7 +434,7 @@ export const AdminAdjustInventory: React.FC = () => {
         productId: product.id,
         locationKey: targetLoc.key,
         mode: defaultMode,
-        qtyInput: defaultMode === 'SET' ? String(targetLoc.currentQty) : '',
+        qtyInput: defaultMode === 'SET' ? String(Math.max(0, targetLoc.currentQty)) : '',
         category: batchCategory,
         note: '',
       },
@@ -472,9 +473,10 @@ export const AdminAdjustInventory: React.FC = () => {
         const nextMode = patch.mode ?? r.mode;
         let nextQtyInput = patch.qtyInput !== undefined ? patch.qtyInput : r.qtyInput;
         if (patch.locationKey && nextMode === 'SET' && nextLoc) {
-          nextQtyInput = String(nextLoc.currentQty);
+          nextQtyInput = String(Math.max(0, nextLoc.currentQty));
         } else if (patch.mode && patch.mode !== r.mode) {
-          nextQtyInput = patch.mode === 'SET' && nextLoc ? String(nextLoc.currentQty) : '';
+          nextQtyInput =
+            patch.mode === 'SET' && nextLoc ? String(Math.max(0, nextLoc.currentQty)) : '';
         }
         return {
           ...r,
@@ -521,21 +523,33 @@ export const AdminAdjustInventory: React.FC = () => {
         rowError = 'Product or location no longer available.';
       } else if (!Number.isFinite(parsedQty) || parsedQty < 0) {
         if (row.qtyInput.trim() !== '') {
-          rowError = 'Enter a valid non-negative number.';
+          rowError = 'Stock cannot be negative. Enter a valid number (0 or greater).';
         }
       } else if (row.mode === 'SET') {
-        newQty = Math.max(0, parsedQty);
-        delta = newQty - currentQty;
+        newQty = Number(parsedQty.toFixed(4));
+        delta = Number((newQty - currentQty).toFixed(4));
       } else if (row.mode === 'IN') {
-        newQty = currentQty + parsedQty;
-        delta = parsedQty;
-      } else if (row.mode === 'OUT') {
-        if (parsedQty > currentQty) {
-          rowError = `Exceeds available stock (${currentQty} ${product.unit || 'units'}).`;
+        const resulting = Number((currentQty + parsedQty).toFixed(4));
+        if (resulting < 0) {
+          rowError = `Adding ${parsedQty} to ${currentQty} still leaves negative stock (${resulting}). Use 'Set =' to set actual stock (≥ 0).`;
           newQty = currentQty;
           delta = 0;
         } else {
-          newQty = currentQty - parsedQty;
+          newQty = resulting;
+          delta = parsedQty;
+        }
+      } else if (row.mode === 'OUT') {
+        const avail = Math.max(0, currentQty);
+        const unit = product.unit || 'pcs';
+        if (parsedQty > avail) {
+          rowError =
+            currentQty < 0
+              ? `${location.shortLabel} has 0 available (DB shows ${currentQty} ${unit}); you cannot deduct ${parsedQty}. Use 'Set =' to fix negative stock.`
+              : `${location.shortLabel} has ${avail} ${unit}; you cannot deduct ${parsedQty}.`;
+          newQty = currentQty;
+          delta = 0;
+        } else {
+          newQty = Number((currentQty - parsedQty).toFixed(4));
           delta = -parsedQty;
         }
       }
@@ -624,7 +638,10 @@ export const AdminAdjustInventory: React.FC = () => {
         finalReason,
         currentUser,
         item.row.category as MovementType,
-        item.location.type === 'STORE' ? item.location.storeId : undefined
+        {
+          targetLocation: item.location.type === 'STORE' && item.location.storeId ? item.location.storeId : 'SHOP',
+          mode: item.row.mode,
+        }
       );
       if (res.success) {
         successCount += 1;
@@ -634,6 +651,10 @@ export const AdminAdjustInventory: React.FC = () => {
     }
 
     setIsSubmitting(false);
+
+    if (failures.length > 0) {
+      void pullLatestNow(true);
+    }
 
     if (successCount > 0) {
       addToast({
@@ -1058,7 +1079,7 @@ export const AdminAdjustInventory: React.FC = () => {
                               onChange={e =>
                                 handleUpdateRow(row.rowKey, { qtyInput: e.target.value })
                               }
-                              placeholder={row.mode === 'SET' ? String(currentQty) : '0'}
+                              placeholder={row.mode === 'SET' ? String(Math.max(0, currentQty)) : '0'}
                               className={`w-24 px-2.5 py-1.5 bg-slate-950 border rounded-lg text-sm font-bold text-white text-right focus:outline-none ${
                                 rowError
                                   ? 'border-rose-500 focus:border-rose-400'
@@ -1235,7 +1256,7 @@ export const AdminAdjustInventory: React.FC = () => {
                             onChange={e =>
                               handleUpdateRow(row.rowKey, { qtyInput: e.target.value })
                             }
-                            placeholder={row.mode === 'SET' ? String(currentQty) : '0'}
+                            placeholder={row.mode === 'SET' ? String(Math.max(0, currentQty)) : '0'}
                             className={`w-24 px-2.5 py-1.5 bg-slate-950 border rounded-lg text-sm font-bold text-white text-right ${
                               rowError ? 'border-rose-500' : 'border-slate-700'
                             }`}

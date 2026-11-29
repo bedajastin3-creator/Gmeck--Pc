@@ -399,7 +399,7 @@ export const AdminInventory: React.FC = () => {
   };
 
   const hasAssignedShopFloor = (p: Product): boolean => {
-    if (Math.max(0, Number(p.currentStock || 0)) > 0) return true;
+    if (Number(p.currentStock || 0) !== 0) return true;
     if (p.customFields?.assignedShopFloor) return true;
     if (p.storeStocks && Object.keys(p.storeStocks).some(sid => floorStoreIdSet.has(sid))) {
       return true;
@@ -426,7 +426,7 @@ export const AdminInventory: React.FC = () => {
         type: 'SHOP',
         label: shopObj ? `Shop: ${shopObj.name}` : 'Shop Floor',
         shortLabel: shopObj ? `${shopObj.name} (Shop)` : 'Shop',
-        currentQty: Math.max(0, Number(p.currentStock || 0)),
+        currentQty: Number(p.currentStock || 0),
       });
     }
 
@@ -663,7 +663,7 @@ export const AdminInventory: React.FC = () => {
     selectedProductLocations.length === 1
       ? selectedProductLocations[0]
       : selectedProductLocations.find(loc => loc.key === selectedAdjustLocationKey);
-  const inputQty = parseInt(quantityInput, 10) || 0;
+  const inputQty = parseFloat(quantityInput) || 0;
   const calculatedLossValue = selectedProduct ? inputQty * (selectedProduct.purchasePrice || 0) : 0;
 
   const openAdjustModalForProduct = (productId: string, preferredMode?: ShopLocationFilter) => {
@@ -738,7 +738,7 @@ export const AdminInventory: React.FC = () => {
       return;
     }
 
-    const qty = parseInt(quantityInput, 10);
+    const qty = parseFloat(quantityInput);
     if (!Number.isFinite(qty) || (adjustmentType === 'SET' ? qty < 0 : qty <= 0)) {
       setModalError(
         adjustmentType === 'SET'
@@ -749,22 +749,32 @@ export const AdminInventory: React.FC = () => {
     }
 
     const baseQty = targetLocation.currentQty;
+    const availQty = Math.max(0, baseQty);
     let newQty = baseQty;
     if (adjustmentType === 'IN') {
-      newQty = baseQty + qty;
-    } else if (adjustmentType === 'OUT') {
-      if (qty > baseQty) {
+      const candidate = Number((baseQty + qty).toFixed(4));
+      if (candidate < 0) {
         setModalError(
-          `Cannot deduct ${qty} ${targetProduct.unit}; only ${baseQty} ${targetProduct.unit} available in ${targetLocation.shortLabel}.`
+          `Adding ${qty} to ${baseQty} still leaves negative stock (${candidate}). Use "= Set Exact" to set actual stock (≥ 0).`
         );
         return;
       }
-      newQty = baseQty - qty;
+      newQty = candidate;
+    } else if (adjustmentType === 'OUT') {
+      if (qty > availQty) {
+        setModalError(
+          `${targetLocation.shortLabel} has ${availQty} ${targetProduct.unit}${
+            baseQty < 0 ? ` (DB shows ${baseQty})` : ''
+          }, you cannot deduct ${qty}.`
+        );
+        return;
+      }
+      newQty = Number((baseQty - qty).toFixed(4));
     } else if (adjustmentType === 'SET') {
-      newQty = qty;
+      newQty = Number(qty.toFixed(4));
     }
 
-    const delta = newQty - baseQty;
+    const delta = Number((newQty - baseQty).toFixed(4));
 
     const finalReason = reasonInput.trim()
       ? `[${adjustmentCategory}] ${reasonInput.trim()}`
@@ -776,7 +786,10 @@ export const AdminInventory: React.FC = () => {
       finalReason,
       currentUser,
       adjustmentCategory,
-      targetLocation.type === 'STORE' ? targetLocation.storeId : undefined
+      {
+        targetLocation: targetLocation.type === 'STORE' && targetLocation.storeId ? targetLocation.storeId : 'SHOP',
+        mode: adjustmentType,
+      }
     );
 
     if (res.success) {
@@ -1281,9 +1294,12 @@ export const AdminInventory: React.FC = () => {
   // STOCK ROW (Desktop Table) & CARD (Mobile)
   // ==============================
   const renderStockRow = (p: Product, mode: ShopLocationFilter = 'ALL') => {
-    const shopQty = Math.max(0, Number(p.currentStock || 0));
+    const rawShopQty = Number(p.currentStock || 0);
+    const shopQty = Math.max(0, rawShopQty);
     const storeQty = getProductStoreQty(p);
     const displayQty = mode === 'STORE' ? storeQty : mode === 'SHOP' ? shopQty : shopQty + storeQty;
+    const displayRawQty = mode === 'STORE' ? storeQty : mode === 'SHOP' ? rawShopQty : rawShopQty + storeQty;
+    const isNegativeDb = mode !== 'STORE' && rawShopQty < 0;
     const isLow = mode !== 'STORE' && shopQty <= p.minStock;
     const isOut = displayQty <= 0;
 
@@ -1354,8 +1370,15 @@ export const AdminInventory: React.FC = () => {
                       : 'bg-emerald-500/15 text-emerald-300'
               }`}
             >
-              {mode === 'ALL' ? `${shopQty} Shop` : `${displayQty} ${p.unit}`}
+              {mode === 'ALL'
+                ? `${isNegativeDb ? rawShopQty : shopQty} Shop`
+                : `${isNegativeDb ? displayRawQty : displayQty} ${p.unit}`}
             </span>
+            {isNegativeDb && (
+              <span className="font-mono text-[9px] text-rose-400 font-semibold">
+                Negative DB
+              </span>
+            )}
             {mode === 'ALL' && storeQty > 0 && (
               <span className="font-mono text-[10px] text-indigo-300">
                 + {storeQty} Store
@@ -1401,9 +1424,11 @@ export const AdminInventory: React.FC = () => {
   };
 
   const renderStockCard = (p: Product, mode: ShopLocationFilter = 'ALL') => {
-    const shopQty = Math.max(0, Number(p.currentStock || 0));
+    const rawShopQty = Number(p.currentStock || 0);
+    const shopQty = Math.max(0, rawShopQty);
     const storeQty = getProductStoreQty(p);
     const displayQty = mode === 'STORE' ? storeQty : shopQty;
+    const isNegativeDb = mode !== 'STORE' && rawShopQty < 0;
     const isLow = mode !== 'STORE' && shopQty <= p.minStock;
     const isOut = displayQty <= 0;
 
@@ -1483,7 +1508,7 @@ export const AdminInventory: React.FC = () => {
                       : 'text-emerald-400'
               }`}
             >
-              {displayQty} {p.unit}
+              {isNegativeDb ? rawShopQty : displayQty} {p.unit}
             </div>
             {mode === 'ALL' && storeQty > 0 && (
               <div className="font-mono text-[10px] text-blue-400 mt-0.5">
@@ -3041,7 +3066,8 @@ export const AdminInventory: React.FC = () => {
                 </label>
                 <input
                   type="number"
-                  inputMode="numeric"
+                  inputMode="decimal"
+                  step="any"
                   min="0"
                   required
                   value={quantityInput}

@@ -196,6 +196,10 @@ export class ProductService {
       return { success: false, error: 'Valid selling price is required.' };
     }
 
+    if (data.currentStock !== undefined && (!Number.isFinite(Number(data.currentStock)) || Number(data.currentStock) < 0)) {
+      return { success: false, error: 'Stock cannot be negative. Enter 0 or greater.' };
+    }
+
     const products = db.getProducts();
     const cleanSku = data.sku?.trim() || `SKU-${Date.now().toString().slice(-6)}`;
     const cleanBarcode = data.barcode?.trim() || `${Math.floor(100000000000 + Math.random() * 900000000000)}`;
@@ -404,6 +408,29 @@ export class ProductService {
       );
       if (dup) {
         return { success: false, error: `SKU '${updates.sku}' is already assigned in this shop.` };
+      }
+    }
+
+    if (
+      updates.currentStock !== undefined &&
+      (!Number.isFinite(Number(updates.currentStock)) || Number(updates.currentStock) < 0)
+    ) {
+      return { success: false, error: 'Floor stock cannot be negative. Enter 0 or greater.' };
+    }
+    if (
+      updates.storeStock !== undefined &&
+      (!Number.isFinite(Number(updates.storeStock)) || Number(updates.storeStock) < 0)
+    ) {
+      return { success: false, error: 'Store stock cannot be negative. Enter 0 or greater.' };
+    }
+    if (updates.storeStocks) {
+      for (const [sid, q] of Object.entries(updates.storeStocks)) {
+        if (!Number.isFinite(Number(q)) || Number(q) < 0) {
+          return {
+            success: false,
+            error: `Stock for store "${sid}" cannot be negative. Enter 0 or greater.`,
+          };
+        }
       }
     }
 

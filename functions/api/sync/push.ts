@@ -39,6 +39,13 @@ export async function onRequestPost(context: any) {
       );
     }
 
+    // Preflight atomic validation for stock transfer batches before mutating any rows
+    for (const op of operations) {
+      if (op?.operation === 'UPSERT_STOCK_TRANSFER' && Array.isArray(op?.payload?._sourceStockGuards)) {
+        await validateStockTransferSourceGuards(env.DB, op.payload._sourceStockGuards);
+      }
+    }
+
     const results: any[] = [];
     const errors: any[] = [];
 
@@ -543,17 +550,133 @@ async function insertProductAuditLog(db: any, audit: any): Promise<void> {
     .run();
 }
 
+function clampNonNegativeQty(val: any, fallback = 0): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Number(n.toFixed(4)));
+}
+
+function sanitizeStoreStocksObject(raw: any): Record<string, number> | null {
+  if (!raw) return null;
+  let obj: any = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    clean[k] = clampNonNegativeQty(v, 0);
+  }
+  return clean;
+}
+
+function sanitizeStoreDetailsObject(raw: any): Record<string, any> | null {
+  if (!raw) return null;
+  let obj: any = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object') {
+      const detail = v as Record<string, any>;
+      clean[k] = {
+        ...detail,
+        ...(detail.quantity !== undefined ? { quantity: clampNonNegativeQty(detail.quantity, 0) } : {}),
+      };
+    } else {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+async function validateSingleTransferSourceGuard(db: any, guard: any) {
+  if (!guard || !guard.productId) return;
+  const requestedQty = Number(guard.requestedQty || 0);
+  if (!Number.isFinite(requestedQty) || requestedQty <= 0) return;
+
+  const hasStoreCols = await ensureProductStoreColumns(db);
+  const row = hasStoreCols
+    ? await db
+        .prepare('SELECT id, name, unit, current_stock, store_stock, store_id, store_stocks FROM products WHERE id = ?')
+        .bind(guard.productId)
+        .first()
+    : await db
+        .prepare('SELECT id, name, unit, current_stock, store_stock FROM products WHERE id = ?')
+        .bind(guard.productId)
+        .first();
+
+  if (!row) {
+    throw new Error(`Product "${guard.productName || guard.productId}" was not found in database.`);
+  }
+
+  const prevHeld = Math.max(0, Number(guard.previousHeldQty || 0));
+  let liveAvail = 0;
+
+  if (guard.locationType === 'STORE' && guard.storeId) {
+    let parsedStocks: Record<string, number> = {};
+    if (hasStoreCols && row.store_stocks) {
+      try {
+        parsedStocks = JSON.parse(row.store_stocks);
+      } catch {
+        parsedStocks = {};
+      }
+    }
+    if (guard.storeId in parsedStocks) {
+      liveAvail = Math.max(0, Number(parsedStocks[guard.storeId] || 0));
+    } else if (!hasStoreCols || Object.keys(parsedStocks).length === 0) {
+      liveAvail =
+        !row.store_id || row.store_id === guard.storeId
+          ? Math.max(0, Number(row.store_stock || 0))
+          : 0;
+    } else {
+      liveAvail = 0;
+    }
+  } else {
+    liveAvail = Math.max(0, Number(row.current_stock || 0));
+  }
+
+  const effectiveAvail = Number((liveAvail + prevHeld).toFixed(4));
+  if (effectiveAvail < requestedQty - 0.0001) {
+    const locName = guard.locationName || 'Source location';
+    const unit = row.unit || guard.unit || 'pcs';
+    const prodName = row.name || guard.productName || 'Product';
+    throw new Error(`${locName} has ${effectiveAvail} ${unit} of "${prodName}", you cannot transfer ${requestedQty}.`);
+  }
+}
+
+async function validateStockTransferSourceGuards(db: any, guards: any[]) {
+  if (!Array.isArray(guards) || guards.length === 0) return;
+  for (const guard of guards) {
+    await validateSingleTransferSourceGuard(db, guard);
+  }
+}
+
 async function upsertProduct(db: any, product: any, operation?: string) {
+  if (operation === 'UPDATE_PRODUCT' && product._sourceStockGuard) {
+    await validateSingleTransferSourceGuard(db, product._sourceStockGuard);
+  }
+
   const hasExplicitStoreStock =
     product.storeStock !== undefined && product.storeStock !== null;
   const currentStock =
     product.storeId && !hasExplicitStoreStock
       ? 0
-      : Number(product.currentStock || 0);
+      : clampNonNegativeQty(product.currentStock, 0);
   const storeStock =
     product.storeId && !hasExplicitStoreStock
-      ? Number(product.currentStock ?? 0)
-      : Number(product.storeStock ?? 0);
+      ? clampNonNegativeQty(product.currentStock, 0)
+      : clampNonNegativeQty(product.storeStock, 0);
 
   await db
     .prepare(
@@ -594,7 +717,7 @@ async function upsertProduct(db: any, product: any, operation?: string) {
       product.purchasePrice || 0,
       currentStock,
       storeStock,
-      product.minStock !== undefined && product.minStock !== null ? Number(product.minStock) : 0,
+      product.minStock !== undefined && product.minStock !== null ? clampNonNegativeQty(product.minStock, 0) : 0,
       product.unit || 'pcs',
       product.status || 'ACTIVE',
       product.imageUrl || product.image_url || null,
@@ -608,20 +731,10 @@ async function upsertProduct(db: any, product: any, operation?: string) {
     const canPersistStoreCols = await ensureProductStoreColumns(db);
     if (canPersistStoreCols) {
       const storeIdVal = product.storeId || product.store_id || null;
-      const storeStocksJson = product.storeStocks
-        ? JSON.stringify(product.storeStocks)
-        : product.store_stocks
-          ? typeof product.store_stocks === 'string'
-            ? product.store_stocks
-            : JSON.stringify(product.store_stocks)
-          : null;
-      const storeDetailsJson = product.storeDetails
-        ? JSON.stringify(product.storeDetails)
-        : product.store_details
-          ? typeof product.store_details === 'string'
-            ? product.store_details
-            : JSON.stringify(product.store_details)
-          : null;
+      const sanitizedStocks = sanitizeStoreStocksObject(product.storeStocks ?? product.store_stocks);
+      const storeStocksJson = sanitizedStocks ? JSON.stringify(sanitizedStocks) : null;
+      const sanitizedDetails = sanitizeStoreDetailsObject(product.storeDetails ?? product.store_details);
+      const storeDetailsJson = sanitizedDetails ? JSON.stringify(sanitizedDetails) : null;
       const variationVal = product.variation || null;
       const customFieldsJson = product.customFields
         ? JSON.stringify(product.customFields)
@@ -1066,6 +1179,88 @@ async function applyWarehouseStoreStockDelta(
   return { prevStoreQty, nextStoreQty };
 }
 
+async function validateSaleItemsStockAvailability(
+  db: any,
+  shopName: string | null | undefined,
+  items: Array<{ productId?: string; productName?: string; quantity?: number }>
+) {
+  const requestedByProd = new Map<string, { qty: number; name: string }>();
+  for (const item of items || []) {
+    if (!item?.productId) continue;
+    const qty = Number(item.quantity || 0);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    const prev = requestedByProd.get(item.productId);
+    requestedByProd.set(item.productId, {
+      qty: Number(((prev?.qty || 0) + qty).toFixed(4)),
+      name: item.productName || prev?.name || 'Product',
+    });
+  }
+
+  for (const [productId, req] of requestedByProd.entries()) {
+    const prodRow = await db
+      .prepare('SELECT name, current_stock, unit FROM products WHERE id = ?')
+      .bind(productId)
+      .first();
+    if (!prodRow) continue;
+    const rawStock = Number(prodRow.current_stock || 0);
+    const avail = Math.max(0, rawStock);
+    if (avail < req.qty - 0.0001) {
+      const unit = prodRow.unit || 'pcs';
+      const pName = prodRow.name || req.name;
+      throw new Error(
+        rawStock < 0
+          ? `${shopName || 'Shop'} has 0 ${unit} available for "${pName}" (DB shows ${rawStock}), you cannot sell ${req.qty}.`
+          : `${shopName || 'Shop'} has ${avail} ${unit} of "${pName}", you cannot sell ${req.qty}.`
+      );
+    }
+  }
+}
+
+async function validateSaleEditStockAvailability(
+  db: any,
+  shopName: string | null | undefined,
+  oldItems: Array<{ productId?: string; productName?: string; quantity?: number }>,
+  newItems: Array<{ productId?: string; productName?: string; quantity?: number }>
+) {
+  const oldQtyByProd = new Map<string, number>();
+  const newQtyByProd = new Map<string, { qty: number; name: string }>();
+
+  for (const oi of oldItems || []) {
+    if (!oi?.productId) continue;
+    oldQtyByProd.set(oi.productId, Number(((oldQtyByProd.get(oi.productId) || 0) + Number(oi.quantity || 0)).toFixed(4)));
+  }
+  for (const ni of newItems || []) {
+    if (!ni?.productId) continue;
+    const prev = newQtyByProd.get(ni.productId);
+    newQtyByProd.set(ni.productId, {
+      qty: Number(((prev?.qty || 0) + Number(ni.quantity || 0)).toFixed(4)),
+      name: ni.productName || prev?.name || 'Product',
+    });
+  }
+
+  for (const [productId, info] of newQtyByProd.entries()) {
+    const oldQty = oldQtyByProd.get(productId) || 0;
+    const additionalNeeded = Number((info.qty - oldQty).toFixed(4));
+    if (additionalNeeded <= 0.0001) continue;
+
+    const prodRow = await db
+      .prepare('SELECT name, current_stock, unit FROM products WHERE id = ?')
+      .bind(productId)
+      .first();
+    if (!prodRow) continue;
+
+    const rawStock = Number(prodRow.current_stock || 0);
+    const avail = Math.max(0, rawStock);
+    if (avail < additionalNeeded - 0.0001) {
+      const unit = prodRow.unit || 'pcs';
+      const pName = prodRow.name || info.name;
+      throw new Error(
+        `${shopName || 'Shop'} has ${avail} ${unit} of "${pName}"${rawStock < 0 ? ` (DB shows ${rawStock})` : ''}, you cannot add ${additionalNeeded} more to this sale.`
+      );
+    }
+  }
+}
+
 async function applySaleItemsStockDelta(
   db: any,
   params: {
@@ -1135,7 +1330,7 @@ async function applySaleItemsStockDelta(
     if (!prodRow) continue;
 
     const prevQty = Number(prodRow.current_stock || 0);
-    const nextQty = Number((prevQty + netStockDelta).toFixed(4));
+    const nextQty = Number(Math.max(0, prevQty + netStockDelta).toFixed(4));
 
     await db
       .prepare('UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?')
@@ -1154,11 +1349,11 @@ async function applySaleItemsStockDelta(
       productId,
       productName: meta?.name || prodRow.name || 'Product',
       previousQty: prevQty,
-      changeQty: netStockDelta,
+      changeQty: Number((nextQty - prevQty).toFixed(4)),
       newQty: nextQty,
       type: 'CORRECTION',
       reason: reason || `Sale Edit ${receiptNumber || saleId}`,
-      costValue: Number((Math.abs(netStockDelta) * unitCost).toFixed(2)),
+      costValue: Number((Math.abs(nextQty - prevQty) * unitCost).toFixed(2)),
       referenceId: saleId,
       userId: userId || 'system',
       userName: userName || 'Staff',
@@ -1173,6 +1368,11 @@ async function createSale(db: any, sale: any) {
     .prepare('SELECT id FROM sales WHERE id = ?')
     .bind(sale.id)
     .first();
+
+  const items = sale.items || [];
+  if (!existingSale) {
+    await validateSaleItemsStockAvailability(db, sale.shopName, items);
+  }
 
   const assistantColOk = await ensureSalesAssistantColumn(db);
   if (assistantColOk) {
@@ -1249,7 +1449,6 @@ async function createSale(db: any, sale: any) {
   }
 
   const runningStock = new Map<string, number>();
-  const items = sale.items || [];
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
     const itemId = item.id || `${sale.id}-item-${idx}`;
@@ -1346,6 +1545,14 @@ async function updateSale(db: any, sale: any) {
     purchasePrice: Number(row.purchase_price || 0),
   }));
 
+  const newItems = sale.items || [];
+  await validateSaleEditStockAvailability(
+    db,
+    sale.shopName || existingSale?.shop_name,
+    oldItems,
+    newItems
+  );
+
   await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(sale.id).run();
 
   await db
@@ -1371,7 +1578,6 @@ async function updateSale(db: any, sale: any) {
     )
     .run();
 
-  const newItems = sale.items || [];
   for (const item of newItems) {
     await db
       .prepare(
@@ -2345,12 +2551,19 @@ async function reviewSaleEditRequest(db: any, request: any) {
         purchasePrice: Number(oi.purchase_price || 0),
       }));
 
+      const newItems = newValues.items || [];
+      await validateSaleEditStockAvailability(
+        db,
+        saleRow?.shop_name,
+        oldItems,
+        newItems
+      );
+
       await db
         .prepare('DELETE FROM sale_items WHERE sale_id = ?')
         .bind(saleId)
         .run();
 
-      const newItems = newValues.items || [];
       for (const item of newItems) {
         await db
           .prepare(
@@ -2531,6 +2744,178 @@ async function upsertUser(db: any, user: any) {
 }
 
 async function recordStockAdjustment(db: any, movement: any) {
+  const movementId = movement.id || crypto.randomUUID();
+  const existingMov = await db
+    .prepare('SELECT id FROM inventory_movements WHERE id = ?')
+    .bind(movementId)
+    .first();
+  if (existingMov) {
+    return;
+  }
+
+  const requestedNewQty = Number(movement.newQty);
+  if (!Number.isFinite(requestedNewQty) || requestedNewQty < 0) {
+    throw new Error(`Stock level cannot be negative (attempted ${movement.newQty}).`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const hasStoreCols = await ensureProductStoreColumns(db);
+  const existingProd = hasStoreCols
+    ? await db
+        .prepare('SELECT name, unit, shop_id, current_stock, store_stock, store_id, store_stocks, store_details, purchase_price FROM products WHERE id = ?')
+        .bind(movement.productId)
+        .first()
+    : await db
+        .prepare('SELECT name, unit, shop_id, current_stock, store_stock, purchase_price FROM products WHERE id = ?')
+        .bind(movement.productId)
+        .first();
+
+  if (!existingProd) {
+    throw new Error(`Product "${movement.productName || movement.productId}" was not found in database.`);
+  }
+
+  const unitLabel = existingProd.unit || 'pcs';
+  const prodName = existingProd.name || movement.productName || 'Product';
+  const mode = movement.adjustmentMode as ('SET' | 'IN' | 'OUT' | undefined);
+  const rawChange = Number(movement.changeQty || 0);
+  const effectiveShopId = movement.shopId || existingProd.shop_id || '';
+
+  let authoritativePrev = 0;
+  let authoritativeNew = clampNonNegativeQty(requestedNewQty, 0);
+
+  if (movement.storeId) {
+    let nextStoreStocks: Record<string, number> = {};
+    try {
+      if (existingProd.store_stocks) {
+        nextStoreStocks = sanitizeStoreStocksObject(existingProd.store_stocks) || {};
+      }
+    } catch {
+      nextStoreStocks = {};
+    }
+
+    if (movement.storeId in nextStoreStocks) {
+      authoritativePrev = Number(nextStoreStocks[movement.storeId] || 0);
+    } else if (!hasStoreCols || Object.keys(nextStoreStocks).length === 0) {
+      authoritativePrev =
+        !existingProd.store_id || existingProd.store_id === movement.storeId
+          ? Number(existingProd.store_stock || 0)
+          : 0;
+    } else {
+      authoritativePrev = 0;
+    }
+
+    const avail = Math.max(0, authoritativePrev);
+    if (mode === 'OUT' || (mode !== 'SET' && rawChange < 0)) {
+      const deductQty = Math.abs(rawChange);
+      if (deductQty > avail + 0.0001) {
+        throw new Error(
+          `${movement.storeName || 'Store'} has ${avail} ${unitLabel} of "${prodName}"${authoritativePrev < 0 ? ` (DB shows ${authoritativePrev})` : ''}, you cannot deduct ${deductQty}.`
+        );
+      }
+      authoritativeNew = Number((authoritativePrev - deductQty).toFixed(4));
+    } else if (mode === 'IN') {
+      const candidate = Number((authoritativePrev + Math.abs(rawChange)).toFixed(4));
+      if (candidate < 0) {
+        throw new Error(
+          `Adding ${Math.abs(rawChange)} to ${authoritativePrev} still leaves negative stock (${candidate}). Use 'Set =' to set exact stock (≥ 0).`
+        );
+      }
+      authoritativeNew = candidate;
+    }
+
+    if (authoritativeNew < 0) {
+      throw new Error(`Stock level in ${movement.storeName || 'Store'} cannot be negative (${authoritativeNew}).`);
+    }
+
+    nextStoreStocks[movement.storeId] = authoritativeNew;
+
+    let floorIds = new Set<string>();
+    try {
+      const floorRows = await db
+        .prepare('SELECT id FROM stores WHERE is_shop_floor = 1')
+        .all();
+      floorIds = new Set((floorRows?.results || []).map((r: any) => String(r.id)));
+    } catch {
+      floorIds = new Set<string>();
+    }
+    const nextTotalStoreStock = Number(
+      Object.entries(nextStoreStocks)
+        .reduce((sum, [sid, q]) => (floorIds.has(sid) ? sum : sum + Math.max(0, Number(q || 0))), 0)
+        .toFixed(4)
+    );
+
+    if (hasStoreCols) {
+      let nextStoreDetails: Record<string, any> = {};
+      if (movement.storeDetails && typeof movement.storeDetails === 'object') {
+        nextStoreDetails = sanitizeStoreDetailsObject(movement.storeDetails) || {};
+      } else if (existingProd.store_details) {
+        nextStoreDetails = sanitizeStoreDetailsObject(existingProd.store_details) || {};
+      }
+      const prevDet = nextStoreDetails[movement.storeId] || {};
+      nextStoreDetails[movement.storeId] = {
+        ...prevDet,
+        storeId: movement.storeId,
+        storeName: movement.storeName || prevDet.storeName || 'Store',
+        quantity: authoritativeNew,
+      };
+      await db
+        .prepare(
+          `UPDATE products SET store_stock = ?, store_stocks = ?, store_details = ?, updated_at = ? WHERE id = ?`
+        )
+        .bind(
+          nextTotalStoreStock,
+          JSON.stringify(nextStoreStocks),
+          JSON.stringify(nextStoreDetails),
+          nowIso,
+          movement.productId
+        )
+        .run();
+    } else {
+      await db
+        .prepare(`UPDATE products SET store_stock = ?, updated_at = ? WHERE id = ?`)
+        .bind(nextTotalStoreStock, nowIso, movement.productId)
+        .run();
+    }
+  } else {
+    authoritativePrev = Number(existingProd.current_stock || 0);
+    const avail = Math.max(0, authoritativePrev);
+    if (mode === 'OUT' || (mode !== 'SET' && rawChange < 0)) {
+      const deductQty = Math.abs(rawChange);
+      if (deductQty > avail + 0.0001) {
+        throw new Error(
+          `${movement.shopName || 'Shop'} has ${avail} ${unitLabel} of "${prodName}"${authoritativePrev < 0 ? ` (DB shows ${authoritativePrev})` : ''}, you cannot deduct ${deductQty}.`
+        );
+      }
+      authoritativeNew = Number((authoritativePrev - deductQty).toFixed(4));
+    } else if (mode === 'IN') {
+      const candidate = Number((authoritativePrev + Math.abs(rawChange)).toFixed(4));
+      if (candidate < 0) {
+        throw new Error(
+          `Adding ${Math.abs(rawChange)} to ${authoritativePrev} still leaves negative stock (${candidate}). Use 'Set =' to set exact stock (≥ 0).`
+        );
+      }
+      authoritativeNew = candidate;
+    }
+
+    if (authoritativeNew < 0) {
+      throw new Error(`Stock level in ${movement.shopName || 'Shop'} cannot be negative (${authoritativeNew}).`);
+    }
+
+    await db
+      .prepare(`UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?`)
+      .bind(authoritativeNew, nowIso, movement.productId)
+      .run();
+
+    await syncShopFloorStoreStocksMap(db, movement.productId, effectiveShopId, authoritativeNew, nowIso);
+  }
+
+  const authoritativeChange = Number((authoritativeNew - authoritativePrev).toFixed(4));
+  const unitCost = Number(existingProd.purchase_price || 0);
+  const authoritativeCost =
+    movement.costValue !== undefined && movement.costValue !== null && Math.abs(authoritativeChange - rawChange) < 0.0001
+      ? Number(movement.costValue)
+      : Number((Math.abs(authoritativeChange) * unitCost).toFixed(2));
+
   await db
     .prepare(
       `
@@ -2544,102 +2929,24 @@ async function recordStockAdjustment(db: any, movement: any) {
   `
     )
     .bind(
-      movement.id || crypto.randomUUID(),
-      movement.shopId,
+      movementId,
+      effectiveShopId,
       movement.shopName || null,
       movement.storeId || null,
       movement.productId,
-      movement.productName,
-      movement.previousQty || 0,
-      movement.changeQty || 0,
-      movement.newQty || 0,
+      prodName,
+      authoritativePrev,
+      authoritativeChange,
+      authoritativeNew,
       movement.type || 'ADJUSTMENT',
       movement.reason || '',
-      movement.costValue || null,
+      authoritativeCost,
       movement.referenceId || null,
       movement.userId,
       movement.userName,
-      movement.createdAt || new Date().toISOString()
+      movement.createdAt || nowIso
     )
     .run();
-
-  if (movement.storeId) {
-    const hasStoreCols = await ensureProductStoreColumns(db);
-    let existingProd: any = null;
-    if (hasStoreCols) {
-      try {
-        existingProd = await db
-          .prepare('SELECT store_stocks, store_details FROM products WHERE id = ?')
-          .bind(movement.productId)
-          .first();
-      } catch {
-        existingProd = null;
-      }
-    }
-
-    let nextStoreStocks: Record<string, number> = {};
-    if (movement.storeStocks && typeof movement.storeStocks === 'object') {
-      nextStoreStocks = movement.storeStocks;
-    } else {
-      try {
-        if (existingProd?.store_stocks) {
-          nextStoreStocks = JSON.parse(existingProd.store_stocks);
-        }
-      } catch {
-        nextStoreStocks = {};
-      }
-      nextStoreStocks[movement.storeId] = Math.max(0, Number(movement.newQty || 0));
-    }
-
-    let nextTotalStoreStock: number;
-    if (typeof movement.totalStoreStock === 'number' && Number.isFinite(movement.totalStoreStock)) {
-      nextTotalStoreStock = Math.max(0, movement.totalStoreStock);
-    } else {
-      let floorIds = new Set<string>();
-      try {
-        const floorRows = await db
-          .prepare('SELECT id FROM stores WHERE is_shop_floor = 1')
-          .all();
-        floorIds = new Set((floorRows?.results || []).map((r: any) => String(r.id)));
-      } catch {
-        floorIds = new Set<string>();
-      }
-      nextTotalStoreStock = Object.entries(nextStoreStocks).reduce(
-        (sum, [sid, q]) => (floorIds.has(sid) ? sum : sum + Math.max(0, Number(q || 0))),
-        0
-      );
-    }
-
-    if (hasStoreCols) {
-      const nextStoreDetailsStr = movement.storeDetails
-        ? JSON.stringify(movement.storeDetails)
-        : existingProd?.store_details || null;
-      await db
-        .prepare(
-          `UPDATE products SET store_stock = ?, store_stocks = ?, store_details = ?, updated_at = ? WHERE id = ?`
-        )
-        .bind(
-          nextTotalStoreStock,
-          JSON.stringify(nextStoreStocks),
-          nextStoreDetailsStr,
-          new Date().toISOString(),
-          movement.productId
-        )
-        .run();
-    } else {
-      await db
-        .prepare(`UPDATE products SET store_stock = ?, updated_at = ? WHERE id = ?`)
-        .bind(nextTotalStoreStock, new Date().toISOString(), movement.productId)
-        .run();
-    }
-  } else {
-    await db
-      .prepare(
-        `UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?`
-      )
-      .bind(movement.newQty, new Date().toISOString(), movement.productId)
-      .run();
-  }
 }
 
 let settingsFeatureColsChecked = false;
@@ -3019,18 +3326,20 @@ async function transferStoreToShop(db: any, transfer: any) {
 
   const product = await db
     .prepare(
-      'SELECT current_stock, store_stock, name FROM products WHERE id = ?'
+      'SELECT current_stock, store_stock, unit, name FROM products WHERE id = ?'
     )
     .bind(transfer.productId)
     .first();
 
   if (!product) throw new Error('Product not found');
 
-  const currentShopStock = Number(product.current_stock) || 0;
-  const currentStoreStock = Number(product.store_stock) || 0;
+  const currentShopStock = Math.max(0, Number(product.current_stock) || 0);
+  const currentStoreStock = Math.max(0, Number(product.store_stock) || 0);
 
   if (currentStoreStock < transfer.quantity) {
-    throw new Error(`Not enough stock in store. Available: ${currentStoreStock}`);
+    throw new Error(
+      `${transfer.storeName || 'Store'} has ${currentStoreStock} ${product.unit || 'pcs'} of "${product.name}", you cannot transfer ${transfer.quantity}.`
+    );
   }
 
   const newShopStock = currentShopStock + transfer.quantity;

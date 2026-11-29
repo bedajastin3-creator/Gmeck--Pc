@@ -147,6 +147,49 @@ function resolveLocationMeta(
   };
 }
 
+function buildTransferSourceGuards(
+  transfer: StockTransfer,
+  previousTransfer?: StockTransfer
+) {
+  const qtyByProd = new Map<string, { qty: number; name: string; unit: string }>();
+  for (const item of transfer.items || []) {
+    const q = Number(item.quantity || 0);
+    if (!item.productId || !Number.isFinite(q) || q <= 0) continue;
+    const prev = qtyByProd.get(item.productId);
+    qtyByProd.set(item.productId, {
+      qty: Number(((prev?.qty || 0) + q).toFixed(4)),
+      name: item.productName || prev?.name || 'Product',
+      unit: item.unit || prev?.unit || 'pcs',
+    });
+  }
+
+  const prevHeldByProd = new Map<string, number>();
+  if (
+    previousTransfer &&
+    previousTransfer.status === 'COMPLETED' &&
+    previousTransfer.sourceType === transfer.sourceType &&
+    previousTransfer.sourceId === transfer.sourceId
+  ) {
+    for (const pi of previousTransfer.items || []) {
+      const pq = Number(pi.quantity || 0);
+      if (pi.productId && pq > 0) {
+        prevHeldByProd.set(pi.productId, Number(((prevHeldByProd.get(pi.productId) || 0) + pq).toFixed(4)));
+      }
+    }
+  }
+
+  return Array.from(qtyByProd.entries()).map(([productId, info]) => ({
+    productId,
+    productName: info.name,
+    unit: info.unit,
+    locationType: transfer.sourceType,
+    storeId: transfer.sourceType === 'STORE' ? transfer.sourceId : undefined,
+    locationName: transfer.sourceName,
+    requestedQty: info.qty,
+    previousHeldQty: prevHeldByProd.get(productId) || 0,
+  }));
+}
+
 function applyCompletedTransferBalances(
   transfer: StockTransfer,
   direction: 1 | -1,
@@ -174,6 +217,35 @@ function applyCompletedTransferBalances(
       createdProducts,
       movements,
     };
+  }
+
+  if (direction === 1) {
+    const requestedTotals = new Map<string, number>();
+    for (const item of transfer.items) {
+      const qty = Number(item.quantity || 0);
+      if (qty > 0) {
+        requestedTotals.set(item.productId, Number(((requestedTotals.get(item.productId) || 0) + qty).toFixed(4)));
+      }
+    }
+    for (const [productId, totalReq] of requestedTotals.entries()) {
+      const srcProd = products.find(p => p.id === productId);
+      if (!srcProd) continue;
+      const srcShopStores = stores.filter(s => s.shopId === srcProd.shopId);
+      const srcStoreStocks = hydrateLegacyStoreStocksIfNeeded(srcProd, srcShopStores);
+      const currentAvail =
+        transfer.sourceType === 'STORE'
+          ? Math.max(0, Number(srcStoreStocks[transfer.sourceId] || 0))
+          : Math.max(0, Number(srcProd.currentStock || 0));
+      if (currentAvail < totalReq - 0.0001) {
+        return {
+          success: false,
+          error: `${transfer.sourceName} has ${currentAvail} ${srcProd.unit || 'pcs'} of "${srcProd.name}", you cannot transfer ${totalReq}.`,
+          updatedProductIds,
+          createdProducts,
+          movements,
+        };
+      }
+    }
   }
 
   for (const item of transfer.items) {
@@ -212,7 +284,7 @@ function applyCompletedTransferBalances(
         if (direction === 1 && currentAvail < qty) {
           return {
             success: false,
-            error: `Insufficient stock in ${transfer.sourceName} for "${srcProd.name}" (available: ${currentAvail}, requested: ${qty}).`,
+            error: `${transfer.sourceName} has ${currentAvail} ${srcProd.unit || 'pcs'} of "${srcProd.name}", you cannot transfer ${qty}.`,
             updatedProductIds,
             createdProducts,
             movements,
@@ -254,7 +326,7 @@ function applyCompletedTransferBalances(
         if (direction === 1 && currentAvail < qty) {
           return {
             success: false,
-            error: `Insufficient floor stock in ${transfer.sourceName} for "${srcProd.name}" (available: ${currentAvail}, requested: ${qty}).`,
+            error: `${transfer.sourceName} has ${currentAvail} ${srcProd.unit || 'pcs'} of "${srcProd.name}", you cannot transfer ${qty}.`,
             updatedProductIds,
             createdProducts,
             movements,
@@ -825,6 +897,12 @@ export class StoreService {
       return { success: false, error: applyRes.error || 'Transfer failed.' };
     }
 
+    const sourceStockGuards =
+      transfer.status === 'COMPLETED'
+        ? buildTransferSourceGuards(transfer)
+        : [];
+    const guardByProdId = new Map(sourceStockGuards.map(g => [g.productId, g]));
+
     const ops: CloudOperation[] = [];
     for (const createdProd of applyRes.createdProducts) {
       ops.push({
@@ -838,11 +916,12 @@ export class StoreService {
     for (const pid of applyRes.updatedProductIds) {
       const prod = finalProductMap.get(pid);
       if (prod) {
+        const guard = guardByProdId.get(pid);
         ops.push({
           operation: 'UPDATE_PRODUCT',
           entityType: 'PRODUCT',
           entityId: prod.id,
-          payload: prod,
+          payload: guard ? { ...prod, _sourceStockGuard: guard } : prod,
         });
       }
     }
@@ -850,7 +929,10 @@ export class StoreService {
       operation: 'UPSERT_STOCK_TRANSFER',
       entityType: 'STOCK_TRANSFER',
       entityId: transfer.id,
-      payload: transfer,
+      payload:
+        sourceStockGuards.length > 0
+          ? { ...transfer, _sourceStockGuards: sourceStockGuards }
+          : transfer,
     });
     for (const mov of applyRes.movements) {
       ops.push({
@@ -1018,6 +1100,12 @@ export class StoreService {
 
     applyRes.updatedProductIds.forEach(id => touchedIds.add(id));
 
+    const sourceStockGuards =
+      updatedTransfer.status === 'COMPLETED'
+        ? buildTransferSourceGuards(updatedTransfer, existing)
+        : [];
+    const guardByProdId = new Map(sourceStockGuards.map(g => [g.productId, g]));
+
     const ops: CloudOperation[] = [];
     for (const createdProd of applyRes.createdProducts) {
       ops.push({
@@ -1031,11 +1119,12 @@ export class StoreService {
     for (const pid of touchedIds) {
       const prod = finalProductMap.get(pid);
       if (prod) {
+        const guard = guardByProdId.get(pid);
         ops.push({
           operation: 'UPDATE_PRODUCT',
           entityType: 'PRODUCT',
           entityId: prod.id,
-          payload: prod,
+          payload: guard ? { ...prod, _sourceStockGuard: guard } : prod,
         });
       }
     }
@@ -1043,7 +1132,10 @@ export class StoreService {
       operation: 'UPSERT_STOCK_TRANSFER',
       entityType: 'STOCK_TRANSFER',
       entityId: updatedTransfer.id,
-      payload: updatedTransfer,
+      payload:
+        sourceStockGuards.length > 0
+          ? { ...updatedTransfer, _sourceStockGuards: sourceStockGuards }
+          : updatedTransfer,
     });
     for (const mov of applyRes.movements) {
       ops.push({

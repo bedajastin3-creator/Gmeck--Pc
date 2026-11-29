@@ -24,7 +24,7 @@ export class InventoryService {
     reason: string,
     currentUser: User,
     movementType: MovementType = 'ADJUSTMENT',
-    options?: { targetLocation?: 'SHOP' | string } | string
+    options?: { targetLocation?: 'SHOP' | string; mode?: 'SET' | 'IN' | 'OUT' } | string
   ): Promise<{ success: boolean; error?: string; lossValue?: number }> {
     if (!hasAdminAccess(currentUser) && !currentUser.permissions?.canManageInventory) {
       return { success: false, error: 'Permission Denied: You do not have permission to adjust stock levels.' };
@@ -46,12 +46,13 @@ export class InventoryService {
       return { success: false, error: 'Permission Denied: This product belongs to a shop outside your access scope.' };
     }
 
-    const safeNewQty = Math.max(0, Number((Number(newQuantity) || 0).toFixed(4)));
+    const parsedNewQty = Number(newQuantity);
     const allStores = db.getStores();
     const shop = db.getShops().find(s => s.id === prod.shopId);
     const floorStoreIds = new Set(allStores.filter(s => s.isShopFloor).map(s => s.id));
     const requestedLocation =
       typeof options === 'string' ? options.trim() : options?.targetLocation?.trim();
+    const requestedMode = typeof options === 'object' ? options?.mode : undefined;
     const targetStore =
       requestedLocation && requestedLocation !== 'SHOP' && !floorStoreIds.has(requestedLocation)
         ? allStores.find(s => s.id === requestedLocation && s.shopId === prod.shopId && !s.isShopFloor)
@@ -61,6 +62,18 @@ export class InventoryService {
       return { success: false, error: 'Selected store location was not found for this product.' };
     }
 
+    const locationLabel = targetStore ? targetStore.name : shop?.name || 'Shop';
+    if (!Number.isFinite(parsedNewQty) || parsedNewQty < 0) {
+      const availForLoc = targetStore
+        ? Math.max(0, Number(prod.storeStocks?.[targetStore.id] ?? 0))
+        : Math.max(0, Number(prod.currentStock || 0));
+      return {
+        success: false,
+        error: `Stock level cannot be negative (attempted ${newQuantity}). ${locationLabel} has ${availForLoc} ${prod.unit || 'pcs'}.`,
+      };
+    }
+
+    const safeNewQty = Number(parsedNewQty.toFixed(4));
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -80,10 +93,18 @@ export class InventoryService {
         nextStoreStocks[legacyStoreId] = Math.max(0, Number(prod.storeStock || 0));
       }
 
-      const prevQty = Math.max(0, Number(nextStoreStocks[targetStore.id] ?? 0));
-      const diff = safeNewQty - prevQty;
+      const prevQty = Number(nextStoreStocks[targetStore.id] ?? 0);
+      const availQty = Math.max(0, prevQty);
+      const diff = Number((safeNewQty - prevQty).toFixed(4));
 
-      if (diff === 0) {
+      if ((requestedMode === 'OUT' || (requestedMode !== 'SET' && diff < 0)) && Math.abs(diff) > availQty + 0.0001) {
+        return {
+          success: false,
+          error: `${targetStore.name} has ${availQty} ${prod.unit || 'pcs'}${prevQty < 0 ? ` (DB shows ${prevQty})` : ''}, you cannot deduct ${Math.abs(diff)}.`,
+        };
+      }
+
+      if (Math.abs(diff) <= 0.0001 && prevQty >= 0) {
         return { success: true };
       }
 
@@ -144,20 +165,17 @@ export class InventoryService {
         createdAt: nowIso,
       };
 
-      const commit = await SyncService.commitOperations([
-        {
-          operation: 'STOCK_ADJUSTMENT',
-          entityType: 'INVENTORY',
-          entityId: movement.id,
-          payload: movement,
+      const commit = await SyncService.commitOperation({
+        operation: 'STOCK_ADJUSTMENT',
+        entityType: 'INVENTORY',
+        entityId: movement.id,
+        payload: {
+          ...movement,
+          storeName: targetStore.name,
+          adjustmentMode: requestedMode || 'SET',
+          storeDetails: nextStoreDetails,
         },
-        {
-          operation: 'UPDATE_PRODUCT',
-          entityType: 'PRODUCT',
-          entityId: updatedProduct.id,
-          payload: updatedProduct,
-        },
-      ]);
+      });
       if (!commit.success) {
         return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
       }
@@ -181,11 +199,19 @@ export class InventoryService {
       return { success: true, lossValue: diff < 0 ? costValue : 0 };
     }
 
-    // Shop floor adjustment
-    const prevQty = Math.max(0, Number(prod.currentStock || 0));
-    const diff = safeNewQty - prevQty;
+    // Shop floor adjustment — preserve actual prevQty (even if < 0) so Set = 0 repairs DB
+    const prevQty = Number(prod.currentStock || 0);
+    const availQty = Math.max(0, prevQty);
+    const diff = Number((safeNewQty - prevQty).toFixed(4));
 
-    if (diff === 0) {
+    if ((requestedMode === 'OUT' || (requestedMode !== 'SET' && diff < 0)) && Math.abs(diff) > availQty + 0.0001) {
+      return {
+        success: false,
+        error: `${shop?.name || 'Shop'} has ${availQty} ${prod.unit || 'pcs'} of '${prod.name}'${prevQty < 0 ? ` (DB shows ${prevQty})` : ''}, you cannot deduct ${Math.abs(diff)}.`,
+      };
+    }
+
+    if (Math.abs(diff) <= 0.0001 && prevQty >= 0) {
       return { success: true };
     }
 
@@ -194,12 +220,10 @@ export class InventoryService {
     const shopFloorStores = allStores.filter(s => s.shopId === prod.shopId && s.isShopFloor);
     let nextStoreStocks = prod.storeStocks ? { ...prod.storeStocks } : undefined;
     let nextStoreDetails = prod.storeDetails ? { ...prod.storeDetails } : undefined;
-    let updatedFloorMap = false;
 
     for (const fl of shopFloorStores) {
       if (nextStoreStocks && fl.id in nextStoreStocks) {
         nextStoreStocks[fl.id] = safeNewQty;
-        updatedFloorMap = true;
       }
       if (nextStoreDetails && fl.id in nextStoreDetails) {
         const prevFloorDetail = nextStoreDetails[fl.id];
@@ -220,7 +244,6 @@ export class InventoryService {
             ? { importedPotentialProfit: Number((safeNewQty * (unitSell - unitBuy)).toFixed(2)) }
             : {}),
         };
-        updatedFloorMap = true;
       }
     }
 
@@ -249,24 +272,15 @@ export class InventoryService {
       createdAt: nowIso,
     };
 
-    const ops: any[] = [
-      {
-        operation: 'STOCK_ADJUSTMENT',
-        entityType: 'INVENTORY',
-        entityId: movement.id,
-        payload: movement,
+    const commit = await SyncService.commitOperation({
+      operation: 'STOCK_ADJUSTMENT',
+      entityType: 'INVENTORY',
+      entityId: movement.id,
+      payload: {
+        ...movement,
+        adjustmentMode: requestedMode || 'SET',
       },
-    ];
-    if (updatedFloorMap) {
-      ops.push({
-        operation: 'UPDATE_PRODUCT',
-        entityType: 'PRODUCT',
-        entityId: updatedProduct.id,
-        payload: updatedProduct,
-      });
-    }
-
-    const commit = await SyncService.commitOperations(ops);
+    });
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
@@ -312,7 +326,8 @@ export class InventoryService {
     const prod = products.find(p => p.id === productId);
     if (!prod) return { success: false, error: 'Product not found.' };
 
-    return this.adjustStock(productId, prod.currentStock + addQuantity, reason || 'Quick Stock In', currentUser);
+    const baseQty = Math.max(0, Number(prod.currentStock || 0));
+    return this.adjustStock(productId, Number((baseQty + addQuantity).toFixed(4)), reason || 'Quick Stock In', currentUser);
   }
 
   public static getMovements(productId?: string, shopId?: string): InventoryMovement[] {

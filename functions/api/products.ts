@@ -52,7 +52,9 @@ export async function onRequestPost(context: any) {
   `).bind(
     id, product.shopId, product.name, product.sku, product.barcode || null,
     product.categoryId, product.sellingPrice || 0, product.proposedSellingPrice || null,
-    product.purchasePrice || 0, product.currentStock || 0, product.minStock || 5,
+    product.purchasePrice || 0,
+    Math.max(0, Number(product.currentStock || 0)),
+    Math.max(0, Number(product.minStock ?? 5)),
     product.unit || 'pcs', product.status || 'ACTIVE',
     product.createdAt || now, now
   ).run();

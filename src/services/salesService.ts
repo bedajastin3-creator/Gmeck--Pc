@@ -57,9 +57,38 @@ export class SalesService {
     const products = db.getProducts();
     const settings = db.getSettings();
 
+    const requestedByProd = new Map<string, number>();
+    for (const itemInput of params.items) {
+      if (!itemInput.productId || !Number.isFinite(itemInput.quantity) || itemInput.quantity <= 0) {
+        return { success: false, error: 'All sale items must have a quantity greater than 0.' };
+      }
+      requestedByProd.set(
+        itemInput.productId,
+        Number(((requestedByProd.get(itemInput.productId) || 0) + Number(itemInput.quantity)).toFixed(4))
+      );
+    }
+
     const saleItems: SaleItem[] = [];
     let subtotal = 0;
     let totalCostOfGoods = 0;
+
+    for (const [productId, totalRequested] of requestedByProd.entries()) {
+      const product = products.find(p => p.id === productId && p.shopId === params.shopId);
+      if (!product) {
+        return { success: false, error: `Product not found in ${shop.name} (ID: ${productId})` };
+      }
+      const rawStock = Number(product.currentStock || 0);
+      const avail = Math.max(0, rawStock);
+      if (avail < totalRequested - 0.0001) {
+        return {
+          success: false,
+          error:
+            rawStock < 0
+              ? `${shop.name} has 0 ${product.unit} available for '${product.name}' (DB shows ${rawStock}), you cannot sell ${totalRequested}.`
+              : `${shop.name} has ${avail} ${product.unit} of '${product.name}', you cannot sell ${totalRequested}.`,
+        };
+      }
+    }
 
     for (const itemInput of params.items) {
       const product = products.find(p => p.id === itemInput.productId && p.shopId === params.shopId);
@@ -69,13 +98,6 @@ export class SalesService {
 
       if (product.status !== 'ACTIVE') {
         return { success: false, error: `Product '${product.name}' is inactive and cannot be sold.` };
-      }
-
-      if (product.currentStock < itemInput.quantity) {
-        return {
-          success: false,
-          error: `Insufficient stock in ${shop.name} for '${product.name}'. Available: ${product.currentStock} ${product.unit}, Requested: ${itemInput.quantity}`,
-        };
       }
 
       const itemTotal = itemInput.quantity * itemInput.unitPrice - (itemInput.discount || 0);
@@ -412,14 +434,43 @@ export class SalesService {
     }
 
     const products = db.getProducts();
+    const oldQtyByProd = new Map<string, number>();
+    const newQtyByProd = new Map<string, number>();
+    for (const oi of sale.items || []) {
+      oldQtyByProd.set(oi.productId, Number(((oldQtyByProd.get(oi.productId) || 0) + Number(oi.quantity || 0)).toFixed(4)));
+    }
+    for (const ni of newItems) {
+      if (!Number.isFinite(ni.quantity) || ni.quantity <= 0) {
+        return { success: false, error: 'All edited sale items must have quantity greater than 0.' };
+      }
+      newQtyByProd.set(ni.productId, Number(((newQtyByProd.get(ni.productId) || 0) + Number(ni.quantity)).toFixed(4)));
+    }
+
+    const saleShopName = sale.shopName || db.getShops().find(s => s.id === sale.shopId)?.name || 'Shop';
+    for (const [productId, newQty] of newQtyByProd.entries()) {
+      const product = products.find(p => p.id === productId);
+      if (!product) {
+        return { success: false, error: `Product not found: ${productId}` };
+      }
+      const oldQty = oldQtyByProd.get(productId) || 0;
+      const additionalNeeded = Number((newQty - oldQty).toFixed(4));
+      if (additionalNeeded > 0.0001) {
+        const rawStock = Number(product.currentStock || 0);
+        const avail = Math.max(0, rawStock);
+        if (avail < additionalNeeded - 0.0001) {
+          return {
+            success: false,
+            error: `${saleShopName} has ${avail} ${product.unit} of '${product.name}'${rawStock < 0 ? ` (DB shows ${rawStock})` : ''}, you cannot add ${additionalNeeded} more to this sale.`,
+          };
+        }
+      }
+    }
+
     let newSubtotal = 0;
     let newCostOfGoods = 0;
 
     const newSaleItems: SaleItem[] = newItems.map(itemInput => {
-      const product = products.find(p => p.id === itemInput.productId);
-      if (!product) {
-        throw new Error(`Product not found: ${itemInput.productId}`);
-      }
+      const product = products.find(p => p.id === itemInput.productId)!;
 
       const itemTotal = itemInput.quantity * itemInput.unitPrice - (itemInput.discount || 0);
       newSubtotal += itemTotal;
@@ -571,7 +622,7 @@ export class SalesService {
       if (prodIndex !== -1) {
         const prod = updatedProducts[prodIndex];
         const prevQty = Number(prod.currentStock || 0);
-        const nextQty = Number((prevQty + netStockDelta).toFixed(4));
+        const nextQty = Number(Math.max(0, prevQty + netStockDelta).toFixed(4));
         updatedProducts[prodIndex] = {
           ...prod,
           currentStock: nextQty,

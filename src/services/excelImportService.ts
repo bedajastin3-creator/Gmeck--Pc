@@ -268,16 +268,16 @@ export class ExcelImportService {
           const existing = allProducts[existingIndex];
           const nextPurchasePrice = buyPrice > 0 ? buyPrice : existing.purchasePrice;
           let updatedProduct: Product;
-          let prevQty = existing.currentStock || 0;
-          let newQty = prevQty + row.quantity;
+          let prevQty = Number(existing.currentStock || 0);
+          let newQty = Number((Math.max(0, prevQty) + row.quantity).toFixed(4));
 
           if (targetStore) {
             const nextStoreStocks: Record<string, number> = { ...(existing.storeStocks || {}) };
             const nextStoreDetails = { ...(existing.storeDetails || {}) };
 
             if (targetStore.isShopFloor) {
-              prevQty = existing.currentStock || 0;
-              newQty = prevQty + row.quantity;
+              prevQty = Number(existing.currentStock || 0);
+              newQty = Number((Math.max(0, prevQty) + row.quantity).toFixed(4));
               nextStoreStocks[targetStore.id] = newQty;
               nextStoreDetails[targetStore.id] = {
                 storeId: targetStore.id,
@@ -300,7 +300,7 @@ export class ExcelImportService {
               };
             } else {
               prevQty = Number(nextStoreStocks[targetStore.id] ?? (existing.storeId === targetStore.id ? existing.storeStock || 0 : 0));
-              newQty = prevQty + row.quantity;
+              newQty = Number((Math.max(0, prevQty) + row.quantity).toFixed(4));
               nextStoreStocks[targetStore.id] = newQty;
               nextStoreDetails[targetStore.id] = {
                 storeId: targetStore.id,

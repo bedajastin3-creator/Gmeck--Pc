@@ -357,11 +357,19 @@ export const AdminProducts: React.FC = () => {
       return;
     }
 
+    const parsedStock = currentStock.trim() === '' ? 0 : parseFloat(currentStock);
+    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+      setFormError('Stock quantity cannot be negative. Enter 0 or greater.');
+      setIsSaving(false);
+      return;
+    }
+    const safeStock = Number(parsedStock.toFixed(4));
+
     try {
       let result;
 
       if (editingProduct) {
-        const parsedMinStock = parseInt(minStock, 10);
+        const parsedMinStock = parseFloat(minStock);
         result = await ProductService.updateProduct(
           editingProduct.id,
           {
@@ -373,7 +381,7 @@ export const AdminProducts: React.FC = () => {
             categoryId,
             purchasePrice: pPrice,
             sellingPrice: sPrice,
-            currentStock: parseInt(currentStock, 10) || 0,
+            currentStock: safeStock,
             minStock: Number.isFinite(parsedMinStock) && parsedMinStock >= 0 ? parsedMinStock : 0,
             unit,
             images: productImages,
@@ -386,7 +394,7 @@ export const AdminProducts: React.FC = () => {
           setIsSaving(false);
           return;
         }
-        const parsedMinStock = parseInt(minStock, 10);
+        const parsedMinStock = parseFloat(minStock);
         result = await ProductService.createProduct(
           {
             shopId: productShopId,
@@ -398,7 +406,7 @@ export const AdminProducts: React.FC = () => {
             categoryId,
             purchasePrice: pPrice,
             sellingPrice: sPrice,
-            currentStock: parseInt(currentStock, 10) || 0,
+            currentStock: safeStock,
             minStock: Number.isFinite(parsedMinStock) && parsedMinStock >= 0 ? parsedMinStock : 0,
             unit,
             images: productImages,
@@ -1275,12 +1283,18 @@ export const AdminProducts: React.FC = () => {
                 <input
                   type="number"
                   min="0"
-                  inputMode="numeric"
+                  step="any"
+                  inputMode="decimal"
                   value={currentStock}
                   onChange={e => setCurrentStock(e.target.value)}
                   placeholder="0"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white font-mono placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
+                {editingProduct && Number(editingProduct.currentStock || 0) < 0 && (
+                  <p className="text-[11px] text-rose-400 font-medium mt-1">
+                    DB currently shows negative stock ({editingProduct.currentStock}). Enter 0 or actual count to fix it.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1288,7 +1302,8 @@ export const AdminProducts: React.FC = () => {
                 <input
                   type="number"
                   min="0"
-                  inputMode="numeric"
+                  step="any"
+                  inputMode="decimal"
                   value={minStock}
                   onChange={e => setMinStock(e.target.value)}
                   placeholder="0"

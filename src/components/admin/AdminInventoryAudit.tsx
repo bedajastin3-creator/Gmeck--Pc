@@ -323,11 +323,44 @@ export const AdminInventoryAudit: React.FC<AdminInventoryAuditProps> = ({
       lastMovementAt: string;
     }> = [];
 
+    const negativeStockItems: Array<{
+      productId: string;
+      productName: string;
+      sku: string;
+      locationLabel: string;
+      qty: number;
+    }> = [];
+
     for (const prod of scopedProducts) {
       if (shopFilter !== 'ALL' && prod.shopId !== shopFilter) continue;
       if (initialProductId && prod.id !== initialProductId) continue;
 
+      const rawFloor = Number(prod.currentStock || 0);
+      if (rawFloor < 0) {
+        negativeStockItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          sku: prod.sku || '',
+          locationLabel: `Shop Floor (${shopNameById.get(prod.shopId) || 'Shop'})`,
+          qty: rawFloor,
+        });
+      }
+
       if (prod.storeStocks) {
+        for (const [sid, rawVal] of Object.entries(prod.storeStocks)) {
+          if (floorStoreIdSet.has(sid)) continue;
+          const numVal = Number(rawVal || 0);
+          if (numVal < 0) {
+            const st = storeById.get(sid);
+            negativeStockItems.push({
+              productId: prod.id,
+              productName: prod.name,
+              sku: prod.sku || '',
+              locationLabel: `Store: ${st?.name || sid}`,
+              qty: numVal,
+            });
+          }
+        }
         const warehouseKeys = Object.keys(prod.storeStocks).filter(
           sid => !floorStoreIdSet.has(sid)
         );
@@ -379,12 +412,16 @@ export const AdminInventoryAudit: React.FC<AdminInventoryAuditProps> = ({
       mathMismatches,
       storeTotalMismatches,
       balanceDiscrepancies,
+      negativeStockItems,
       latestIds,
       mismatchedLatestIds,
       mathMismatchIds,
       checkedLocationsCount: latestMovementByProdLoc.size,
       totalIssueCount:
-        mathMismatches.length + storeTotalMismatches.length + balanceDiscrepancies.length,
+        mathMismatches.length +
+        storeTotalMismatches.length +
+        balanceDiscrepancies.length +
+        negativeStockItems.length,
     };
   }, [
     scopedMovements,
@@ -693,6 +730,21 @@ export const AdminInventoryAudit: React.FC<AdminInventoryAuditProps> = ({
 
         {showConsistencyDetails && consistencyAudit.totalIssueCount > 0 && (
           <div className="mt-3 pt-3 border-t border-amber-500/25 space-y-2 text-[11px]">
+            {consistencyAudit.negativeStockItems.map(neg => (
+              <div
+                key={`neg-${neg.productId}-${neg.locationLabel}`}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-rose-950/40 border border-rose-500/35"
+              >
+                <div className="min-w-0">
+                  <span className="font-semibold text-white">{neg.productName}</span>
+                  {neg.sku && <span className="text-slate-400 font-mono ml-2">({neg.sku})</span>}
+                  <span className="text-rose-300 ml-2">• {neg.locationLabel}</span>
+                </div>
+                <div className="font-mono text-rose-300">
+                  Negative DB Stock: <strong>{formatQty(neg.qty)}</strong> (Fix in Adjust Inventory via Set =)
+                </div>
+              </div>
+            ))}
             {consistencyAudit.balanceDiscrepancies.map(d => (
               <div
                 key={`${d.productId}-${d.locationLabel}`}
