@@ -428,7 +428,6 @@ export const AdminAdjustInventory: React.FC = () => {
     const defaultMode: AdjustmentMode = isLossCategory ? 'OUT' : 'SET';
 
     setRows(prev => [
-      ...prev,
       {
         rowKey,
         productId: product.id,
@@ -438,6 +437,7 @@ export const AdminAdjustInventory: React.FC = () => {
         category: batchCategory,
         note: '',
       },
+      ...prev,
     ]);
     setSearchQuery('');
   };

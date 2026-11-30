@@ -13,6 +13,7 @@ export interface ExcelExportResult {
 
 // These 4 headers match ExcelImportService.detectHeaders() exactly
 const IMPORT_HEADERS = ['Product Name', 'Buying Price', 'Selling Price', 'Quantity'];
+const PRODUCT_EXPORT_HEADERS = ['Product Name', 'SKU', 'Buying Price', 'Selling Price', 'Quantity'];
 
 function todayStamp(): string {
   const d = new Date();
@@ -36,6 +37,7 @@ function autoColWidths(rows: any[][]): { wch: number }[] {
 function productToRow(p: Product): (string | number)[] {
   return [
     p.name || '',
+    p.sku || '',
     p.purchasePrice ?? 0,
     p.sellingPrice ?? 0,
     p.currentStock ?? 0,
@@ -56,7 +58,7 @@ export class ExcelExportService {
         return { success: false, fileName: '', error: 'No products found for this shop.' };
       }
 
-      const aoa: any[][] = [IMPORT_HEADERS, ...filtered.map(productToRow)];
+      const aoa: any[][] = [PRODUCT_EXPORT_HEADERS, ...filtered.map(productToRow)];
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws['!cols'] = autoColWidths(aoa);
 

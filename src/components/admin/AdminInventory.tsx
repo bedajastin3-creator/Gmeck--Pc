@@ -20,6 +20,7 @@ import {
   FileText,
   FileSpreadsheet,
   Download,
+  Pencil,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { InventoryService } from '../../services/inventoryService';
@@ -147,6 +148,14 @@ export const AdminInventory: React.FC = () => {
   const [quantityInput, setQuantityInput] = useState('0');
   const [reasonInput, setReasonInput] = useState('');
   const [modalError, setModalError] = useState('');
+
+  // Quick Edit Stock Quantity Modal (fix mistaken quantities directly in Inventory List)
+  const [editQtyProductId, setEditQtyProductId] = useState('');
+  const [editQtyLocationKey, setEditQtyLocationKey] = useState('');
+  const [editQtyInput, setEditQtyInput] = useState('');
+  const [editQtyReason, setEditQtyReason] = useState('');
+  const [editQtyError, setEditQtyError] = useState('');
+  const [isSavingEditQty, setIsSavingEditQty] = useState(false);
 
   useEffect(() => {
     if (movementPeriod === 'CUSTOM') return;
@@ -809,6 +818,114 @@ export const AdminInventory: React.FC = () => {
   };
 
   // ==============================
+  // QUICK EDIT QUANTITY MODAL (Inventory List)
+  // ==============================
+  const editQtyProduct = visibleProducts.find(p => p.id === editQtyProductId);
+  const editQtyLocations = getProductAdjustmentLocations(editQtyProduct);
+  const editQtyTargetLocation =
+    editQtyLocations.length === 1
+      ? editQtyLocations[0]
+      : editQtyLocations.find(loc => loc.key === editQtyLocationKey) || editQtyLocations[0];
+
+  const openEditQtyModal = (product: Product, preferredMode?: ShopLocationFilter) => {
+    const locs = getProductAdjustmentLocations(product);
+    let chosenLoc = locs[0];
+    if (preferredMode === 'STORE') {
+      chosenLoc = locs.find(l => l.type === 'STORE') || locs[0];
+    } else if (preferredMode === 'SHOP') {
+      chosenLoc = locs.find(l => l.type === 'SHOP') || locs[0];
+    }
+    const startQty = chosenLoc ? chosenLoc.currentQty : Number(product.currentStock || 0);
+    setEditQtyProductId(product.id);
+    setEditQtyLocationKey(chosenLoc?.key || 'SHOP');
+    setEditQtyInput(String(Math.max(0, startQty)));
+    setEditQtyReason('');
+    setEditQtyError('');
+  };
+
+  const closeEditQtyModal = () => {
+    if (isSavingEditQty) return;
+    setEditQtyProductId('');
+    setEditQtyLocationKey('');
+    setEditQtyInput('');
+    setEditQtyReason('');
+    setEditQtyError('');
+  };
+
+  const handleSaveEditQty = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSavingEditQty) return;
+    setEditQtyError('');
+
+    if (!editQtyProduct) {
+      setEditQtyError('Product not found.');
+      return;
+    }
+
+    const locs = getProductAdjustmentLocations(editQtyProduct);
+    const targetLoc =
+      locs.length === 1
+        ? locs[0]
+        : locs.find(l => l.key === editQtyLocationKey) || locs[0];
+    if (!targetLoc) {
+      setEditQtyError('Please select a valid location for this product.');
+      return;
+    }
+
+    const parsedQty = editQtyInput.trim() === '' ? NaN : Number(editQtyInput);
+    if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+      setEditQtyError('Quantity must be 0 or greater.');
+      return;
+    }
+
+    const safeNewQty = Number(parsedQty.toFixed(4));
+    const currentLocQty = Number(targetLoc.currentQty || 0);
+    const diff = Number((safeNewQty - currentLocQty).toFixed(4));
+
+    if (Math.abs(diff) <= 0.0001 && currentLocQty >= 0) {
+      setEditQtyError(`Quantity in ${targetLoc.shortLabel} is already ${currentLocQty} ${editQtyProduct.unit}.`);
+      return;
+    }
+
+    const finalReason = editQtyReason.trim()
+      ? `[EDIT_QUANTITY] ${editQtyReason.trim()}`
+      : `[EDIT_QUANTITY] Quantity edited in Inventory List (${currentLocQty} → ${safeNewQty})`;
+
+    setIsSavingEditQty(true);
+    try {
+      const res = await InventoryService.adjustStock(
+        editQtyProduct.id,
+        safeNewQty,
+        finalReason,
+        currentUser,
+        'CORRECTION',
+        {
+          targetLocation:
+            targetLoc.type === 'STORE' && targetLoc.storeId ? targetLoc.storeId : 'SHOP',
+          mode: 'SET',
+        }
+      );
+
+      if (res.success) {
+        addToast({
+          type: 'success',
+          title: 'Quantity Updated',
+          description: `'${editQtyProduct.name}' (${targetLoc.shortLabel}) changed from ${currentLocQty} to ${safeNewQty} ${editQtyProduct.unit}.`,
+        });
+        setEditQtyProductId('');
+        setEditQtyLocationKey('');
+        setEditQtyInput('');
+        setEditQtyReason('');
+        setEditQtyError('');
+      } else {
+        setEditQtyError(res.error || 'Failed to update stock quantity.');
+      }
+    } finally {
+      setIsSavingEditQty(false);
+    }
+  };
+
+  // ==============================
   // DOWNLOAD INVENTORY PDF & EXCEL (Respects All / Shop / Store selection)
   // ==============================
   const buildWarehouseBreakdown = (p: Product): string => {
@@ -1412,6 +1529,15 @@ export const AdminInventory: React.FC = () => {
               <History className="w-3.5 h-3.5" />
             </button>
             <button
+              type="button"
+              onClick={() => openEditQtyModal(p, mode)}
+              title="Edit stock quantity"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 text-[11px] font-semibold transition"
+            >
+              <Pencil className="w-3 h-3" />
+              <span>Edit</span>
+            </button>
+            <button
               onClick={() => openAdjustModalForProduct(p.id, mode)}
               className="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-[11px] font-semibold transition"
             >
@@ -1482,6 +1608,15 @@ export const AdminInventory: React.FC = () => {
               className="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 transition"
             >
               <History className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => openEditQtyModal(p, mode)}
+              title="Edit stock quantity"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-600 active:bg-emerald-700 text-emerald-300 hover:text-white border border-emerald-500/30 text-xs font-semibold transition"
+            >
+              <Pencil className="w-3 h-3" />
+              <span>Edit</span>
             </button>
             <button
               onClick={() => openAdjustModalForProduct(p.id, mode)}
@@ -3115,6 +3250,185 @@ export const AdminInventory: React.FC = () => {
                   className="px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold shadow transition"
                 >
                   Apply Adjustment
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Edit Stock Quantity Modal */}
+      {editQtyProduct && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm sm:p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-md w-full p-4 sm:p-6 shadow-2xl max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-5 h-5 text-emerald-400" />
+                <h3 className="text-base font-bold text-white">Edit Stock Quantity</h3>
+              </div>
+              <button
+                type="button"
+                onClick={closeEditQtyModal}
+                disabled={isSavingEditQty}
+                className="text-slate-400 hover:text-white p-1 disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editQtyError && (
+              <div className="mb-4 p-3 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs">
+                {editQtyError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveEditQty} className="space-y-4 text-xs">
+              <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+                <ProductThumbnail product={editQtyProduct} size="sm" />
+                <div className="min-w-0 flex-1">
+                  <div className="font-bold text-white truncate">
+                    {editQtyProduct.name}
+                    {editQtyProduct.variation ? ` (${editQtyProduct.variation})` : ''}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                    SKU: {editQtyProduct.sku} · Unit: {editQtyProduct.unit || 'pcs'}
+                  </div>
+                </div>
+              </div>
+
+              {editQtyLocations.length > 1 ? (
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1">
+                    Location to Edit *
+                  </label>
+                  <select
+                    value={editQtyTargetLocation?.key || ''}
+                    onChange={e => {
+                      const nextKey = e.target.value;
+                      setEditQtyLocationKey(nextKey);
+                      const nextLoc = editQtyLocations.find(l => l.key === nextKey);
+                      if (nextLoc) {
+                        setEditQtyInput(String(Math.max(0, nextLoc.currentQty)));
+                      }
+                      setEditQtyError('');
+                    }}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  >
+                    {editQtyLocations.map(loc => (
+                      <option key={loc.key} value={loc.key}>
+                        {loc.label} (Current: {loc.currentQty} {editQtyProduct.unit})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                editQtyTargetLocation && (
+                  <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800">
+                    <span className="text-slate-400 font-medium">Location</span>
+                    <span className="font-semibold text-emerald-300">
+                      {editQtyTargetLocation.label}
+                    </span>
+                  </div>
+                )
+              )}
+
+              {editQtyTargetLocation && (() => {
+                const curr = Number(editQtyTargetLocation.currentQty || 0);
+                const parsed = editQtyInput.trim() === '' ? NaN : Number(editQtyInput);
+                const validPreview = Number.isFinite(parsed) && parsed >= 0;
+                const diff = validPreview ? Number((parsed - curr).toFixed(4)) : 0;
+
+                return (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                          Current Quantity
+                        </div>
+                        <div
+                          className={`mt-1 text-base font-mono font-bold ${
+                            curr < 0 ? 'text-rose-400' : 'text-slate-200'
+                          }`}
+                        >
+                          {curr} {editQtyProduct.unit}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-slate-300 font-medium mb-1">
+                          Correct Quantity *
+                        </label>
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          step="any"
+                          min="0"
+                          required
+                          autoFocus
+                          value={editQtyInput}
+                          onChange={e => {
+                            setEditQtyInput(e.target.value);
+                            setEditQtyError('');
+                          }}
+                          className="w-full bg-slate-950 border border-emerald-500/50 rounded-lg px-3 py-2.5 text-white text-sm font-mono font-bold focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                        />
+                      </div>
+                    </div>
+
+                    {validPreview && (
+                      <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-slate-400">Change Preview</span>
+                        <span className="font-mono font-bold">
+                          <span className="text-slate-400">{curr}</span>{' '}
+                          <span className="text-slate-600">→</span>{' '}
+                          <span className="text-white">{Number(parsed.toFixed(4))}</span>
+                          {diff !== 0 && (
+                            <span
+                              className={`ml-2 px-1.5 py-0.5 rounded text-[10px] ${
+                                diff > 0
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {diff > 0 ? `+${diff}` : diff} {editQtyProduct.unit}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">
+                  Reason / Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={editQtyReason}
+                  onChange={e => setEditQtyReason(e.target.value)}
+                  placeholder="e.g. Entered wrong quantity by mistake..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div className="pt-3 border-t border-slate-800 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeEditQtyModal}
+                  disabled={isSavingEditQty}
+                  className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEditQty}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold shadow transition"
+                >
+                  {isSavingEditQty && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isSavingEditQty ? 'Saving...' : 'Save Quantity'}</span>
                 </button>
               </div>
             </form>
