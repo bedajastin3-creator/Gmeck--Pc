@@ -67,6 +67,7 @@ function formatRecordRow(row: any) {
     customerName: row.customer_name,
     phoneNumber: row.phone_number,
     imageUrls: parseImageUrls(row.image_urls),
+    imei: row.imei || undefined,
     saleId: row.sale_id || undefined,
     receiptNumber: row.receipt_number || undefined,
     shopId: row.shop_id || undefined,
@@ -76,6 +77,27 @@ function formatRecordRow(row: any) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+let imeiColChecked = false;
+let hasImeiCol = false;
+
+async function ensureImeiColumn(db: any): Promise<boolean> {
+  if (imeiColChecked) return hasImeiCol;
+  imeiColChecked = true;
+  try {
+    const info = await db.prepare('PRAGMA table_info(customer_records)').all();
+    const cols = new Set(
+      (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+    );
+    if (!cols.has('imei')) {
+      await db.prepare('ALTER TABLE customer_records ADD COLUMN imei TEXT').run();
+    }
+    hasImeiCol = true;
+  } catch {
+    hasImeiCol = false;
+  }
+  return hasImeiCol;
 }
 
 function validateRequestHeaders(request: Request): Response | null {
@@ -107,9 +129,8 @@ export async function onRequestGet(context: any) {
   }
 
   try {
-    const row = await env.DB.prepare(
-      'SELECT id, customer_name, phone_number, image_urls, created_at, updated_at FROM customer_records WHERE id = ?'
-    )
+    await ensureImeiColumn(env.DB);
+    const row = await env.DB.prepare('SELECT * FROM customer_records WHERE id = ?')
       .bind(id)
       .first();
 
@@ -136,6 +157,8 @@ export async function onRequestPut(context: any) {
   }
 
   try {
+    const imeiAvailable = await ensureImeiColumn(env.DB);
+
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== 'object') {
       return jsonResponse({ success: false, error: 'Invalid JSON request body' }, 400);
@@ -158,6 +181,10 @@ export async function onRequestPut(context: any) {
       body.imageUrls !== undefined || body.image_urls !== undefined
         ? parseImageUrls(body.imageUrls ?? body.image_urls)
         : parseImageUrls(existing.image_urls);
+    const imei =
+      body.imei !== undefined
+        ? String(body.imei ?? '').trim().slice(0, 240) || null
+        : existing.imei ?? null;
 
     if (!customerName || customerName.length > 200) {
       return jsonResponse({ success: false, error: 'Invalid customer name' }, 400);
@@ -167,26 +194,38 @@ export async function onRequestPut(context: any) {
     }
 
     const now = new Date().toISOString();
-    await env.DB.prepare(
+    if (imeiAvailable) {
+      await env.DB.prepare(
+        `
+        UPDATE customer_records
+        SET customer_name = ?, phone_number = ?, image_urls = ?, imei = ?, updated_at = ?
+        WHERE id = ?
       `
-      UPDATE customer_records
-      SET customer_name = ?, phone_number = ?, image_urls = ?, updated_at = ?
-      WHERE id = ?
-    `
-    )
-      .bind(customerName, phoneNumber, JSON.stringify(imageUrls), now, id)
-      .run();
+      )
+        .bind(customerName, phoneNumber, JSON.stringify(imageUrls), imei, now, id)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `
+        UPDATE customer_records
+        SET customer_name = ?, phone_number = ?, image_urls = ?, updated_at = ?
+        WHERE id = ?
+      `
+      )
+        .bind(customerName, phoneNumber, JSON.stringify(imageUrls), now, id)
+        .run();
+    }
 
     return jsonResponse({
       success: true,
-      record: {
-        id,
-        customerName,
-        phoneNumber,
-        imageUrls,
-        createdAt: existing.created_at,
-        updatedAt: now,
-      },
+      record: formatRecordRow({
+        ...existing,
+        customer_name: customerName,
+        phone_number: phoneNumber,
+        image_urls: JSON.stringify(imageUrls),
+        imei,
+        updated_at: now,
+      }),
     });
   } catch (error: any) {
     return jsonResponse(
