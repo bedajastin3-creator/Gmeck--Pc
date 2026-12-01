@@ -8,7 +8,7 @@ const ALLOWED_IMAGE_TYPES = new Set([
   'image/heif',
 ]);
 
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB for original uncompressed photos
 
 function sanitizeSegment(input: string, fallback: string): string {
   const cleaned = String(input || '')
@@ -56,7 +56,7 @@ export async function onRequestPost(context: any) {
     }
 
     if (typeof file.size === 'number' && file.size > MAX_UPLOAD_BYTES) {
-      return new Response(JSON.stringify({ error: 'Image file exceeds 10MB limit' }), {
+      return new Response(JSON.stringify({ error: 'Image file exceeds 25MB limit' }), {
         status: 400,
         headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
       });
