@@ -2782,6 +2782,7 @@ async function recordStockAdjustment(db: any, movement: any) {
 
   let authoritativePrev = 0;
   let authoritativeNew = clampNonNegativeQty(requestedNewQty, 0);
+  let alreadyAppliedByPriorUpsert = false;
 
   if (movement.storeId) {
     let nextStoreStocks: Record<string, number> = {};
@@ -2804,8 +2805,13 @@ async function recordStockAdjustment(db: any, movement: any) {
       authoritativePrev = 0;
     }
 
+    alreadyAppliedByPriorUpsert =
+      (mode === undefined || mode === 'SET') &&
+      Math.abs(authoritativePrev - requestedNewQty) < 0.0001 &&
+      Math.abs(rawChange) > 0.0001;
+
     const avail = Math.max(0, authoritativePrev);
-    if (mode === 'OUT' || (mode !== 'SET' && rawChange < 0)) {
+    if (!alreadyAppliedByPriorUpsert && (mode === 'OUT' || (mode !== 'SET' && rawChange < 0))) {
       const deductQty = Math.abs(rawChange);
       if (deductQty > avail + 0.0001) {
         throw new Error(
@@ -2813,7 +2819,7 @@ async function recordStockAdjustment(db: any, movement: any) {
         );
       }
       authoritativeNew = Number((authoritativePrev - deductQty).toFixed(4));
-    } else if (mode === 'IN') {
+    } else if (!alreadyAppliedByPriorUpsert && mode === 'IN') {
       const candidate = Number((authoritativePrev + Math.abs(rawChange)).toFixed(4));
       if (candidate < 0) {
         throw new Error(
@@ -2878,8 +2884,13 @@ async function recordStockAdjustment(db: any, movement: any) {
     }
   } else {
     authoritativePrev = Number(existingProd.current_stock || 0);
+    alreadyAppliedByPriorUpsert =
+      (mode === undefined || mode === 'SET') &&
+      Math.abs(authoritativePrev - requestedNewQty) < 0.0001 &&
+      Math.abs(rawChange) > 0.0001;
+
     const avail = Math.max(0, authoritativePrev);
-    if (mode === 'OUT' || (mode !== 'SET' && rawChange < 0)) {
+    if (!alreadyAppliedByPriorUpsert && (mode === 'OUT' || (mode !== 'SET' && rawChange < 0))) {
       const deductQty = Math.abs(rawChange);
       if (deductQty > avail + 0.0001) {
         throw new Error(
@@ -2887,7 +2898,7 @@ async function recordStockAdjustment(db: any, movement: any) {
         );
       }
       authoritativeNew = Number((authoritativePrev - deductQty).toFixed(4));
-    } else if (mode === 'IN') {
+    } else if (!alreadyAppliedByPriorUpsert && mode === 'IN') {
       const candidate = Number((authoritativePrev + Math.abs(rawChange)).toFixed(4));
       if (candidate < 0) {
         throw new Error(
@@ -2909,7 +2920,13 @@ async function recordStockAdjustment(db: any, movement: any) {
     await syncShopFloorStoreStocksMap(db, movement.productId, effectiveShopId, authoritativeNew, nowIso);
   }
 
-  const authoritativeChange = Number((authoritativeNew - authoritativePrev).toFixed(4));
+  const loggedPrev =
+    alreadyAppliedByPriorUpsert && Number.isFinite(Number(movement.previousQty))
+      ? Number(movement.previousQty)
+      : authoritativePrev;
+  const authoritativeChange = alreadyAppliedByPriorUpsert
+    ? Number((authoritativeNew - loggedPrev).toFixed(4))
+    : Number((authoritativeNew - authoritativePrev).toFixed(4));
   const unitCost = Number(existingProd.purchase_price || 0);
   const authoritativeCost =
     movement.costValue !== undefined && movement.costValue !== null && Math.abs(authoritativeChange - rawChange) < 0.0001
@@ -2935,7 +2952,7 @@ async function recordStockAdjustment(db: any, movement: any) {
       movement.storeId || null,
       movement.productId,
       prodName,
-      authoritativePrev,
+      loggedPrev,
       authoritativeChange,
       authoritativeNew,
       movement.type || 'ADJUSTMENT',
@@ -3139,6 +3156,7 @@ async function upsertCustomerRecord(db: any, payload: any) {
       ['shop_name', 'ALTER TABLE customer_records ADD COLUMN shop_name TEXT'],
       ['sale_date', 'ALTER TABLE customer_records ADD COLUMN sale_date TEXT'],
       ['items_json', "ALTER TABLE customer_records ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'"],
+      ['imei', 'ALTER TABLE customer_records ADD COLUMN imei TEXT'],
     ];
     for (const [col, ddl] of migrations) {
       if (!cols.has(col)) {
@@ -3167,6 +3185,13 @@ async function upsertCustomerRecord(db: any, payload: any) {
     .slice(0, 24);
 
   const items = Array.isArray(payload?.items) ? payload.items : [];
+  const itemImeis = items
+    .map((it: any) => (typeof it?.imei === 'string' ? it.imei.trim() : ''))
+    .filter(Boolean);
+  const imei =
+    String(payload?.imei ?? '').trim().slice(0, 240) ||
+    Array.from(new Set(itemImeis)).join(', ').slice(0, 240) ||
+    null;
   const now = new Date().toISOString();
   const createdAt = String(payload?.createdAt ?? payload?.created_at ?? now);
 
@@ -3175,15 +3200,16 @@ async function upsertCustomerRecord(db: any, payload: any) {
       .prepare(
         `
         INSERT INTO customer_records (
-          id, customer_name, phone_number, image_urls,
+          id, customer_name, phone_number, image_urls, imei,
           sale_id, receipt_number, shop_id, shop_name, sale_date, items_json,
           created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           customer_name = excluded.customer_name,
           phone_number = excluded.phone_number,
           image_urls = excluded.image_urls,
+          imei = excluded.imei,
           sale_id = excluded.sale_id,
           receipt_number = excluded.receipt_number,
           shop_id = excluded.shop_id,
@@ -3198,6 +3224,7 @@ async function upsertCustomerRecord(db: any, payload: any) {
         customerName,
         phoneNumber,
         JSON.stringify(safeUrls),
+        imei,
         payload?.saleId || payload?.sale_id || null,
         payload?.receiptNumber || payload?.receipt_number || null,
         payload?.shopId || payload?.shop_id || null,
