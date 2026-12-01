@@ -10,6 +10,7 @@ import { getShopAdminShopIds, hasAdminAccess, isShopAdmin } from './utils/permis
 
 // Common / Shared Independent Modules
 import { DebtManagement } from './components/debt/DebtManagement';
+import { Projects } from './components/projects/Projects';
 import { NotificationCenter } from './components/notifications/NotificationCenter';
 
 // Seller Views
@@ -125,6 +126,9 @@ const MainLayout: React.FC = () => {
     // Shared tabs accessible to admins / shop admins
     if (activeTab === 'debts') {
       return <DebtManagement />;
+    }
+    if (activeTab === 'projects') {
+      return <Projects />;
     }
     if (activeTab === 'notifications') {
       return <NotificationCenter />;
