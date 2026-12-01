@@ -76,6 +76,7 @@ function sanitizeRecordItems(raw: unknown): any[] {
       unitPrice: Math.max(0, Number(item.unitPrice) || 0),
       total: Math.max(0, Number(item.total) || 0),
       imageUrls: parseImageUrls(item.imageUrls, MAX_PHOTOS_PER_PRODUCT),
+      imei: item.imei ? String(item.imei).trim().slice(0, 120) : undefined,
     }));
 }
 
@@ -85,6 +86,7 @@ function formatRecordRow(row: any) {
     customerName: row.customer_name,
     phoneNumber: row.phone_number,
     imageUrls: parseImageUrls(row.image_urls),
+    imei: row.imei || undefined,
     saleId: row.sale_id || undefined,
     receiptNumber: row.receipt_number || undefined,
     shopId: row.shop_id || undefined,
@@ -129,6 +131,7 @@ async function ensureCustomerRecordsSchema(db: any): Promise<boolean> {
       ['shop_name', 'ALTER TABLE customer_records ADD COLUMN shop_name TEXT'],
       ['sale_date', 'ALTER TABLE customer_records ADD COLUMN sale_date TEXT'],
       ['items_json', "ALTER TABLE customer_records ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'"],
+      ['imei', 'ALTER TABLE customer_records ADD COLUMN imei TEXT'],
     ];
     for (const [col, ddl] of migrations) {
       if (!cols.has(col)) {
@@ -183,12 +186,12 @@ export async function onRequestGet(context: any) {
         `
         SELECT *
         FROM customer_records
-        WHERE customer_name LIKE ? OR phone_number LIKE ?
+        WHERE customer_name LIKE ? OR phone_number LIKE ? OR COALESCE(imei, '') LIKE ? OR COALESCE(items_json, '') LIKE ?
         ORDER BY created_at DESC
         LIMIT ?
       `
       )
-        .bind(like, like, limit)
+        .bind(like, like, like, like, limit)
         .all();
     } else {
       result = await env.DB.prepare(
@@ -250,9 +253,15 @@ export async function onRequestPost(context: any) {
       new Set([...parseImageUrls(rawImages), ...itemUrls])
     ).slice(0, MAX_TOTAL_IMAGE_URLS);
 
-    if (imageUrls.length === 0) {
+    const itemImeis = items
+      .map(it => (typeof it.imei === 'string' ? it.imei.trim() : ''))
+      .filter(Boolean);
+    const rawImei = String(body.imei ?? '').trim().slice(0, 240);
+    const imei = rawImei || Array.from(new Set(itemImeis)).join(', ').slice(0, 240) || null;
+
+    if (imageUrls.length === 0 && !imei) {
       return jsonResponse(
-        { success: false, error: 'At least 1 valid product image URL is required' },
+        { success: false, error: 'At least 1 product photo or IMEI number is required' },
         400
       );
     }
@@ -285,15 +294,16 @@ export async function onRequestPost(context: any) {
       await env.DB.prepare(
         `
         INSERT INTO customer_records (
-          id, customer_name, phone_number, image_urls,
+          id, customer_name, phone_number, image_urls, imei,
           sale_id, receipt_number, shop_id, shop_name, sale_date, items_json,
           created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           customer_name = excluded.customer_name,
           phone_number = excluded.phone_number,
           image_urls = excluded.image_urls,
+          imei = excluded.imei,
           sale_id = excluded.sale_id,
           receipt_number = excluded.receipt_number,
           shop_id = excluded.shop_id,
@@ -308,6 +318,7 @@ export async function onRequestPost(context: any) {
           customerName,
           phoneNumber,
           JSON.stringify(imageUrls),
+          imei,
           saleId,
           receiptNumber,
           shopId,
@@ -344,6 +355,7 @@ export async function onRequestPost(context: any) {
           customerName,
           phoneNumber,
           imageUrls,
+          imei: imei || undefined,
           saleId: saleId || undefined,
           receiptNumber: receiptNumber || undefined,
           shopId: shopId || undefined,
