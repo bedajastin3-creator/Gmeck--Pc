@@ -23,6 +23,7 @@ import {
   ExcelImportService,
   ExcelParseResult,
   ImportProgressInfo,
+  StockModificationParseResult,
 } from '../../services/excelImportService';
 import { ImportProgressBar } from '../common/ImportProgressBar';
 import { ExcelExportService } from '../../services/excelExportService';
@@ -135,7 +136,7 @@ export const AdminDataManagement: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'csv' | 'backup' | 'quickbooks' | 'sync'>('csv');
 
   // Sub-tab state
-  const [csvSection, setCsvSection] = useState<'import' | 'export' | 'templates' | 'history'>('import');
+  const [csvSection, setCsvSection] = useState<'import' | 'modify_stock' | 'export' | 'templates' | 'history'>('import');
   const [selectedExportType, setSelectedExportType] = useState<CsvDataType>('PRODUCTS');
   const [selectedExportShopId, setSelectedExportShopId] = useState<string>('');
   const [exportFormat, setExportFormat] = useState<ExportFormat>('xlsx');
@@ -154,6 +155,16 @@ export const AdminDataManagement: React.FC = () => {
   const [isCommitting, setIsCommitting] = useState(false);
   const [excelProgress, setExcelProgress] = useState<ImportProgressInfo | null>(null);
 
+  // STOCK MODIFICATION IMPORT STATE (Rewrites current stock quantities directly)
+  const [modExcelFile, setModExcelFile] = useState<File | null>(null);
+  const [modShopId, setModShopId] = useState<string>('');
+  const [modStoreId, setModStoreId] = useState<string>('SHOP');
+  const [modReason, setModReason] = useState<string>('');
+  const [modParseResult, setModParseResult] = useState<StockModificationParseResult | null>(null);
+  const [isParsingMod, setIsParsingMod] = useState(false);
+  const [isCommittingMod, setIsCommittingMod] = useState(false);
+  const [modProgress, setModProgress] = useState<ImportProgressInfo | null>(null);
+
   // QuickBooks Import state
   const [qbImportText, setQbImportText] = useState('');
   const [qbImportResult, setQbImportResult] = useState<any>(null);
@@ -167,6 +178,7 @@ export const AdminDataManagement: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const csvFileInputRef = useRef<HTMLInputElement>(null);
   const excelInputRef = useRef<HTMLInputElement>(null);
+  const modInputRef = useRef<HTMLInputElement>(null);
 
   const platformAdmin = isPlatformAdmin(currentUser);
   const shopAdmin = isShopAdmin(currentUser);
@@ -191,6 +203,17 @@ export const AdminDataManagement: React.FC = () => {
       : !platformAdmin && shops.length === 1
       ? shops[0].id
       : '';
+  const effectiveModShopId =
+    modShopId && shops.some(s => s.id === modShopId)
+      ? modShopId
+      : !platformAdmin && shops.length === 1
+      ? shops[0].id
+      : '';
+  const modWarehouseStores = effectiveModShopId
+    ? (dbState.stores || []).filter(
+        st => st.shopId === effectiveModShopId && !st.isShopFloor && st.status === 'ACTIVE'
+      )
+    : [];
 
   // ==============================
   // EXCEL IMPORT HANDLERS
@@ -314,6 +337,142 @@ export const AdminDataManagement: React.FC = () => {
       });
     } finally {
       setIsCommitting(false);
+    }
+  };
+
+  // ==============================
+  // STOCK MODIFICATION IMPORT HANDLERS (Rewrites Stock)
+  // ==============================
+  const runModExcelParse = async (file: File, shopId: string, storeId: string) => {
+    setIsParsingMod(true);
+    setModProgress({
+      stage: 'READING',
+      percent: 5,
+      processedRows: 0,
+      totalRows: 0,
+      message: `Opening "${file.name}"...`,
+    });
+
+    try {
+      const result = await ExcelImportService.parseStockModificationFile(
+        file,
+        shopId,
+        storeId,
+        progress => setModProgress(progress)
+      );
+      setModParseResult(result);
+
+      if (result.errors.length > 0 && result.rows.length === 0) {
+        addToast({
+          type: 'error',
+          title: 'Stock Modification Preview Failed',
+          description: result.errors[0]?.message || 'No matching stock changes found.',
+        });
+      } else if (result.errors.length > 0) {
+        addToast({
+          type: 'warning',
+          title: 'Matched with Warnings',
+          description: `${result.rows.length.toLocaleString()} product(s) to rewrite, ${result.errors.length.toLocaleString()} row(s) had issues.`,
+        });
+      } else {
+        addToast({
+          type: 'success',
+          title: 'Stock Rewrite Ready',
+          description: `${result.rows.length.toLocaleString()} product(s) matched for stock rewrite (${result.unchangedCount.toLocaleString()} unchanged).`,
+        });
+      }
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Failed to Read File',
+        description: err?.message || 'Unexpected error while reading spreadsheet.',
+      });
+    } finally {
+      setIsParsingMod(false);
+    }
+  };
+
+  const handleModFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!effectiveModShopId) {
+      addToast({
+        type: 'warning',
+        title: 'Select Shop First',
+        description: 'Please choose which shop you want to modify stock for.',
+      });
+      if (modInputRef.current) modInputRef.current.value = '';
+      return;
+    }
+
+    setModExcelFile(file);
+    setModParseResult(null);
+    await runModExcelParse(file, effectiveModShopId, modStoreId);
+  };
+
+  const handleCommitStockModification = async () => {
+    if (!modParseResult || modParseResult.rows.length === 0) return;
+
+    const selectedShop = shops.find(s => s.id === effectiveModShopId);
+    if (!effectiveModShopId || !selectedShop) {
+      addToast({
+        type: 'warning',
+        title: 'Select Shop First',
+        description: 'Please select a target shop before applying stock modifications.',
+      });
+      return;
+    }
+
+    setIsCommittingMod(true);
+    setModProgress({
+      stage: 'SAVING',
+      percent: 5,
+      processedRows: 0,
+      totalRows: modParseResult.rows.length,
+      message: `Starting stock rewrite for ${modParseResult.rows.length.toLocaleString()} product(s)...`,
+    });
+
+    try {
+      const res = await ExcelImportService.commitStockModificationAsync(
+        modParseResult.rows,
+        effectiveModShopId,
+        currentUser,
+        modStoreId,
+        modReason,
+        progress => setModProgress(progress)
+      );
+
+      if (res.success) {
+        const locName =
+          modStoreId !== 'SHOP'
+            ? modWarehouseStores.find(st => st.id === modStoreId)?.name || 'Store'
+            : `Shop Floor (${selectedShop.name})`;
+        addToast({
+          type: 'success',
+          title: 'Stock Quantities Rewritten',
+          description: `${res.updated.toLocaleString()} product(s) rewritten in ${locName} and logged to Inventory Audit.`,
+        });
+        setModParseResult(null);
+        setModExcelFile(null);
+        setModProgress(null);
+        setModReason('');
+        if (modInputRef.current) modInputRef.current.value = '';
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Stock Modification Failed',
+          description: res.errors[0] || 'Could not rewrite stock quantities.',
+        });
+      }
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Stock Modification Failed',
+        description: err?.message || 'Unexpected error while saving stock updates.',
+      });
+    } finally {
+      setIsCommittingMod(false);
     }
   };
 
@@ -712,6 +871,16 @@ export const AdminDataManagement: React.FC = () => {
               📥 Import Excel
             </button>
             <button
+              onClick={() => setCsvSection('modify_stock')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap ${
+                csvSection === 'modify_stock'
+                  ? 'bg-amber-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              ✏️ Stock Modification Import
+            </button>
+            <button
               onClick={() => setCsvSection('export')}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap ${
                 csvSection === 'export'
@@ -961,6 +1130,342 @@ export const AdminDataManagement: React.FC = () => {
                           : `Confirm & Import (${excelParseResult.rows.length.toLocaleString()} products) to ${
                               shops.find(s => s.id === effectiveExcelShopId)?.name || 'Shop'
                             }`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 1B. STOCK MODIFICATION IMPORT SECTION (Rewrites Current Stock) */}
+          {csvSection === 'modify_stock' && (
+            <div className="space-y-4 sm:space-y-5">
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-4 sm:space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-sm text-white flex items-center gap-2">
+                      <FileSpreadsheet className="w-4 h-4 text-amber-400" />
+                      Stock Modification Import (Rewrite Current Stock)
+                    </h3>
+                    <p className="text-[11px] sm:text-xs text-slate-400 mt-1">
+                      Upload an Excel file (.xlsx / .xls / .csv) to{' '}
+                      <strong className="text-amber-300">rewrite</strong> existing product stock
+                      quantities directly to the new quantity (replaces current stock instead of
+                      adding/topping up).
+                    </p>
+                  </div>
+
+                  {effectiveModShopId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = ExcelExportService.exportAllProducts(effectiveModShopId);
+                        if (res.success) {
+                          addToast({
+                            type: 'success',
+                            title: 'Products Excel Downloaded',
+                            description: `${res.rowCount} products saved to ${res.fileName}. Edit quantities and upload here.`,
+                          });
+                        } else {
+                          addToast({
+                            type: 'error',
+                            title: 'Export Failed',
+                            description: res.error || 'Could not export products.',
+                          });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Download Products Excel</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 max-w-3xl">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Target Shop <span className="text-rose-400">*</span>
+                    </label>
+                    <select
+                      value={effectiveModShopId}
+                      disabled={isParsingMod || isCommittingMod}
+                      onChange={e => {
+                        setModShopId(e.target.value);
+                        setModStoreId('SHOP');
+                        setModParseResult(null);
+                        setModExcelFile(null);
+                        setModProgress(null);
+                        if (modInputRef.current) modInputRef.current.value = '';
+                      }}
+                      className="w-full bg-slate-950 text-xs text-white px-3 py-2.5 rounded-xl border border-slate-800 focus:outline-none focus:border-amber-500 disabled:opacity-50"
+                    >
+                      <option value="">-- Select a shop --</option>
+                      {shops.map(sh => (
+                        <option key={sh.id} value={sh.id}>
+                          🏪 {sh.name} ({sh.code || 'UNIT'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Target Location
+                    </label>
+                    <select
+                      value={modStoreId}
+                      disabled={!effectiveModShopId || isParsingMod || isCommittingMod}
+                      onChange={e => {
+                        const nextLoc = e.target.value;
+                        setModStoreId(nextLoc);
+                        if (modExcelFile && effectiveModShopId) {
+                          void runModExcelParse(modExcelFile, effectiveModShopId, nextLoc);
+                        }
+                      }}
+                      className="w-full bg-slate-950 text-xs text-white px-3 py-2.5 rounded-xl border border-slate-800 focus:outline-none focus:border-amber-500 disabled:opacity-50"
+                    >
+                      <option value="SHOP">🏪 Shop Floor (Current Stock)</option>
+                      {modWarehouseStores.map(st => (
+                        <option key={st.id} value={st.id}>
+                          🏬 Store: {st.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Excel / CSV File (.xlsx / .xls / .csv) <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      ref={modInputRef}
+                      type="file"
+                      accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                      disabled={!effectiveModShopId || isParsingMod || isCommittingMod}
+                      onChange={handleModFileSelected}
+                      className="w-full bg-slate-950 text-xs text-slate-300 file:mr-2 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-amber-600 file:text-white hover:file:bg-amber-500 cursor-pointer p-1.5 rounded-xl border border-slate-800 disabled:opacity-40"
+                    />
+                    {!effectiveModShopId && (
+                      <p className="text-[10px] sm:text-[11px] text-amber-400 mt-1">
+                        ⚠ Select a shop above to enable upload
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Reason / Note (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={modReason}
+                      disabled={isParsingMod || isCommittingMod}
+                      onChange={e => setModReason(e.target.value)}
+                      placeholder="e.g. Physical stock count rewrite..."
+                      className="w-full bg-slate-950 text-xs text-white px-3 py-2.5 rounded-xl border border-slate-800 placeholder-slate-500 focus:outline-none focus:border-amber-500 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-3 bg-amber-950/25 border border-amber-700/40 rounded-xl text-[11px] sm:text-xs text-amber-200 space-y-1">
+                  <div>
+                    <strong>How Stock Modification Import works:</strong>
+                  </div>
+                  <div className="font-mono text-[10px] sm:text-[11px] text-amber-100 overflow-x-auto whitespace-nowrap">
+                    Required columns: (SKU or Product Name) | Quantity
+                  </div>
+                  <p className="text-[10px] sm:text-[11px] text-amber-200/80">
+                    Matches existing products in the selected shop by <strong>SKU</strong> first,
+                    then by <strong>Product Name</strong>, and overwrites their current stock with
+                    the exact Quantity in your file (works directly with Exported Products Excel).
+                  </p>
+                </div>
+              </div>
+
+              {(isParsingMod || isCommittingMod) && (
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5">
+                  <ImportProgressBar
+                    progress={modProgress}
+                    phaseLabel={isCommittingMod ? 'Rewriting Stock Quantities' : undefined}
+                  />
+                </div>
+              )}
+
+              {modParseResult && !isParsingMod && (
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
+                    <div>
+                      <h4 className="font-bold text-sm text-white">Stock Rewrite Preview</h4>
+                      <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
+                        {modExcelFile?.name || 'Spreadsheet'} • {modParseResult.sheetName || 'Sheet1'}
+                      </p>
+                    </div>
+                    {effectiveModShopId && (
+                      <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold">
+                        {shops.find(s => s.id === effectiveModShopId)?.name} ·{' '}
+                        {modStoreId !== 'SHOP'
+                          ? modWarehouseStores.find(st => st.id === modStoreId)?.name || 'Store'
+                          : 'Shop Floor'}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+                    <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+                      <span className="text-[10px] text-slate-400 uppercase block">Will Rewrite</span>
+                      <span className="text-base font-bold text-amber-400 font-mono tabular-nums">
+                        {modParseResult.rows.length.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+                      <span className="text-[10px] text-slate-400 uppercase block">Unchanged</span>
+                      <span className="text-base font-bold text-slate-300 font-mono tabular-nums">
+                        {modParseResult.unchangedCount.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+                      <span className="text-[10px] text-slate-400 uppercase block">Not Found / Errors</span>
+                      <span className="text-base font-bold text-rose-400 font-mono tabular-nums">
+                        {modParseResult.errors.length.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+                      <span className="text-[10px] text-slate-400 uppercase block">Target Location</span>
+                      <span className="text-xs font-bold text-blue-300 truncate block mt-1">
+                        {modStoreId !== 'SHOP'
+                          ? modWarehouseStores.find(st => st.id === modStoreId)?.name || 'Store'
+                          : 'Shop Floor'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {modParseResult.errors.length > 0 && (
+                    <div className="p-3 sm:p-4 bg-rose-950/20 border border-rose-800/40 rounded-xl space-y-2">
+                      <h5 className="text-xs font-bold text-rose-300 flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4" />
+                        Issues / Unmatched Rows ({modParseResult.errors.length.toLocaleString()})
+                      </h5>
+                      <div className="max-h-40 overflow-y-auto space-y-1 text-[11px] sm:text-xs text-rose-200">
+                        {modParseResult.errors.slice(0, 50).map((err, i) => (
+                          <div key={i} className="flex items-start gap-2">
+                            <span className="font-mono text-[10px] bg-rose-900/60 px-1.5 py-0.5 rounded shrink-0">
+                              Row {err.rowNumber}
+                            </span>
+                            <span className="break-words flex-1">{err.message}</span>
+                          </div>
+                        ))}
+                        {modParseResult.errors.length > 50 && (
+                          <div className="text-[10px] text-rose-300/80 pt-1 border-t border-rose-900/40">
+                            Showing first 50 of {modParseResult.errors.length.toLocaleString()} issues.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {modParseResult.rows.length > 0 ? (
+                    <div>
+                      <h5 className="text-xs font-bold text-slate-300 mb-2">
+                        Changes Preview (first {Math.min(25, modParseResult.rows.length)} of{' '}
+                        {modParseResult.rows.length.toLocaleString()} product rewrites)
+                      </h5>
+
+                      {/* Desktop Table */}
+                      <div className="hidden md:block overflow-x-auto border border-slate-800 rounded-xl max-h-80 overflow-y-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="bg-slate-950 text-slate-400 text-[11px] sticky top-0">
+                            <tr>
+                              <th className="p-2.5">SKU</th>
+                              <th className="p-2.5">Product Name</th>
+                              <th className="p-2.5 text-right">Current Stock</th>
+                              <th className="p-2.5 text-right">New Stock (Rewrite)</th>
+                              <th className="p-2.5 text-right">Difference</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800">
+                            {modParseResult.rows.slice(0, 25).map((r, idx) => (
+                              <tr key={idx} className="hover:bg-slate-800/40">
+                                <td className="p-2.5 font-mono text-slate-400 text-[11px]">
+                                  {r.matchedProductSku || '-'}
+                                </td>
+                                <td className="p-2.5 font-medium text-white">
+                                  {r.matchedProductName}
+                                </td>
+                                <td
+                                  className={`p-2.5 text-right font-mono ${
+                                    r.currentQuantity < 0 ? 'text-rose-400' : 'text-slate-300'
+                                  }`}
+                                >
+                                  {r.currentQuantity} {r.unit}
+                                </td>
+                                <td className="p-2.5 text-right font-mono text-amber-300 font-bold">
+                                  {r.newQuantity} {r.unit}
+                                </td>
+                                <td className="p-2.5 text-right font-mono font-bold">
+                                  <span
+                                    className={
+                                      r.delta >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                    }
+                                  >
+                                    {r.delta > 0 ? `+${r.delta}` : r.delta}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* Mobile Cards */}
+                      <div className="md:hidden space-y-2 max-h-72 overflow-y-auto">
+                        {modParseResult.rows.slice(0, 25).map((r, idx) => (
+                          <div
+                            key={idx}
+                            className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-white truncate">
+                                {r.matchedProductName}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                {r.matchedProductSku || '-'}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between text-[11px] font-mono">
+                              <span className="text-slate-400">
+                                Current: {r.currentQuantity} {r.unit}
+                              </span>
+                              <span className="text-amber-300 font-bold">
+                                New: {r.newQuantity} {r.unit}
+                              </span>
+                              <span className={r.delta >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                                ({r.delta > 0 ? `+${r.delta}` : r.delta})
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 text-center">
+                      All matched products already have the exact quantities in your spreadsheet.
+                    </div>
+                  )}
+
+                  {modParseResult.rows.length > 0 && effectiveModShopId && (
+                    <button
+                      type="button"
+                      onClick={handleCommitStockModification}
+                      disabled={isCommittingMod || isParsingMod}
+                      className="w-full sm:w-auto flex items-center justify-center gap-2 bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white text-xs font-semibold px-6 py-3 rounded-xl shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>
+                        {isCommittingMod
+                          ? `Rewriting Stock (${Math.round(modProgress?.percent ?? 0)}%)...`
+                          : `Confirm & Rewrite Stock (${modParseResult.rows.length.toLocaleString()} product${modParseResult.rows.length === 1 ? '' : 's'})`}
                       </span>
                     </button>
                   )}
