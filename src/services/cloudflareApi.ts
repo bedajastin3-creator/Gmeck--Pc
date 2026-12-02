@@ -54,6 +54,50 @@ export class CloudflareApi {
     return this.config.deviceId;
   }
 
+  public static readonly OFFLINE_ERROR_MESSAGE =
+    'You are offline. Wait for internet connection.';
+
+  private static connectionListeners = new Set<(online: boolean) => void>();
+
+  public static onConnectionChange(listener: (online: boolean) => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  private static notifyConnection(online: boolean): void {
+    this.connectionListeners.forEach(fn => {
+      try {
+        fn(online);
+      } catch {
+        // ignore listener error
+      }
+    });
+  }
+
+  public static isNetworkError(err: any): boolean {
+    if (!this.isOnline()) return true;
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+      err?.name === 'TypeError' ||
+      msg.includes('offline') ||
+      msg.includes('failed to fetch') ||
+      msg.includes('networkerror') ||
+      msg.includes('network error') ||
+      msg.includes('load failed') ||
+      msg.includes('err_internet_disconnected') ||
+      msg.includes('cannot reach cloud')
+    );
+  }
+
+  public static formatError(err: any, fallback: string = 'Request failed'): string {
+    if (this.isNetworkError(err)) {
+      return this.OFFLINE_ERROR_MESSAGE;
+    }
+    return err?.message || fallback;
+  }
+
   public static isOnline(): boolean {
     return typeof navigator !== 'undefined' && navigator.onLine;
   }
@@ -66,7 +110,8 @@ export class CloudflareApi {
     options: RequestInit = {}
   ): Promise<T> {
     if (!this.isOnline()) {
-      throw new Error('OFFLINE: Cannot reach cloud endpoint');
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
     const headers: Record<string, string> = {
@@ -76,10 +121,19 @@ export class CloudflareApi {
       ...(options.headers as Record<string, string> | undefined),
     };
 
-    const response = await fetch(`${this.config.baseUrl}/api${endpoint}`, {
-      ...options,
-      headers,
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${this.config.baseUrl}/api${endpoint}`, {
+        cache: 'no-store',
+        ...options,
+        headers,
+      });
+    } catch (err: any) {
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+    }
+
+    this.notifyConnection(true);
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: 'Unknown error' }));
@@ -92,29 +146,16 @@ export class CloudflareApi {
   // ==========================================
   // HEALTH CHECK
   // ==========================================
-  public static async checkConnection(timeoutMs: number = 4500): Promise<boolean> {
-    if (!this.isOnline()) return false;
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller
-      ? window.setTimeout(() => controller.abort(), timeoutMs)
-      : undefined;
+  public static async checkConnection(): Promise<boolean> {
+    if (!this.isOnline()) {
+      this.notifyConnection(false);
+      return false;
+    }
     try {
-      const response = await fetch(`${this.config.baseUrl}/api/health`, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {
-          'X-Device-ID': this.getDeviceId(),
-          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-        },
-        signal: controller?.signal,
-      });
-      return response.ok;
+      await this.request('/health');
+      return true;
     } catch {
       return false;
-    } finally {
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-      }
     }
   }
 
@@ -147,7 +188,8 @@ export class CloudflareApi {
     error?: string;
   }> {
     if (!this.isOnline()) {
-      throw new Error('OFFLINE: Cannot reach cloud endpoint');
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
     const headers: Record<string, string> = {
@@ -156,19 +198,28 @@ export class CloudflareApi {
       ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
     };
 
-    const response = await fetch(`${this.config.baseUrl}/api/sync/push`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        deviceId: this.getDeviceId(),
-        operations,
-      }),
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${this.config.baseUrl}/api/sync/push`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers,
+        body: JSON.stringify({
+          deviceId: this.getDeviceId(),
+          operations,
+        }),
+      });
+    } catch (err: any) {
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+    }
+
+    this.notifyConnection(true);
 
     const data = await response.json().catch(() => null);
 
     // /api/sync/push returns 200 (all ok), 207 (partial), or 400 (all failed with per-item errors[]).
-    // Preserve structured results/errors so SyncService can reconcile each queue item accurately.
+    // Preserve structured results/errors so SyncService can reconcile each operation accurately.
     if (data && (Array.isArray(data.results) || Array.isArray(data.errors))) {
       return data;
     }
@@ -184,7 +235,8 @@ export class CloudflareApi {
     const params = new URLSearchParams();
     if (since) params.append('since', since);
     if (shopId && shopId !== 'ALL') params.append('shopId', shopId);
-    return this.request(`/sync/pull?${params.toString()}`);
+    const qs = params.toString();
+    return this.request(qs ? `/sync/pull?${qs}` : '/sync/pull');
   }
 
   // ==========================================
@@ -345,15 +397,8 @@ export class CloudflareApi {
     });
   }
 
-  public static async updateSale(id: string, sale: any): Promise<any> {
-    return this.request(`/sales/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(sale),
-    });
-  }
-
   public static async voidSale(id: string, voidReason: string, voidedBy: string): Promise<any> {
-    return this.request(`/sales/${encodeURIComponent(id)}/void`, {
+    return this.request(`/sales/${id}/void`, {
       method: 'POST',
       body: JSON.stringify({ voidReason, voidedBy }),
     });
@@ -375,19 +420,6 @@ export class CloudflareApi {
     });
   }
 
-  public static async updatePurchase(id: string, purchase: any): Promise<any> {
-    return this.request(`/purchases/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(purchase),
-    });
-  }
-
-  public static async deletePurchase(id: string): Promise<any> {
-    return this.request(`/purchases/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-  }
-
   // ==========================================
   // EXPENSES ENDPOINTS
   // ==========================================
@@ -402,19 +434,6 @@ export class CloudflareApi {
     return this.request('/expenses', {
       method: 'POST',
       body: JSON.stringify(expense),
-    });
-  }
-
-  public static async updateExpense(id: string, expense: any): Promise<any> {
-    return this.request(`/expenses/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(expense),
-    });
-  }
-
-  public static async deleteExpense(id: string): Promise<any> {
-    return this.request(`/expenses/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
     });
   }
 
@@ -439,56 +458,6 @@ export class CloudflareApi {
     const params = new URLSearchParams();
     if (shopId) params.append('shopId', shopId);
     return this.request(`/inventory/valuation?${params}`);
-  }
-
-  // ==========================================
-  // STOCK TRANSFERS & PRODUCT AUDITS (PC + MOBILE SHARED)
-  // ==========================================
-  public static async getStockTransfers(shopId?: string): Promise<any[]> {
-    const params = new URLSearchParams();
-    if (shopId && shopId !== 'ALL') params.append('shopId', shopId);
-    const qs = params.toString();
-    const res = await this.request<any>(qs ? `/stock-transfers?${qs}` : '/stock-transfers');
-    if (Array.isArray(res)) return res;
-    if (res && Array.isArray(res.transfers)) return res.transfers;
-    if (res && Array.isArray(res.data)) return res.data;
-    return [];
-  }
-
-  public static async upsertStockTransfer(transfer: any): Promise<any> {
-    return this.pushSync([
-      {
-        id: `op_transfer_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        operation: 'UPSERT_STOCK_TRANSFER',
-        entityType: 'STOCK_TRANSFER',
-        entityId: transfer.id,
-        payload: transfer,
-      },
-    ]);
-  }
-
-  public static async deleteStockTransfer(id: string): Promise<any> {
-    return this.pushSync([
-      {
-        id: `op_del_transfer_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        operation: 'DELETE_STOCK_TRANSFER',
-        entityType: 'STOCK_TRANSFER',
-        entityId: id,
-        payload: { id },
-      },
-    ]);
-  }
-
-  public static async createProductAuditLog(audit: any): Promise<any> {
-    return this.pushSync([
-      {
-        id: `op_audit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        operation: 'CREATE_PRODUCT_AUDIT',
-        entityType: 'PRODUCT_AUDIT',
-        entityId: audit.id || audit.productId || `audit_${Date.now()}`,
-        payload: audit,
-      },
-    ]);
   }
 
   // ==========================================
@@ -563,7 +532,8 @@ export class CloudflareApi {
     imageOrder: number = 0
   ): Promise<any> {
     if (!this.isOnline()) {
-      throw new Error('OFFLINE: Cannot upload file');
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
     const formData = new FormData();
@@ -572,23 +542,30 @@ export class CloudflareApi {
     formData.append('entityId', entityId);
     formData.append('imageOrder', imageOrder.toString());
 
-    const response = await fetch(`${this.config.baseUrl}/api/r2/upload`, {
-      method: 'POST',
-      headers: {
-        'X-Device-ID': this.getDeviceId(),
-        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-      },
-      body: formData,
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${this.config.baseUrl}/api/r2/upload`, {
+        method: 'POST',
+        headers: {
+          'X-Device-ID': this.getDeviceId(),
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        },
+        body: formData,
+      });
+    } catch {
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+    }
+
+    this.notifyConnection(true);
 
     if (!response.ok) {
       throw new Error(`Upload failed: ${response.status}`);
     }
 
     const result = await response.json();
-    const r2Base = this.getR2BaseUrl();
-    if (result.key && (!result.url || !String(result.url).startsWith(r2Base))) {
-      result.url = `${r2Base}/${result.key}`;
+    if (result.url && !result.url.includes('m.diocres.jobsreport.online')) {
+      result.url = `https://m.gmeck.sonkosound.store/${result.key}`;
     }
     return result;
   }
@@ -623,7 +600,6 @@ export class CloudflareApi {
     customerName: string;
     phoneNumber: string;
     imageUrls: string[];
-    imei?: string;
     saleId?: string;
     receiptNumber?: string;
     shopId?: string;
@@ -638,21 +614,6 @@ export class CloudflareApi {
     });
   }
 
-  public static async updateCustomerRecord(
-    id: string,
-    record: {
-      customerName?: string;
-      phoneNumber?: string;
-      imageUrls?: string[];
-      imei?: string | null;
-    }
-  ): Promise<{ success: boolean; record?: any; error?: string }> {
-    return this.request(`/customer-records/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(record),
-    });
-  }
-
   public static async deleteCustomerRecord(id: string): Promise<{ success: boolean; id?: string }> {
     return this.request(`/customer-records/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -661,20 +622,29 @@ export class CloudflareApi {
 
   public static async uploadBackup(backupFile: Blob | File): Promise<any> {
     if (!this.isOnline()) {
-      throw new Error('OFFLINE: Cannot upload backup');
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
     const formData = new FormData();
     formData.append('backup', backupFile);
 
-    const response = await fetch(`${this.config.baseUrl}/api/r2/backup`, {
-      method: 'POST',
-      headers: {
-        'X-Device-ID': this.getDeviceId(),
-        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-      },
-      body: formData,
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${this.config.baseUrl}/api/r2/backup`, {
+        method: 'POST',
+        headers: {
+          'X-Device-ID': this.getDeviceId(),
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        },
+        body: formData,
+      });
+    } catch {
+      this.notifyConnection(false);
+      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+    }
+
+    this.notifyConnection(true);
 
     if (!response.ok) {
       throw new Error(`Backup upload failed: ${response.status}`);
