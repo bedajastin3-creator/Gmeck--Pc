@@ -22,38 +22,64 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
   hasCustomerDetails: boolean;
   hasCustomerDetailsByShop: boolean;
 }> {
-  let hasAssistant = false;
-  let hasCustomerDetails = false;
-  let hasCustomerDetailsByShop = false;
+  let cols = new Set<string>();
   try {
     const info = await db.prepare('PRAGMA table_info(settings)').all();
-    const cols = new Set(
+    cols = new Set(
       (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
     );
-    if (!cols.has('enable_sales_assistant')) {
-      await db
-        .prepare('ALTER TABLE settings ADD COLUMN enable_sales_assistant INTEGER NOT NULL DEFAULT 0')
-        .run();
-    }
-    hasAssistant = true;
-
-    if (!cols.has('enable_customer_details')) {
-      await db
-        .prepare('ALTER TABLE settings ADD COLUMN enable_customer_details INTEGER NOT NULL DEFAULT 0')
-        .run();
-    }
-    hasCustomerDetails = true;
-
-    if (!cols.has('customer_details_by_shop')) {
-      await db
-        .prepare("ALTER TABLE settings ADD COLUMN customer_details_by_shop TEXT NOT NULL DEFAULT '{}'")
-        .run();
-    }
-    hasCustomerDetailsByShop = true;
   } catch {
-    // Fallback gracefully if ALTER TABLE is unavailable
+    return {
+      hasAssistant: false,
+      hasCustomerDetails: false,
+      hasCustomerDetailsByShop: false,
+    };
   }
-  return { hasAssistant, hasCustomerDetails, hasCustomerDetailsByShop };
+
+  const requiredCols: [string, string][] = [
+    [
+      'enable_sales_assistant',
+      'ALTER TABLE settings ADD COLUMN enable_sales_assistant INTEGER NOT NULL DEFAULT 0',
+    ],
+    [
+      'enable_customer_details',
+      'ALTER TABLE settings ADD COLUMN enable_customer_details INTEGER NOT NULL DEFAULT 0',
+    ],
+    [
+      'customer_details_by_shop',
+      "ALTER TABLE settings ADD COLUMN customer_details_by_shop TEXT NOT NULL DEFAULT '{}'",
+    ],
+  ];
+
+  let attemptedAlter = false;
+  for (const [colName, ddl] of requiredCols) {
+    if (!cols.has(colName)) {
+      attemptedAlter = true;
+      try {
+        await db.prepare(ddl).run();
+        cols.add(colName);
+      } catch {
+        // Ignore concurrent duplicate-column race; re-verified below
+      }
+    }
+  }
+
+  if (attemptedAlter) {
+    try {
+      const refreshed = await db.prepare('PRAGMA table_info(settings)').all();
+      cols = new Set(
+        (refreshed?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+      );
+    } catch {
+      // Keep cols set as detected
+    }
+  }
+
+  return {
+    hasAssistant: cols.has('enable_sales_assistant'),
+    hasCustomerDetails: cols.has('enable_customer_details'),
+    hasCustomerDetailsByShop: cols.has('customer_details_by_shop'),
+  };
 }
 
 function sanitizeCustomerDetailsByShop(input: unknown): Record<string, boolean> {
@@ -133,8 +159,29 @@ export async function onRequestPut(context: any) {
 
     const { hasAssistant, hasCustomerDetails, hasCustomerDetailsByShop } =
       await ensureSettingsFeatureColumns(env.DB);
-    const existingRow = await env.DB.prepare("SELECT * FROM settings WHERE id = 'global'").first();
+    let existingRow = await env.DB.prepare("SELECT * FROM settings WHERE id = 'global'").first();
     const now = new Date().toISOString();
+
+    if (!existingRow) {
+      await env.DB.prepare(
+        `
+        INSERT OR IGNORE INTO settings (
+          id, business_name, currency_symbol, currency_code,
+          tax_rate_percent, enable_tax, receipt_paper_width,
+          low_stock_threshold_default, updated_at
+        ) VALUES ('global', ?, ?, ?, 0, 0, '80mm', 5, ?)
+      `
+      )
+        .bind(
+          String(settings.businessName || 'Diocres Hardware&Retail Solutions'),
+          String(settings.currencySymbol || 'TSh'),
+          String(settings.currencyCode || 'TZS'),
+          now
+        )
+        .run()
+        .catch(() => {});
+      existingRow = await env.DB.prepare("SELECT * FROM settings WHERE id = 'global'").first();
+    }
 
     const setClauses = [
       'business_name = ?',
@@ -209,15 +256,13 @@ export async function onRequestPut(context: any) {
     }
     if (hasCustomerDetailsByShop) {
       const existingMap = sanitizeCustomerDetailsByShop(existingRow?.customer_details_by_shop);
-      const incomingPatch = sanitizeCustomerDetailsByShop(
-        settings.customerDetailsByShopPatch ?? settings.customerDetailsByShop
-      );
-      const mergedMap =
-        settings.customerDetailsByShopPatch !== undefined
-          ? { ...existingMap, ...incomingPatch }
-          : settings.customerDetailsByShop !== undefined
-            ? { ...existingMap, ...incomingPatch }
-            : existingMap;
+      const hasPatch = settings.customerDetailsByShopPatch !== undefined;
+      const hasFullMap = settings.customerDetailsByShop !== undefined;
+      const mergedMap = hasPatch
+        ? { ...existingMap, ...sanitizeCustomerDetailsByShop(settings.customerDetailsByShopPatch) }
+        : hasFullMap
+          ? { ...existingMap, ...sanitizeCustomerDetailsByShop(settings.customerDetailsByShop) }
+          : existingMap;
       setClauses.push('customer_details_by_shop = ?');
       params.push(JSON.stringify(mergedMap));
     }
