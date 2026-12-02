@@ -135,18 +135,22 @@ async function processOperation(db: any, op: any) {
       await voidSale(db, payload);
       break;
 
-    case 'CREATE_PURCHASE':
-      await createPurchase(db, payload);
-      break;
-    case 'UPDATE_PURCHASE':
-      await updatePurchase(db, payload);
-      break;
-    case 'DELETE_PURCHASE':
-      await deletePurchase(db, payload);
-      break;
-    case 'CREATE_PURCHASE_RETURN':
-      await createPurchaseReturn(db, payload);
-      break;
+    case 'CREATE_PURCHASE': {
+      const extra = await createPurchase(db, payload);
+      return { entityType: op.entityType, entityId: op.entityId, ...(extra || {}) };
+    }
+    case 'UPDATE_PURCHASE': {
+      const extra = await updatePurchase(db, payload);
+      return { entityType: op.entityType, entityId: op.entityId, ...(extra || {}) };
+    }
+    case 'DELETE_PURCHASE': {
+      const extra = await deletePurchase(db, payload);
+      return { entityType: op.entityType, entityId: op.entityId, ...(extra || {}) };
+    }
+    case 'CREATE_PURCHASE_RETURN': {
+      const extra = await createPurchaseReturn(db, payload);
+      return { entityType: op.entityType, entityId: op.entityId, ...(extra || {}) };
+    }
 
     case 'CREATE_EXPENSE':
       await createExpense(db, payload);
@@ -1128,6 +1132,7 @@ async function applyWarehouseStoreStockDelta(
   const hasSell =
     sellingPrice !== undefined &&
     sellingPrice !== null &&
+    String(sellingPrice).trim() !== '' &&
     Number.isFinite(Number(sellingPrice)) &&
     Number(sellingPrice) >= 0;
   const finalSell = hasSell
@@ -1709,11 +1714,264 @@ async function voidSale(db: any, payload: any) {
 // PURCHASES
 // ──────────────────────────────────────────────────────────
 
+let purchaseSchemaChecked = false;
+let hasPurchaseItemSellingPriceCol = false;
+
+async function ensurePurchaseSchema(db: any): Promise<{ hasSellingPrice: boolean }> {
+  if (purchaseSchemaChecked) {
+    return { hasSellingPrice: hasPurchaseItemSellingPriceCol };
+  }
+  purchaseSchemaChecked = true;
+
+  try {
+    const purInfo = await db.prepare('PRAGMA table_info(purchases)').all();
+    const purCols = new Set(
+      (purInfo?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+    );
+    const neededPurchasesCols = [
+      { name: 'supplier_phone', type: 'TEXT' },
+      { name: 'store_id', type: 'TEXT' },
+      { name: 'store_name', type: 'TEXT' },
+      { name: 'updated_at', type: 'TEXT' },
+      { name: 'last_synced_at', type: 'TEXT' },
+    ];
+    for (const col of neededPurchasesCols) {
+      if (!purCols.has(col.name)) {
+        try {
+          await db.prepare(`ALTER TABLE purchases ADD COLUMN ${col.name} ${col.type}`).run();
+          purCols.add(col.name);
+        } catch {
+          // Ignore if column already added concurrently
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const itemInfo = await db.prepare('PRAGMA table_info(purchase_items)').all();
+    const itemCols = new Set(
+      (itemInfo?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+    );
+    if (!itemCols.has('selling_price')) {
+      try {
+        await db.prepare('ALTER TABLE purchase_items ADD COLUMN selling_price REAL').run();
+        itemCols.add('selling_price');
+      } catch {
+        // Ignore if column cannot be added
+      }
+    }
+    hasPurchaseItemSellingPriceCol = itemCols.has('selling_price');
+  } catch {
+    hasPurchaseItemSellingPriceCol = false;
+  }
+
+  try {
+    await db
+      .prepare(
+        `
+        CREATE TABLE IF NOT EXISTS purchase_returns (
+          id TEXT PRIMARY KEY,
+          return_number TEXT NOT NULL,
+          purchase_id TEXT NOT NULL,
+          purchase_number TEXT,
+          shop_id TEXT NOT NULL,
+          shop_name TEXT,
+          store_id TEXT,
+          store_name TEXT,
+          supplier_name TEXT,
+          invoice_number TEXT,
+          total_return_qty REAL DEFAULT 0,
+          total_return_amount REAL DEFAULT 0,
+          reason TEXT,
+          returned_by_user_id TEXT,
+          returned_by_name TEXT,
+          created_at TEXT NOT NULL,
+          last_synced_at TEXT
+        )
+      `
+      )
+      .run();
+
+    await db
+      .prepare(
+        `
+        CREATE TABLE IF NOT EXISTS purchase_return_items (
+          id TEXT PRIMARY KEY,
+          return_id TEXT NOT NULL,
+          product_id TEXT NOT NULL,
+          product_name TEXT,
+          original_qty REAL DEFAULT 0,
+          return_qty REAL DEFAULT 0,
+          remaining_qty REAL DEFAULT 0,
+          unit_cost REAL DEFAULT 0,
+          return_total REAL DEFAULT 0
+        )
+      `
+      )
+      .run();
+  } catch {
+    // Non-fatal if tables already exist
+  }
+
+  return { hasSellingPrice: hasPurchaseItemSellingPriceCol };
+}
+
+async function resolveWarehouseStoreId(
+  db: any,
+  storeId: string | null | undefined
+): Promise<string | null> {
+  if (!storeId) return null;
+  try {
+    const row = await db
+      .prepare('SELECT id, is_shop_floor FROM stores WHERE id = ?')
+      .bind(storeId)
+      .first();
+    if (row && Number(row.is_shop_floor) === 1) {
+      return null;
+    }
+  } catch {
+    // Fallback: keep storeId as-is
+  }
+  return storeId;
+}
+
+async function fetchProductsSnapshotByIds(db: any, productIds: string[]): Promise<any[]> {
+  const uniqueIds = Array.from(new Set(productIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return [];
+  const results: any[] = [];
+  const CHUNK_SIZE = 40;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    try {
+      const res = await db
+        .prepare(`SELECT * FROM products WHERE id IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      if (Array.isArray(res?.results)) {
+        results.push(...res.results);
+      }
+    } catch {
+      // Ignore snapshot query error
+    }
+  }
+  return results;
+}
+
+async function fetchPurchaseSnapshot(
+  db: any,
+  purchaseId: string
+): Promise<{ syncedPurchase: any | null; syncedPurchaseItems: any[] }> {
+  try {
+    const syncedPurchase = await db
+      .prepare('SELECT * FROM purchases WHERE id = ?')
+      .bind(purchaseId)
+      .first();
+    const itemsRes = await db
+      .prepare('SELECT * FROM purchase_items WHERE purchase_id = ?')
+      .bind(purchaseId)
+      .all();
+    return {
+      syncedPurchase: syncedPurchase || null,
+      syncedPurchaseItems: Array.isArray(itemsRes?.results) ? itemsRes.results : [],
+    };
+  } catch {
+    return { syncedPurchase: null, syncedPurchaseItems: [] };
+  }
+}
+
+async function insertOrUpdatePurchaseItemRow(
+  db: any,
+  item: {
+    id: string;
+    purchaseId: string;
+    productId: string;
+    productName: string;
+    quantity: number;
+    unitCost: number;
+    sellingPrice: number | null;
+    total: number;
+  },
+  hasSellingPriceCol: boolean,
+  onConflictUpdate: boolean
+) {
+  const conflictClause = onConflictUpdate
+    ? `ON CONFLICT(id) DO UPDATE SET
+        purchase_id = excluded.purchase_id,
+        product_id = excluded.product_id,
+        product_name = excluded.product_name,
+        quantity = excluded.quantity,
+        unit_cost = excluded.unit_cost,
+        ${hasSellingPriceCol ? 'selling_price = excluded.selling_price,' : ''}
+        total = excluded.total`
+    : 'ON CONFLICT(id) DO NOTHING';
+
+  if (hasSellingPriceCol) {
+    try {
+      await db
+        .prepare(
+          `
+          INSERT INTO purchase_items (id, purchase_id, product_id, product_name, quantity, unit_cost, selling_price, total)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ${conflictClause}
+        `
+        )
+        .bind(
+          item.id,
+          item.purchaseId,
+          item.productId,
+          item.productName,
+          item.quantity,
+          item.unitCost,
+          item.sellingPrice,
+          item.total
+        )
+        .run();
+      return;
+    } catch {
+      // Fall through to legacy 7-column insert
+    }
+  }
+
+  const legacyConflictClause = onConflictUpdate
+    ? `ON CONFLICT(id) DO UPDATE SET
+        purchase_id = excluded.purchase_id,
+        product_id = excluded.product_id,
+        product_name = excluded.product_name,
+        quantity = excluded.quantity,
+        unit_cost = excluded.unit_cost,
+        total = excluded.total`
+    : 'ON CONFLICT(id) DO NOTHING';
+
+  await db
+    .prepare(
+      `
+      INSERT INTO purchase_items (id, purchase_id, product_id, product_name, quantity, unit_cost, total)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ${legacyConflictClause}
+    `
+    )
+    .bind(
+      item.id,
+      item.purchaseId,
+      item.productId,
+      item.productName,
+      item.quantity,
+      item.unitCost,
+      item.total
+    )
+    .run();
+}
+
 async function createPurchase(db: any, purchase: any) {
+  const { hasSellingPrice: hasSellingPriceCol } = await ensurePurchaseSchema(db);
   const nowIso = new Date().toISOString();
   const createdAt = purchase.createdAt || nowIso;
   // Always use server write time for updated_at so incremental pulls pick up backdated purchases
   const updatedAt = nowIso;
+  const effectiveStoreId = await resolveWarehouseStoreId(db, purchase.storeId || null);
 
   const existingPurchase = await db
     .prepare('SELECT id FROM purchases WHERE id = ?')
@@ -1739,8 +1997,8 @@ async function createPurchase(db: any, purchase: any) {
         purchase.purchaseNumber,
         purchase.shopId,
         purchase.shopName || null,
-        purchase.storeId || null,
-        purchase.storeName || null,
+        effectiveStoreId,
+        effectiveStoreId ? purchase.storeName || null : null,
         purchase.supplierName,
         purchase.supplierPhone || null,
         purchase.date || nowIso.slice(0, 10),
@@ -1757,7 +2015,6 @@ async function createPurchase(db: any, purchase: any) {
       .run();
   } catch {
     try {
-      // Fallback if supplier_phone column has not been added to D1 yet
       await db
         .prepare(
           `
@@ -1775,8 +2032,8 @@ async function createPurchase(db: any, purchase: any) {
           purchase.purchaseNumber,
           purchase.shopId,
           purchase.shopName || null,
-          purchase.storeId || null,
-          purchase.storeName || null,
+          effectiveStoreId,
+          effectiveStoreId ? purchase.storeName || null : null,
           purchase.supplierName,
           purchase.date || nowIso.slice(0, 10),
           purchase.totalAmount || 0,
@@ -1791,7 +2048,6 @@ async function createPurchase(db: any, purchase: any) {
         )
         .run();
     } catch {
-      // Legacy fallback if optional store_id/store_name/updated_at columns are not present
       await db
         .prepare(
           `
@@ -1825,47 +2081,52 @@ async function createPurchase(db: any, purchase: any) {
   }
 
   const items = purchase.items || [];
+  const touchedProductIds: string[] = [];
+  const syncedMovements: any[] = [];
+
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
     const itemId = item.id || `${purchase.id}-item-${idx}`;
-    await db
-      .prepare(
-        `
-      INSERT INTO purchase_items (id, purchase_id, product_id, product_name, quantity, unit_cost, total)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
-    `
-      )
-      .bind(
-        itemId,
-        purchase.id,
-        item.productId,
-        item.productName,
-        item.quantity || 0,
-        item.unitCost || 0,
-        item.total || 0
-      )
-      .run();
-
-    // Only mutate stock & record movement once per purchase (prevents retry double-add)
-    if (existingPurchase) continue;
-
     const newPurchaseQty = Number(item.quantity) || 0;
     const newUnitCost = Number(item.unitCost) || 0;
-    const hasSellingPrice =
+    const hasItemSellingPrice =
       item.sellingPrice !== undefined &&
       item.sellingPrice !== null &&
+      String(item.sellingPrice).trim() !== '' &&
       Number.isFinite(Number(item.sellingPrice)) &&
       Number(item.sellingPrice) >= 0;
-    const newSellingPrice = hasSellingPrice
+    const newSellingPrice = hasItemSellingPrice
       ? Number(Number(item.sellingPrice).toFixed(2))
       : null;
 
-    if (purchase.storeId) {
+    await insertOrUpdatePurchaseItemRow(
+      db,
+      {
+        id: itemId,
+        purchaseId: purchase.id,
+        productId: item.productId,
+        productName: item.productName || 'Product',
+        quantity: newPurchaseQty,
+        unitCost: newUnitCost,
+        sellingPrice: newSellingPrice,
+        total: Number(item.total) || Number((newPurchaseQty * newUnitCost).toFixed(2)),
+      },
+      hasSellingPriceCol,
+      false
+    );
+
+    if (item.productId) {
+      touchedProductIds.push(item.productId);
+    }
+
+    // Only mutate stock & record movement once per purchase (prevents retry double-add)
+    if (existingPurchase || !item.productId) continue;
+
+    if (effectiveStoreId) {
       const { prevStoreQty, nextStoreQty } = await applyWarehouseStoreStockDelta(db, {
         productId: item.productId,
         shopId: purchase.shopId,
-        storeId: purchase.storeId,
+        storeId: effectiveStoreId,
         storeName: purchase.storeName || null,
         deltaQty: newPurchaseQty,
         unitCost: newUnitCost,
@@ -1873,15 +2134,15 @@ async function createPurchase(db: any, purchase: any) {
         nowIso,
       });
 
-      await insertMovementOnly(db, {
+      const mov = {
         id: `pur-mov-${purchase.id}-${item.id || idx}`,
         shopId: purchase.shopId,
         shopName: purchase.shopName || null,
-        storeId: purchase.storeId,
+        storeId: effectiveStoreId,
         productId: item.productId,
         productName: item.productName,
         previousQty: prevStoreQty,
-        changeQty: newPurchaseQty,
+        changeQty: Number((nextStoreQty - prevStoreQty).toFixed(4)),
         newQty: nextStoreQty,
         type: 'PURCHASE',
         reason: `Purchase ${purchase.purchaseNumber || purchase.id} from ${purchase.supplierName}${purchase.storeName ? ` [${purchase.storeName}]` : ''}`,
@@ -1890,7 +2151,9 @@ async function createPurchase(db: any, purchase: any) {
         userId: purchase.createdByUserId,
         userName: purchase.createdByName,
         createdAt: purchase.createdAt || nowIso,
-      });
+      };
+      await insertMovementOnly(db, mov);
+      syncedMovements.push(mov);
     } else {
       const product = await db
         .prepare('SELECT current_stock FROM products WHERE id = ?')
@@ -1899,7 +2162,7 @@ async function createPurchase(db: any, purchase: any) {
       if (product) {
         const currentStock = Number(product.current_stock) || 0;
         const newStock = Number((currentStock + newPurchaseQty).toFixed(4));
-        if (hasSellingPrice) {
+        if (hasItemSellingPrice) {
           await db
             .prepare(
               `UPDATE products SET current_stock = ?, purchase_price = ?, selling_price = ?, updated_at = ? WHERE id = ?`
@@ -1922,14 +2185,14 @@ async function createPurchase(db: any, purchase: any) {
         }
         await syncShopFloorStoreStocksMap(db, item.productId, purchase.shopId, newStock, nowIso);
 
-        await insertMovementOnly(db, {
+        const mov = {
           id: `pur-mov-${purchase.id}-${item.id || idx}`,
           shopId: purchase.shopId,
           shopName: purchase.shopName || null,
           productId: item.productId,
           productName: item.productName,
           previousQty: currentStock,
-          changeQty: newPurchaseQty,
+          changeQty: Number((newStock - currentStock).toFixed(4)),
           newQty: newStock,
           type: 'PURCHASE',
           reason: `Purchase ${purchase.purchaseNumber || purchase.id} from ${purchase.supplierName}`,
@@ -1938,94 +2201,92 @@ async function createPurchase(db: any, purchase: any) {
           userId: purchase.createdByUserId,
           userName: purchase.createdByName,
           createdAt: purchase.createdAt || nowIso,
-        });
+        };
+        await insertMovementOnly(db, mov);
+        syncedMovements.push(mov);
       }
     }
   }
+
+  const [{ syncedPurchase, syncedPurchaseItems }, syncedProducts] = await Promise.all([
+    fetchPurchaseSnapshot(db, purchase.id),
+    fetchProductsSnapshotByIds(db, touchedProductIds),
+  ]);
+
+  return {
+    syncedPurchase,
+    syncedPurchaseItems,
+    syncedProducts,
+    syncedMovements,
+  };
 }
 
 async function updatePurchase(db: any, purchase: any) {
+  const { hasSellingPrice } = await ensurePurchaseSchema(db);
   const nowIso = new Date().toISOString();
   const updatedAt = purchase.updatedAt || nowIso;
 
-  let existingStoreId: string | null = null;
-  let existingShopId: string | null = purchase.shopId || null;
-  let existingShopName: string | null = purchase.shopName || null;
-  let existingStoreName: string | null = purchase.storeName || null;
-  let existingPurchaseNumber: string | null = purchase.purchaseNumber || null;
+  let existingRow: any = null;
   try {
-    const existingRow = await db
-      .prepare('SELECT store_id, store_name, shop_id, shop_name, purchase_number FROM purchases WHERE id = ?')
+    existingRow = await db
+      .prepare(
+        'SELECT id, store_id, store_name, shop_id, shop_name, purchase_number, created_by_user_id, created_by_name, created_at FROM purchases WHERE id = ?'
+      )
       .bind(purchase.id)
       .first();
-    existingStoreId = existingRow?.store_id || null;
-    existingShopId = existingShopId || existingRow?.shop_id || null;
-    existingShopName = existingShopName || existingRow?.shop_name || null;
-    existingStoreName = existingStoreName || existingRow?.store_name || null;
-    existingPurchaseNumber = existingPurchaseNumber || existingRow?.purchase_number || null;
   } catch {
-    existingStoreId = null;
+    try {
+      existingRow = await db
+        .prepare('SELECT id, shop_id, shop_name, purchase_number, created_by_user_id, created_by_name, created_at FROM purchases WHERE id = ?')
+        .bind(purchase.id)
+        .first();
+    } catch {
+      existingRow = null;
+    }
   }
-  const effectiveStoreId = purchase.storeId || existingStoreId;
 
-  const oldPurchase = await db
-    .prepare('SELECT product_id, product_name, quantity, unit_cost FROM purchase_items WHERE purchase_id = ?')
-    .bind(purchase.id)
-    .all();
+  const existingShopId: string = purchase.shopId || existingRow?.shop_id || '';
+  const existingShopName: string | null = purchase.shopName || existingRow?.shop_name || null;
+  const existingStoreName: string | null = purchase.storeName || existingRow?.store_name || null;
+  const existingPurchaseNumber: string | null =
+    purchase.purchaseNumber || existingRow?.purchase_number || null;
+
+  const rawStoreId = purchase.storeId || existingRow?.store_id || null;
+  const effectiveStoreId = await resolveWarehouseStoreId(db, rawStoreId);
+  const hasItemsPayload = Array.isArray(purchase.items);
 
   const oldQtyByProd = new Map<string, number>();
   const metaByProd = new Map<string, { name: string; unitCost: number; sellingPrice: number | null }>();
-  for (const oi of oldPurchase?.results || []) {
-    if (!oi.product_id) continue;
-    oldQtyByProd.set(oi.product_id, (oldQtyByProd.get(oi.product_id) || 0) + Number(oi.quantity || 0));
-    metaByProd.set(oi.product_id, {
-      name: oi.product_name || 'Product',
-      unitCost: Number(oi.unit_cost || 0),
-      sellingPrice: null,
-    });
+
+  if (hasItemsPayload) {
+    const oldPurchase = await db
+      .prepare('SELECT product_id, product_name, quantity, unit_cost FROM purchase_items WHERE purchase_id = ?')
+      .bind(purchase.id)
+      .all();
+
+    for (const oi of oldPurchase?.results || []) {
+      if (!oi.product_id) continue;
+      oldQtyByProd.set(oi.product_id, (oldQtyByProd.get(oi.product_id) || 0) + Number(oi.quantity || 0));
+      metaByProd.set(oi.product_id, {
+        name: oi.product_name || 'Product',
+        unitCost: Number(oi.unit_cost || 0),
+        sellingPrice: null,
+      });
+    }
+
+    await db
+      .prepare('DELETE FROM purchase_items WHERE purchase_id = ?')
+      .bind(purchase.id)
+      .run();
   }
 
-  await db
-    .prepare('DELETE FROM purchase_items WHERE purchase_id = ?')
-    .bind(purchase.id)
-    .run();
-
-  try {
-    await db
-      .prepare(
-        `
-      UPDATE purchases
-      SET supplier_name = ?, supplier_phone = ?, date = COALESCE(?, date),
-          created_at = COALESCE(?, created_at),
-          invoice_number = ?, payment_status = ?, notes = ?, total_amount = ?,
-          store_id = COALESCE(?, store_id), store_name = COALESCE(?, store_name),
-          updated_at = ?, last_synced_at = ?
-      WHERE id = ?
-    `
-      )
-      .bind(
-        purchase.supplierName,
-        purchase.supplierPhone || null,
-        purchase.date || null,
-        purchase.createdAt || null,
-        purchase.invoiceNumber || null,
-        purchase.paymentStatus || 'PAID',
-        purchase.notes || null,
-        purchase.totalAmount || 0,
-        purchase.storeId || null,
-        purchase.storeName || null,
-        nowIso,
-        nowIso,
-        purchase.id
-      )
-      .run();
-  } catch {
+  if (existingRow) {
     try {
       await db
         .prepare(
           `
         UPDATE purchases
-        SET supplier_name = ?, date = COALESCE(?, date),
+        SET supplier_name = ?, supplier_phone = ?, date = COALESCE(?, date),
             created_at = COALESCE(?, created_at),
             invoice_number = ?, payment_status = ?, notes = ?, total_amount = ?,
             store_id = COALESCE(?, store_id), store_name = COALESCE(?, store_name),
@@ -2035,168 +2296,279 @@ async function updatePurchase(db: any, purchase: any) {
         )
         .bind(
           purchase.supplierName,
+          purchase.supplierPhone || null,
           purchase.date || null,
           purchase.createdAt || null,
           purchase.invoiceNumber || null,
           purchase.paymentStatus || 'PAID',
           purchase.notes || null,
           purchase.totalAmount || 0,
-          purchase.storeId || null,
-          purchase.storeName || null,
+          effectiveStoreId,
+          effectiveStoreId ? existingStoreName : null,
           nowIso,
           nowIso,
           purchase.id
         )
         .run();
     } catch {
-      await db
-        .prepare(
-          `
-        UPDATE purchases SET supplier_name = ?, date = COALESCE(?, date), invoice_number = ?, payment_status = ?, notes = ?, total_amount = ?, last_synced_at = ? WHERE id = ?
-      `
-        )
-        .bind(
-          purchase.supplierName,
-          purchase.date || null,
-          purchase.invoiceNumber || null,
-          purchase.paymentStatus || 'PAID',
-          purchase.notes || null,
-          purchase.totalAmount || 0,
-          nowIso,
-          purchase.id
-        )
-        .run();
+      try {
+        await db
+          .prepare(
+            `
+          UPDATE purchases
+          SET supplier_name = ?, date = COALESCE(?, date),
+              created_at = COALESCE(?, created_at),
+              invoice_number = ?, payment_status = ?, notes = ?, total_amount = ?,
+              store_id = COALESCE(?, store_id), store_name = COALESCE(?, store_name),
+              updated_at = ?, last_synced_at = ?
+          WHERE id = ?
+        `
+          )
+          .bind(
+            purchase.supplierName,
+            purchase.date || null,
+            purchase.createdAt || null,
+            purchase.invoiceNumber || null,
+            purchase.paymentStatus || 'PAID',
+            purchase.notes || null,
+            purchase.totalAmount || 0,
+            effectiveStoreId,
+            effectiveStoreId ? existingStoreName : null,
+            nowIso,
+            nowIso,
+            purchase.id
+          )
+          .run();
+      } catch {
+        await db
+          .prepare(
+            `
+          UPDATE purchases SET supplier_name = ?, date = COALESCE(?, date), invoice_number = ?, payment_status = ?, notes = ?, total_amount = ?, last_synced_at = ? WHERE id = ?
+        `
+          )
+          .bind(
+            purchase.supplierName,
+            purchase.date || null,
+            purchase.invoiceNumber || null,
+            purchase.paymentStatus || 'PAID',
+            purchase.notes || null,
+            purchase.totalAmount || 0,
+            nowIso,
+            purchase.id
+          )
+          .run();
+      }
     }
-  }
-
-  const newQtyByProd = new Map<string, number>();
-  for (const item of purchase.items || []) {
+  } else {
+    // If the purchase row did not exist in D1 yet, insert it so items and edits persist cleanly
+    const createdAt = purchase.createdAt || nowIso;
     await db
       .prepare(
         `
-      INSERT INTO purchase_items (id, purchase_id, product_id, product_name, quantity, unit_cost, total)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
+      INSERT INTO purchases (
+        id, purchase_number, shop_id, shop_name, store_id, store_name,
+        supplier_name, supplier_phone, date,
+        total_amount, payment_status, notes, invoice_number,
+        created_by_user_id, created_by_name, created_at, updated_at, last_synced_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        supplier_name = excluded.supplier_name,
+        supplier_phone = excluded.supplier_phone,
+        date = excluded.date,
+        invoice_number = excluded.invoice_number,
+        payment_status = excluded.payment_status,
+        notes = excluded.notes,
+        total_amount = excluded.total_amount,
+        store_id = COALESCE(excluded.store_id, purchases.store_id),
+        store_name = COALESCE(excluded.store_name, purchases.store_name),
+        updated_at = excluded.updated_at,
+        last_synced_at = excluded.last_synced_at
     `
       )
       .bind(
-        item.id || crypto.randomUUID(),
         purchase.id,
-        item.productId,
-        item.productName,
-        item.quantity || 0,
-        item.unitCost || 0,
-        item.total || 0
+        existingPurchaseNumber || `PO-${String(purchase.id).slice(0, 6).toUpperCase()}`,
+        existingShopId,
+        existingShopName,
+        effectiveStoreId,
+        effectiveStoreId ? existingStoreName : null,
+        purchase.supplierName || 'Walk-in Supplier',
+        purchase.supplierPhone || null,
+        purchase.date || nowIso.slice(0, 10),
+        purchase.totalAmount || 0,
+        purchase.paymentStatus || 'PAID',
+        purchase.notes || null,
+        purchase.invoiceNumber || null,
+        purchase.createdByUserId || purchase.editedByUserId || 'system',
+        purchase.createdByName || purchase.editedByName || 'Admin',
+        createdAt,
+        nowIso,
+        nowIso
       )
       .run();
-
-    if (!item.productId) continue;
-    newQtyByProd.set(item.productId, (newQtyByProd.get(item.productId) || 0) + Number(item.quantity || 0));
-    const hasSell =
-      item.sellingPrice !== undefined &&
-      item.sellingPrice !== null &&
-      Number.isFinite(Number(item.sellingPrice)) &&
-      Number(item.sellingPrice) >= 0;
-    metaByProd.set(item.productId, {
-      name: item.productName || metaByProd.get(item.productId)?.name || 'Product',
-      unitCost: Number(item.unitCost ?? metaByProd.get(item.productId)?.unitCost ?? 0),
-      sellingPrice: hasSell ? Number(Number(item.sellingPrice).toFixed(2)) : null,
-    });
   }
 
-  const allProdIds = new Set<string>([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
-  for (const productId of allProdIds) {
-    const oldQty = oldQtyByProd.get(productId) || 0;
-    const newQty = newQtyByProd.get(productId) || 0;
-    const netDelta = Number((newQty - oldQty).toFixed(4));
-    const meta = metaByProd.get(productId) || { name: 'Product', unitCost: 0, sellingPrice: null };
-    const isInNewItems = newQtyByProd.has(productId);
+  const touchedProductIds: string[] = [];
+  const syncedMovements: any[] = [];
 
-    if (effectiveStoreId) {
-      if (Math.abs(netDelta) <= 0.0001 && !isInNewItems) continue;
-      const { prevStoreQty, nextStoreQty } = await applyWarehouseStoreStockDelta(db, {
-        productId,
-        shopId: existingShopId,
-        storeId: effectiveStoreId,
-        storeName: existingStoreName,
-        deltaQty: netDelta,
-        unitCost: isInNewItems ? meta.unitCost : undefined,
-        sellingPrice: isInNewItems ? meta.sellingPrice : undefined,
-        nowIso,
+  if (hasItemsPayload) {
+    const newQtyByProd = new Map<string, number>();
+    for (let idx = 0; idx < purchase.items.length; idx++) {
+      const item = purchase.items[idx];
+      const itemQty = Number(item.quantity || 0);
+      const itemUnitCost = Number(item.unitCost || 0);
+      const itemTotal =
+        item.total !== undefined && item.total !== null
+          ? Number(item.total)
+          : Number((itemQty * itemUnitCost).toFixed(2));
+      const hasSell =
+        item.sellingPrice !== undefined &&
+        item.sellingPrice !== null &&
+        String(item.sellingPrice).trim() !== '' &&
+        Number.isFinite(Number(item.sellingPrice)) &&
+        Number(item.sellingPrice) >= 0;
+      const itemSellingPrice = hasSell ? Number(Number(item.sellingPrice).toFixed(2)) : null;
+
+      await insertOrUpdatePurchaseItemRow(
+        db,
+        {
+          id: item.id || `${purchase.id}-item-${idx}-${crypto.randomUUID().slice(0, 8)}`,
+          purchaseId: purchase.id,
+          productId: item.productId,
+          productName: item.productName || 'Product',
+          quantity: itemQty,
+          unitCost: itemUnitCost,
+          sellingPrice: itemSellingPrice,
+          total: itemTotal,
+        },
+        hasSellingPrice,
+        true
+      );
+
+      if (!item.productId) continue;
+      newQtyByProd.set(item.productId, (newQtyByProd.get(item.productId) || 0) + itemQty);
+      metaByProd.set(item.productId, {
+        name: item.productName || metaByProd.get(item.productId)?.name || 'Product',
+        unitCost: Number(item.unitCost ?? metaByProd.get(item.productId)?.unitCost ?? 0),
+        sellingPrice: itemSellingPrice,
       });
+    }
 
-      if (Math.abs(netDelta) > 0.0001) {
-        await insertMovementOnly(db, {
-          id: `puredit-mov-${purchase.id}-${updatedAt}-${productId}`,
-          shopId: existingShopId || '',
-          shopName: existingShopName,
+    const allProdIds = new Set<string>([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
+    for (const productId of allProdIds) {
+      touchedProductIds.push(productId);
+      const oldQty = oldQtyByProd.get(productId) || 0;
+      const newQty = newQtyByProd.get(productId) || 0;
+      const netDelta = Number((newQty - oldQty).toFixed(4));
+      const meta = metaByProd.get(productId) || { name: 'Product', unitCost: 0, sellingPrice: null };
+      const isInNewItems = newQtyByProd.has(productId);
+
+      if (effectiveStoreId) {
+        if (Math.abs(netDelta) <= 0.0001 && !isInNewItems) continue;
+        const { prevStoreQty, nextStoreQty } = await applyWarehouseStoreStockDelta(db, {
+          productId,
+          shopId: existingShopId,
           storeId: effectiveStoreId,
-          productId,
-          productName: meta.name,
-          previousQty: prevStoreQty,
-          changeQty: netDelta,
-          newQty: nextStoreQty,
-          type: 'PURCHASE_EDIT',
-          reason: `Corrected PO ${existingPurchaseNumber || purchase.id} (${netDelta > 0 ? '+' : ''}${netDelta})`,
-          costValue: Number((Math.abs(netDelta) * meta.unitCost).toFixed(2)),
-          referenceId: purchase.id,
-          userId: purchase.editedByUserId || purchase.createdByUserId || 'system',
-          userName: purchase.editedByName || purchase.createdByName || 'Admin',
-          createdAt: nowIso,
+          storeName: existingStoreName,
+          deltaQty: netDelta,
+          unitCost: isInNewItems ? meta.unitCost : undefined,
+          sellingPrice: isInNewItems ? meta.sellingPrice : undefined,
+          nowIso,
         });
-      }
-    } else {
-      const prod = await db
-        .prepare('SELECT current_stock, purchase_price, selling_price FROM products WHERE id = ?')
-        .bind(productId)
-        .first();
-      if (!prod) continue;
 
-      const prevFloor = Number(prod.current_stock || 0);
-      const nextFloor = Number(Math.max(0, prevFloor + netDelta).toFixed(4));
-      const finalBuy = isInNewItems
-        ? Number(meta.unitCost.toFixed(2))
-        : Number(prod.purchase_price || 0);
-      const finalSell =
-        isInNewItems && meta.sellingPrice !== null
-          ? meta.sellingPrice
-          : Number(prod.selling_price || 0);
+        const actualDelta = Number((nextStoreQty - prevStoreQty).toFixed(4));
+        if (Math.abs(actualDelta) > 0.0001) {
+          const mov = {
+            id: `puredit-mov-${purchase.id}-${updatedAt}-${productId}`,
+            shopId: existingShopId || '',
+            shopName: existingShopName,
+            storeId: effectiveStoreId,
+            productId,
+            productName: meta.name,
+            previousQty: prevStoreQty,
+            changeQty: actualDelta,
+            newQty: nextStoreQty,
+            type: 'PURCHASE_EDIT',
+            reason: `Corrected PO ${existingPurchaseNumber || purchase.id} (${actualDelta > 0 ? '+' : ''}${actualDelta})`,
+            costValue: Number((Math.abs(actualDelta) * meta.unitCost).toFixed(2)),
+            referenceId: purchase.id,
+            userId: purchase.editedByUserId || purchase.createdByUserId || 'system',
+            userName: purchase.editedByName || purchase.createdByName || 'Admin',
+            createdAt: nowIso,
+          };
+          await insertMovementOnly(db, mov);
+          syncedMovements.push(mov);
+        }
+      } else {
+        const prod = await db
+          .prepare('SELECT current_stock, purchase_price, selling_price FROM products WHERE id = ?')
+          .bind(productId)
+          .first();
+        if (!prod) continue;
 
-      await db
-        .prepare(
-          'UPDATE products SET current_stock = ?, purchase_price = ?, selling_price = ?, updated_at = ? WHERE id = ?'
-        )
-        .bind(nextFloor, finalBuy, finalSell, nowIso, productId)
-        .run();
+        const prevFloor = Number(prod.current_stock || 0);
+        const nextFloor = Number(Math.max(0, prevFloor + netDelta).toFixed(4));
+        const actualDelta = Number((nextFloor - prevFloor).toFixed(4));
+        const finalBuy = isInNewItems
+          ? Number(meta.unitCost.toFixed(2))
+          : Number(prod.purchase_price || 0);
+        const finalSell =
+          isInNewItems && meta.sellingPrice !== null
+            ? meta.sellingPrice
+            : Number(prod.selling_price || 0);
 
-      await syncShopFloorStoreStocksMap(db, productId, existingShopId, nextFloor, nowIso);
+        await db
+          .prepare(
+            'UPDATE products SET current_stock = ?, purchase_price = ?, selling_price = ?, updated_at = ? WHERE id = ?'
+          )
+          .bind(nextFloor, finalBuy, finalSell, nowIso, productId)
+          .run();
 
-      if (Math.abs(netDelta) > 0.0001) {
-        await insertMovementOnly(db, {
-          id: `puredit-mov-${purchase.id}-${updatedAt}-${productId}`,
-          shopId: existingShopId || '',
-          shopName: existingShopName,
-          productId,
-          productName: meta.name,
-          previousQty: prevFloor,
-          changeQty: netDelta,
-          newQty: nextFloor,
-          type: 'PURCHASE_EDIT',
-          reason: `Corrected PO ${existingPurchaseNumber || purchase.id} (${netDelta > 0 ? '+' : ''}${netDelta})`,
-          costValue: Number((Math.abs(netDelta) * meta.unitCost).toFixed(2)),
-          referenceId: purchase.id,
-          userId: purchase.editedByUserId || purchase.createdByUserId || 'system',
-          userName: purchase.editedByName || purchase.createdByName || 'Admin',
-          createdAt: nowIso,
-        });
+        await syncShopFloorStoreStocksMap(db, productId, existingShopId, nextFloor, nowIso);
+
+        if (Math.abs(actualDelta) > 0.0001) {
+          const mov = {
+            id: `puredit-mov-${purchase.id}-${updatedAt}-${productId}`,
+            shopId: existingShopId || '',
+            shopName: existingShopName,
+            productId,
+            productName: meta.name,
+            previousQty: prevFloor,
+            changeQty: actualDelta,
+            newQty: nextFloor,
+            type: 'PURCHASE_EDIT',
+            reason: `Corrected PO ${existingPurchaseNumber || purchase.id} (${actualDelta > 0 ? '+' : ''}${actualDelta})`,
+            costValue: Number((Math.abs(actualDelta) * meta.unitCost).toFixed(2)),
+            referenceId: purchase.id,
+            userId: purchase.editedByUserId || purchase.createdByUserId || 'system',
+            userName: purchase.editedByName || purchase.createdByName || 'Admin',
+            createdAt: nowIso,
+          };
+          await insertMovementOnly(db, mov);
+          syncedMovements.push(mov);
+        }
       }
     }
   }
+
+  const [{ syncedPurchase, syncedPurchaseItems }, syncedProducts] = await Promise.all([
+    fetchPurchaseSnapshot(db, purchase.id),
+    fetchProductsSnapshotByIds(db, touchedProductIds),
+  ]);
+
+  return {
+    syncedPurchase,
+    syncedPurchaseItems,
+    syncedProducts,
+    syncedMovements,
+  };
 }
 
 async function createPurchaseReturn(db: any, ret: any) {
-  if (!ret?.id) return;
+  if (!ret?.id) return {};
 
+  await ensurePurchaseSchema(db);
   const nowIso = new Date().toISOString();
 
   // Check if already synced (idempotent on retry so audit movements are not duplicated)
@@ -2239,6 +2611,7 @@ async function createPurchaseReturn(db: any, ret: any) {
     )
     .run();
 
+  const syncedMovements: any[] = [];
   for (const item of ret.items || []) {
     await db
       .prepare(
@@ -2278,47 +2651,39 @@ async function createPurchaseReturn(db: any, ret: any) {
           : Number(product?.current_stock) || 0;
         const returnQty = Number(item.returnQty) || 0;
 
-        await db
-          .prepare(
-            `
-          INSERT INTO inventory_movements (
-            id, shop_id, shop_name, store_id, product_id, product_name,
-            previous_qty, change_qty, new_qty, type, reason, cost_value,
-            reference_id, user_id, user_name, created_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO NOTHING
-        `
-          )
-          .bind(
-            `pr-mov-${ret.id}-${item.id || item.productId}`,
-            ret.shopId,
-            ret.shopName || null,
-            ret.storeId || null,
-            item.productId,
-            item.productName || '',
-            postQty + returnQty,
-            -returnQty,
-            postQty,
-            'RETURN',
-            `Purchase Return ${ret.returnNumber} (PO ${ret.purchaseNumber || ret.purchaseId}): ${ret.reason || 'Supplier return'}`,
-            Number(item.returnTotal) || 0,
-            ret.purchaseId,
-            ret.returnedByUserId || 'system',
-            ret.returnedByName || 'Admin',
-            ret.createdAt || nowIso
-          )
-          .run();
+        const mov = {
+          id: `pr-mov-${ret.id}-${item.id || item.productId}`,
+          shopId: ret.shopId,
+          shopName: ret.shopName || null,
+          storeId: ret.storeId || null,
+          productId: item.productId,
+          productName: item.productName || '',
+          previousQty: postQty + returnQty,
+          changeQty: -returnQty,
+          newQty: postQty,
+          type: 'RETURN',
+          reason: `Purchase Return ${ret.returnNumber} (PO ${ret.purchaseNumber || ret.purchaseId}): ${ret.reason || 'Supplier return'}`,
+          costValue: Number(item.returnTotal) || 0,
+          referenceId: ret.purchaseId,
+          userId: ret.returnedByUserId || 'system',
+          userName: ret.returnedByName || 'Admin',
+          createdAt: ret.createdAt || nowIso,
+        };
+        await insertMovementOnly(db, mov);
+        syncedMovements.push(mov);
       } catch {
         // Non-blocking audit movement log
       }
     }
   }
+
+  return { syncedMovements };
 }
 
 async function deletePurchase(db: any, payload: any) {
+  await ensurePurchaseSchema(db);
   const purchaseId = payload?.id || payload?.purchaseId;
-  if (!purchaseId) return;
+  if (!purchaseId) return {};
 
   let existingPurchase: any = null;
   try {
@@ -2336,6 +2701,9 @@ async function deletePurchase(db: any, payload: any) {
       .bind(purchaseId)
       .first();
   }
+
+  const touchedProductIds: string[] = [];
+  const syncedMovements: any[] = [];
 
   // Only revert stock if the purchase still exists in D1 (idempotent on retry)
   if (existingPurchase) {
@@ -2364,11 +2732,15 @@ async function deletePurchase(db: any, payload: any) {
           }));
 
     const nowIso = payload.voidedAt || new Date().toISOString();
-    const effectiveStoreId = payload.storeId || existingPurchase.store_id || null;
+    const effectiveStoreId = await resolveWarehouseStoreId(
+      db,
+      payload.storeId || existingPurchase.store_id || null
+    );
 
     for (let idx = 0; idx < itemsToRevert.length; idx++) {
       const item = itemsToRevert[idx];
       if (!item.productId || item.quantity <= 0) continue;
+      touchedProductIds.push(item.productId);
 
       if (effectiveStoreId) {
         const { prevStoreQty, nextStoreQty } = await applyWarehouseStoreStockDelta(db, {
@@ -2379,7 +2751,7 @@ async function deletePurchase(db: any, payload: any) {
           nowIso,
         });
 
-        await insertMovementOnly(db, {
+        const mov = {
           id: `purvoid-mov-${purchaseId}-${item.productId}-${idx}`,
           shopId: payload.shopId || existingPurchase.shop_id,
           shopName: payload.shopName || existingPurchase.shop_name || null,
@@ -2396,7 +2768,9 @@ async function deletePurchase(db: any, payload: any) {
           userId: payload.voidedByUserId || 'system',
           userName: payload.voidedByName || 'Admin',
           createdAt: nowIso,
-        });
+        };
+        await insertMovementOnly(db, mov);
+        syncedMovements.push(mov);
       } else {
         const product = await db
           .prepare('SELECT current_stock FROM products WHERE id = ?')
@@ -2419,7 +2793,7 @@ async function deletePurchase(db: any, payload: any) {
             nowIso
           );
 
-          await insertMovementOnly(db, {
+          const mov = {
             id: `purvoid-mov-${purchaseId}-${item.productId}-${idx}`,
             shopId: payload.shopId || existingPurchase.shop_id,
             shopName: payload.shopName || existingPurchase.shop_name || null,
@@ -2435,7 +2809,9 @@ async function deletePurchase(db: any, payload: any) {
             userId: payload.voidedByUserId || 'system',
             userName: payload.voidedByName || 'Admin',
             createdAt: nowIso,
-          });
+          };
+          await insertMovementOnly(db, mov);
+          syncedMovements.push(mov);
         }
       }
     }
@@ -2450,6 +2826,13 @@ async function deletePurchase(db: any, payload: any) {
     .prepare('DELETE FROM purchases WHERE id = ?')
     .bind(purchaseId)
     .run();
+
+  const syncedProducts = await fetchProductsSnapshotByIds(db, touchedProductIds);
+  return {
+    deletedPurchaseId: purchaseId,
+    syncedProducts,
+    syncedMovements,
+  };
 }
 
 // ──────────────────────────────────────────────────────────

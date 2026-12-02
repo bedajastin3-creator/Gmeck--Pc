@@ -24,6 +24,7 @@ import {
   PackagePlus,
   UserPlus,
   Truck,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PurchaseIcon } from '../common/PurchaseIcon';
@@ -174,7 +175,10 @@ function formatReadableYMD(ymd: string): string {
 }
 
 interface PurchaseItemInput {
+  rowId?: string;
   productId: string;
+  productName?: string;
+  sku?: string;
   quantity: number | string;
   unitCost: number | string;
   sellingPrice: number | string;
@@ -190,6 +194,8 @@ export const AdminPurchases: React.FC = () => {
     purchasesSubTab,
     setPurchasesSubTab,
     purchasesNavTick,
+    pullLatestNow,
+    syncStatus,
   } = useApp();
 
   const [isEditMode, setIsEditMode] = useState(false);
@@ -241,6 +247,9 @@ export const AdminPurchases: React.FC = () => {
   const [notes, setNotes] = useState('');
   const [items, setItems] = useState<PurchaseItemInput[]>([]);
   const [formError, setFormError] = useState('');
+  const [isSavingPurchase, setIsSavingPurchase] = useState(false);
+  const isSavingPurchaseRef = useRef(false);
+  const [isRefreshingPurchases, setIsRefreshingPurchases] = useState(false);
   const [purchaseProductSearch, setPurchaseProductSearch] = useState('');
   const [purchaseSearchLimit, setPurchaseSearchLimit] = useState(PAGE_SIZE);
   const purchaseProductSearchRef = useRef<HTMLInputElement>(null);
@@ -1266,14 +1275,17 @@ export const AdminPurchases: React.FC = () => {
     setNotes(purchase.notes || '');
 
     setItems(
-      (purchase.items || []).map(item => {
+      (purchase.items || []).map((item, idx) => {
         const matchedProd = visibleProducts.find(p => p.id === item.productId);
         const currentSell =
           item.sellingPrice !== undefined && item.sellingPrice !== null
             ? item.sellingPrice
             : matchedProd?.sellingPrice;
         return {
+          rowId: item.id || `${item.productId || 'row'}-${idx}`,
           productId: item.productId,
+          productName: matchedProd?.name || item.productName,
+          sku: matchedProd?.sku,
           quantity: item.quantity.toString(),
           unitCost: item.unitCost.toString(),
           sellingPrice:
@@ -1300,13 +1312,19 @@ export const AdminPurchases: React.FC = () => {
         const nextQty = currentQty > 0 ? currentQty + 1 : 1;
         const updatedItem: PurchaseItemInput = {
           ...existing,
+          rowId: existing.rowId || `row-${product.id}-${Date.now()}`,
+          productName: existing.productName || product.name,
+          sku: existing.sku || product.sku,
           quantity: String(Number(nextQty.toFixed(3))),
         };
         return [updatedItem, ...prev.filter((_, idx) => idx !== existingIdx)];
       }
       return [
         {
+          rowId: `row-${product.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           productId: product.id,
+          productName: product.name,
+          sku: product.sku,
           quantity: '1',
           unitCost:
             product.purchasePrice !== undefined &&
@@ -1362,6 +1380,8 @@ export const AdminPurchases: React.FC = () => {
           return {
             ...item,
             productId: value,
+            productName: matched?.name,
+            sku: matched?.sku,
             unitCost:
               matched?.purchasePrice !== undefined && matched?.purchasePrice !== null
                 ? matched.purchasePrice.toString()
@@ -1502,7 +1522,10 @@ export const AdminPurchases: React.FC = () => {
 
       setItems(prev => [
         {
+          rowId: `row-${createdProduct.id}-${Date.now()}`,
           productId: createdProduct.id,
+          productName: createdProduct.name,
+          sku: createdProduct.sku,
           quantity: '1',
           unitCost:
             createdProduct.purchasePrice && createdProduct.purchasePrice > 0
@@ -1655,6 +1678,7 @@ export const AdminPurchases: React.FC = () => {
 
   const handleSavePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingPurchaseRef.current) return;
     setFormError('');
 
     const effectiveDate = purchaseDate.trim() || toLocalYMD(new Date());
@@ -1668,33 +1692,54 @@ export const AdminPurchases: React.FC = () => {
       return;
     }
 
-    const finalItems = items.map(item => {
-      const rawSell = String(item.sellingPrice ?? '').trim();
-      const parsedSell = rawSell !== '' ? parseFloat(rawSell) : undefined;
-      return {
-        productId: item.productId,
-        quantity: parseFloat(item.quantity as string) || 0,
-        unitCost: parseFloat(item.unitCost as string) || 0,
-        sellingPrice:
-          parsedSell !== undefined && Number.isFinite(parsedSell) ? parsedSell : undefined,
-      };
-    });
+    const finalItems: Array<{
+      productId: string;
+      quantity: number;
+      unitCost: number;
+      sellingPrice?: number;
+    }> = [];
 
-    for (const item of finalItems) {
-      if (item.quantity <= 0) {
+    for (const item of items) {
+      if (!item.productId) {
+        setFormError('Please select a product for all items.');
+        return;
+      }
+
+      const qty = parseFloat(String(item.quantity ?? '').trim());
+      if (!Number.isFinite(qty) || qty <= 0) {
         setFormError('Quantity must be greater than 0 for all items.');
         return;
       }
-      if (item.unitCost <= 0) {
-        setFormError('Unit cost must be greater than 0 for all items.');
+
+      const rawCost = String(item.unitCost ?? '').trim();
+      const parsedCost = rawCost !== '' ? parseFloat(rawCost) : NaN;
+      if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+        setFormError('Enter a valid non-negative buy price for all items.');
         return;
       }
-      if (item.sellingPrice !== undefined && item.sellingPrice < 0) {
+
+      const rawSell = String(item.sellingPrice ?? '').trim();
+      const parsedSell = rawSell !== '' ? parseFloat(rawSell) : undefined;
+      if (parsedSell !== undefined && (!Number.isFinite(parsedSell) || parsedSell < 0)) {
         setFormError('Selling price cannot be negative.');
         return;
       }
-      if (!item.productId) {
-        setFormError('Please select a product for all items.');
+
+      finalItems.push({
+        productId: item.productId,
+        quantity: qty,
+        unitCost: parsedCost,
+        sellingPrice: parsedSell,
+      });
+    }
+
+    if (!editingPurchase) {
+      if (!businessLocationKey) {
+        setFormError('Please select a Business Location.');
+        return;
+      }
+      if (destinationType === 'STORE' && !purchaseStoreId) {
+        setFormError('Please select a valid Business Location.');
         return;
       }
     }
@@ -1742,80 +1787,79 @@ export const AdminPurchases: React.FC = () => {
       persistSavedSuppliers(nextSaved);
     }
 
-    if (editingPurchase) {
-      const res = await PurchaseService.updatePurchase(
-        editingPurchase.id,
-        {
-          supplierName: finalSupplierName,
-          supplierPhone: finalSupplierPhone ?? '',
-          date: effectiveDate,
-          invoiceNumber: invoiceNumber.trim() || undefined,
-          paymentStatus,
-          notes,
-          items: finalItems,
-        },
-        currentUser
-      );
+    isSavingPurchaseRef.current = true;
+    setIsSavingPurchase(true);
+    try {
+      if (editingPurchase) {
+        const res = await PurchaseService.updatePurchase(
+          editingPurchase.id,
+          {
+            supplierName: finalSupplierName,
+            supplierPhone: finalSupplierPhone ?? '',
+            date: effectiveDate,
+            invoiceNumber: invoiceNumber.trim() || undefined,
+            paymentStatus,
+            notes,
+            items: finalItems,
+          },
+          currentUser
+        );
 
-      if (res.success) {
-        addToast({
-          type: 'success',
-          title: 'Purchase Updated',
-          description: `Purchase ${
-            editingPurchase.purchaseNumber || editingPurchase.id
-          } updated (${effectiveDate}). Stock recalculated.`,
-        });
-        setEditingPurchase(null);
-        setIsEditMode(false);
-        setPurchasesSubTab('list');
+        if (res.success) {
+          addToast({
+            type: 'success',
+            title: 'Purchase Updated',
+            description: `Purchase ${
+              editingPurchase.purchaseNumber || editingPurchase.id
+            } updated (${effectiveDate}). Database & stock recalculated.`,
+          });
+          setEditingPurchase(null);
+          setIsEditMode(false);
+          setPurchasesSubTab('list');
+        } else {
+          setFormError(res.error || 'Failed to update purchase.');
+        }
       } else {
-        setFormError(res.error || 'Failed to update purchase.');
-      }
-    } else {
-      if (!businessLocationKey) {
-        setFormError('Please select a Business Location.');
-        return;
-      }
-      if (destinationType === 'STORE' && !purchaseStoreId) {
-        setFormError('Please select a valid Business Location.');
-        return;
-      }
+        const res = await PurchaseService.createPurchase(
+          {
+            shopId: purchaseShopId || availableShops[0]?.id || '',
+            storeId: destinationType === 'STORE' ? purchaseStoreId : undefined,
+            supplierName: finalSupplierName,
+            supplierPhone: finalSupplierPhone,
+            date: effectiveDate,
+            invoiceNumber: invoiceNumber.trim() || undefined,
+            items: finalItems,
+            paymentStatus,
+            notes,
+          },
+          currentUser
+        );
 
-      const res = await PurchaseService.createPurchase(
-        {
-          shopId: purchaseShopId || availableShops[0]?.id || '',
-          storeId: destinationType === 'STORE' ? purchaseStoreId : undefined,
-          supplierName: finalSupplierName,
-          supplierPhone: finalSupplierPhone,
-          date: effectiveDate,
-          invoiceNumber: invoiceNumber.trim() || undefined,
-          items: finalItems,
-          paymentStatus,
-          notes,
-        },
-        currentUser
-      );
-
-      if (res.success) {
-        const isPast = effectiveDate < toLocalYMD(new Date());
-        addToast({
-          type: 'success',
-          title: isPast
-            ? `Past Purchase Recorded (${effectiveDate})`
-            : 'Purchase Recorded & Stock Ingested',
-          description:
-            destinationType === 'STORE'
-              ? `Order from ${finalSupplierName} recorded for ${effectiveDate} and added to Store warehouse stock.`
-              : `Order from ${finalSupplierName} recorded for ${effectiveDate}. Shop floor inventories were restocked.`,
-        });
-        setPurchasesSubTab('list');
-      } else {
-        setFormError(res.error || 'Failed to record purchase.');
+        if (res.success) {
+          const isPast = effectiveDate < toLocalYMD(new Date());
+          addToast({
+            type: 'success',
+            title: isPast
+              ? `Past Purchase Recorded (${effectiveDate})`
+              : 'Purchase Recorded & Stock Ingested',
+            description:
+              destinationType === 'STORE'
+                ? `Order from ${finalSupplierName} recorded for ${effectiveDate} and added to Store warehouse stock.`
+                : `Order from ${finalSupplierName} recorded for ${effectiveDate}. Shop floor inventories were restocked.`,
+          });
+          setPurchasesSubTab('list');
+        } else {
+          setFormError(res.error || 'Failed to record purchase.');
+        }
       }
+    } finally {
+      isSavingPurchaseRef.current = false;
+      setIsSavingPurchase(false);
     }
   };
 
   const handleCancelForm = () => {
+    if (isSavingPurchaseRef.current) return;
     setEditingPurchase(null);
     setIsEditMode(false);
     setFormError('');
@@ -1989,8 +2033,9 @@ export const AdminPurchases: React.FC = () => {
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
+                disabled={isSavingPurchase}
                 onClick={handleCancelForm}
-                className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition shrink-0"
+                className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition shrink-0 disabled:opacity-50"
                 title="Back to Purchase List"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -2018,8 +2063,9 @@ export const AdminPurchases: React.FC = () => {
 
             <button
               type="button"
+              disabled={isSavingPurchase}
               onClick={handleCancelForm}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs font-semibold transition shrink-0"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs font-semibold transition shrink-0 disabled:opacity-50"
             >
               <ClipboardList className="w-3.5 h-3.5 text-orange-400" />
               <span>Purchase List</span>
@@ -2037,7 +2083,44 @@ export const AdminPurchases: React.FC = () => {
             onSubmit={handleSavePurchase}
             className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 shadow-xl space-y-5 text-xs"
           >
-            {!isEditMode && (
+            {isEditMode && editingPurchase ? (
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Store className="w-4 h-4 text-blue-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                      Target Shop / Unit
+                    </div>
+                    <div className="text-xs font-semibold text-white truncate">
+                      {editingPurchase.shopName ||
+                        shopNameById[editingPurchase.shopId] ||
+                        'Shop'}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  {editingPurchase.storeId ? (
+                    <Warehouse className="w-4 h-4 text-indigo-400 shrink-0" />
+                  ) : (
+                    <Store className="w-4 h-4 text-emerald-400 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                      Stock Destination
+                    </div>
+                    <div className="text-xs font-semibold text-white truncate">
+                      {editingPurchase.storeId
+                        ? `Store: ${
+                            editingPurchase.storeName ||
+                            storeNameMap[editingPurchase.storeId] ||
+                            'Store Warehouse'
+                          }`
+                        : `${editingPurchase.shopName || shopNameById[editingPurchase.shopId] || 'Shop'} (Shop Floor)`}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
               <div className="space-y-4">
                 <div>
                   <label className="block text-slate-300 font-semibold mb-1.5">
@@ -2580,10 +2663,12 @@ export const AdminPurchases: React.FC = () => {
                     const qtyVal = parseFloat(item.quantity as string) || 0;
                     const costVal = parseFloat(item.unitCost as string) || 0;
                     const lineTotal = qtyVal * costVal;
+                    const displayName = matchedProduct?.name || item.productName || 'Unknown Product';
+                    const displaySku = matchedProduct?.sku || item.sku;
 
                     return (
                       <div
-                        key={item.productId || idx}
+                        key={item.rowId || `${item.productId || 'row'}-${idx}`}
                         className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5"
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -2593,7 +2678,7 @@ export const AdminPurchases: React.FC = () => {
                                 #{idx + 1}
                               </span>
                               <span className="text-xs sm:text-sm font-semibold text-white truncate">
-                                {matchedProduct?.name || 'Unknown Product'}
+                                {displayName}
                               </span>
                               {matchedProduct?.variation && (
                                 <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-violet-300 text-[10px]">
@@ -2601,18 +2686,22 @@ export const AdminPurchases: React.FC = () => {
                                 </span>
                               )}
                             </div>
-                            {matchedProduct && (
+                            {(matchedProduct || displaySku) && (
                               <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-1 text-[10px] text-slate-400 font-mono">
-                                <span>{matchedProduct.sku}</span>
-                                <span className="text-blue-400">
-                                  Shop: {(matchedProduct.currentStock ?? 0).toLocaleString()}{' '}
-                                  {matchedProduct.unit}
-                                </span>
-                                {(matchedProduct.storeStock ?? 0) > 0 && (
-                                  <span className="text-violet-400">
-                                    Store: {(matchedProduct.storeStock ?? 0).toLocaleString()}{' '}
-                                    {matchedProduct.unit}
-                                  </span>
+                                {displaySku && <span>{displaySku}</span>}
+                                {matchedProduct && (
+                                  <>
+                                    <span className="text-blue-400">
+                                      Shop: {(matchedProduct.currentStock ?? 0).toLocaleString()}{' '}
+                                      {matchedProduct.unit}
+                                    </span>
+                                    {(matchedProduct.storeStock ?? 0) > 0 && (
+                                      <span className="text-violet-400">
+                                        Store: {(matchedProduct.storeStock ?? 0).toLocaleString()}{' '}
+                                        {matchedProduct.unit}
+                                      </span>
+                                    )}
+                                  </>
                                 )}
                               </div>
                             )}
@@ -2620,8 +2709,9 @@ export const AdminPurchases: React.FC = () => {
 
                           <button
                             type="button"
+                            disabled={isSavingPurchase}
                             onClick={() => removeItemRow(idx)}
-                            className="shrink-0 p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                            className="shrink-0 p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition disabled:opacity-50"
                             title="Remove product"
                             aria-label="Remove product"
                           >
@@ -2656,6 +2746,10 @@ export const AdminPurchases: React.FC = () => {
                                     value={item.quantity}
                                     onChange={e => updateItemRow(idx, 'quantity', e.target.value)}
                                     onFocus={e => e.target.select()}
+                                    onWheel={e => e.currentTarget.blur()}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter') e.preventDefault();
+                                    }}
                                     placeholder="0"
                                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-white font-mono text-xs text-center focus:outline-none focus:ring-1 focus:ring-blue-500"
                                   />
@@ -2673,6 +2767,10 @@ export const AdminPurchases: React.FC = () => {
                                     value={item.unitCost}
                                     onChange={e => updateItemRow(idx, 'unitCost', e.target.value)}
                                     onFocus={e => e.target.select()}
+                                    onWheel={e => e.currentTarget.blur()}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter') e.preventDefault();
+                                    }}
                                     placeholder="0"
                                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
                                   />
@@ -2697,6 +2795,10 @@ export const AdminPurchases: React.FC = () => {
                                       updateItemRow(idx, 'sellingPrice', e.target.value)
                                     }
                                     onFocus={e => e.target.select()}
+                                    onWheel={e => e.currentTarget.blur()}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter') e.preventDefault();
+                                    }}
                                     placeholder="0"
                                     className={`w-full bg-slate-900 border rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:ring-1 ${
                                       isBelowCost
@@ -2796,19 +2898,34 @@ export const AdminPurchases: React.FC = () => {
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <button
                   type="button"
+                  disabled={isSavingPurchase}
                   onClick={handleCancelForm}
-                  className="sm:w-40 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition"
+                  className="sm:w-40 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-bold shadow-lg transition flex items-center justify-center gap-2"
+                  disabled={isSavingPurchase}
+                  className="flex-1 px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-bold shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  <Check className="w-4 h-4" />
-                  <span>
-                    {editingPurchase ? 'Update & Recalculate Stock' : 'Record Purchase & Add Stock'}
-                  </span>
+                  {isSavingPurchase ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>
+                        {editingPurchase ? 'Updating Purchase...' : 'Saving Purchase...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span>
+                        {editingPurchase
+                          ? 'Update & Recalculate Stock'
+                          : 'Record Purchase & Add Stock'}
+                      </span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>
@@ -2915,6 +3032,7 @@ export const AdminPurchases: React.FC = () => {
                       min="0"
                       value={newProdBuyPrice}
                       onChange={e => setNewProdBuyPrice(e.target.value)}
+                      onWheel={e => e.currentTarget.blur()}
                       placeholder="0"
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
                     />
@@ -2932,6 +3050,7 @@ export const AdminPurchases: React.FC = () => {
                       required
                       value={newProdSellPrice}
                       onChange={e => setNewProdSellPrice(e.target.value)}
+                      onWheel={e => e.currentTarget.blur()}
                       placeholder="0"
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
                     />
@@ -2975,6 +3094,7 @@ export const AdminPurchases: React.FC = () => {
                       min="0"
                       value={newProdMinStock}
                       onChange={e => setNewProdMinStock(e.target.value)}
+                      onWheel={e => e.currentTarget.blur()}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
                     />
                   </div>
@@ -4172,8 +4292,39 @@ export const AdminPurchases: React.FC = () => {
             )}
           </button>
 
+          <button
+            type="button"
+            disabled={isRefreshingPurchases || syncStatus.state === 'SYNCING'}
+            onClick={async () => {
+              if (isRefreshingPurchases) return;
+              setIsRefreshingPurchases(true);
+              try {
+                const ok = await pullLatestNow(true);
+                addToast({
+                  type: ok ? 'success' : 'error',
+                  title: ok ? 'Purchases Refreshed' : 'Refresh Failed',
+                  description: ok
+                    ? 'Synced latest purchase orders and stock from database.'
+                    : 'Could not reach the live database. Please try again.',
+                });
+              } finally {
+                setIsRefreshingPurchases(false);
+              }
+            }}
+            className="flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 font-semibold text-xs transition disabled:opacity-60"
+            title="Refresh live purchase list from database"
+          >
+            <RefreshCw
+              className={`w-4 h-4 text-sky-400 ${
+                isRefreshingPurchases || syncStatus.state === 'SYNCING' ? 'animate-spin' : ''
+              }`}
+            />
+            <span>Refresh</span>
+          </button>
+
           {canRecordPurchase && (
             <button
+              type="button"
               id="new-purchase-btn"
               onClick={openNewPurchasePage}
               className="flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold text-xs shadow-lg transition"
@@ -4750,6 +4901,7 @@ export const AdminPurchases: React.FC = () => {
                                   [item.id]: e.target.value,
                                 }))
                               }
+                              onWheel={e => e.currentTarget.blur()}
                               placeholder="0"
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs text-center focus:outline-none focus:ring-1 focus:ring-amber-500"
                             />

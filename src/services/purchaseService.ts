@@ -169,6 +169,45 @@ function adjustProductDestinationStock(
   return { updatedProduct, previousQty: prevQty, newQty: nextQty };
 }
 
+function resolvePurchaseWarehouseStore(
+  storeId: string | undefined,
+  allStores: Store[],
+  shopStores: Store[],
+  fallbackShopId: string,
+  fallbackStoreName?: string
+): { targetStore: Store | undefined; effectiveShopStores: Store[] } {
+  if (!storeId) {
+    return { targetStore: undefined, effectiveShopStores: shopStores };
+  }
+  const matched =
+    shopStores.find(s => s.id === storeId) || allStores.find(s => s.id === storeId);
+  if (matched) {
+    if (matched.isShopFloor) {
+      return { targetStore: undefined, effectiveShopStores: shopStores };
+    }
+    const effectiveShopStores = shopStores.some(s => s.id === matched.id)
+      ? shopStores
+      : [...shopStores, matched];
+    return { targetStore: matched, effectiveShopStores };
+  }
+  // If storeId is recorded on the purchase but store metadata is absent locally,
+  // avoid wrongly deducting/adding Shop Floor stock by using a synthetic warehouse descriptor.
+  const nowIso = new Date().toISOString();
+  const syntheticStore: Store = {
+    id: storeId,
+    shopId: fallbackShopId,
+    name: fallbackStoreName || 'Store Warehouse',
+    status: 'ACTIVE',
+    isShopFloor: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  return {
+    targetStore: syntheticStore,
+    effectiveShopStores: [...shopStores, syntheticStore],
+  };
+}
+
 function canUserModifyPurchase(currentUser: User, purchase: Purchase): boolean {
   if (isPlatformAdmin(currentUser)) return true;
   if (hasAdminAccess(currentUser)) {
@@ -375,8 +414,12 @@ export class PurchaseService {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    db.saveProducts(products);
-    if (movementsToAdd.length > 0) {
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+
+    if (!reconciled.reconciledProducts) {
+      db.saveProducts(products);
+    }
+    if (!reconciled.reconciledMovements && movementsToAdd.length > 0) {
       db.saveMovements([...movementsToAdd, ...db.getMovements()]);
     }
 
@@ -384,7 +427,9 @@ export class PurchaseService {
       NotificationService.broadcastPriceChange(product, oldPrice, newPrice);
     });
 
-    db.savePurchases([newPurchase, ...db.getPurchases()]);
+    if (!reconciled.reconciledPurchase) {
+      db.savePurchases([newPurchase, ...db.getPurchases()]);
+    }
 
     db.addAuditLog({
       id: generateUUID(),
@@ -400,7 +445,7 @@ export class PurchaseService {
       timestamp: now,
     });
 
-    return { success: true, purchase: newPurchase };
+    return { success: true, purchase: reconciled.reconciledPurchase || newPurchase };
   }
 
   public static async createPurchase(
@@ -462,9 +507,13 @@ export class PurchaseService {
       const products = [...db.getProducts()];
       const allStores = db.getStores();
       const shopStores = allStores.filter(s => s.shopId === current.shopId);
-      const targetStore = current.storeId
-        ? shopStores.find(s => s.id === current.storeId && !s.isShopFloor)
-        : undefined;
+      const { targetStore, effectiveShopStores } = resolvePurchaseWarehouseStore(
+        current.storeId,
+        allStores,
+        shopStores,
+        current.shopId,
+        current.storeName
+      );
 
       const oldQtyByProd = new Map<string, number>();
       for (const oldItem of current.items) {
@@ -552,7 +601,7 @@ export class PurchaseService {
           prod,
           netDelta,
           targetStore,
-          shopStores,
+          effectiveShopStores,
           {
             newPurchasePrice: meta?.unitCost,
             newSellingPrice: meta?.sellingPrice,
@@ -570,7 +619,8 @@ export class PurchaseService {
           });
         }
 
-        if (Math.abs(netDelta) > 0.0001) {
+        const actualDelta = Number((finalQty - previousQty).toFixed(4));
+        if (Math.abs(actualDelta) > 0.0001) {
           movementsToAdd.push({
             id: `puredit-mov-${purchaseId}-${now}-${productId}`,
             shopId: current.shopId,
@@ -579,11 +629,13 @@ export class PurchaseService {
             productId,
             productName: meta?.productName || prod.name,
             previousQty,
-            changeQty: netDelta,
+            changeQty: actualDelta,
             newQty: finalQty,
             type: 'PURCHASE_EDIT',
-            reason: `Corrected PO ${current.purchaseNumber} (${netDelta > 0 ? '+' : ''}${netDelta})`,
-            costValue: Number((Math.abs(netDelta) * (meta?.unitCost ?? prod.purchasePrice ?? 0)).toFixed(2)),
+            reason: `Corrected PO ${current.purchaseNumber} (${actualDelta > 0 ? '+' : ''}${actualDelta})`,
+            costValue: Number(
+              (Math.abs(actualDelta) * (meta?.unitCost ?? prod.purchasePrice ?? 0)).toFixed(2)
+            ),
             referenceId: purchaseId,
             userId: currentUser.id,
             userName: currentUser.name,
@@ -620,17 +672,23 @@ export class PurchaseService {
         return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
       }
 
-      db.saveProducts(products);
-      if (movementsToAdd.length > 0) {
+      const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+
+      if (!reconciled.reconciledProducts) {
+        db.saveProducts(products);
+      }
+      if (!reconciled.reconciledMovements && movementsToAdd.length > 0) {
         db.saveMovements([...movementsToAdd, ...db.getMovements()]);
       }
       priceChanges.forEach(({ product, oldPrice, newPrice }) => {
         NotificationService.broadcastPriceChange(product, oldPrice, newPrice);
       });
 
-      const nextPurchases = [...purchases];
-      nextPurchases[index] = updatedPurchase;
-      db.savePurchases(nextPurchases);
+      if (!reconciled.reconciledPurchase) {
+        const nextPurchases = [...purchases];
+        nextPurchases[index] = updatedPurchase;
+        db.savePurchases(nextPurchases);
+      }
 
       db.addAuditLog({
         id: generateUUID(),
@@ -644,10 +702,10 @@ export class PurchaseService {
         timestamp: now,
       });
 
-      return { success: true, purchase: updatedPurchase };
+      return { success: true, purchase: reconciled.reconciledPurchase || updatedPurchase };
     }
 
-    const updatedPurchase: Purchase = {
+    const updatedPurchase: Purchase & { editedByUserId?: string; editedByName?: string } = {
       ...current,
       supplierName: updates.supplierName?.trim() || current.supplierName,
       supplierPhone: cleanPhone,
@@ -659,6 +717,8 @@ export class PurchaseService {
       paymentStatus: updates.paymentStatus || current.paymentStatus,
       notes: updates.notes !== undefined ? updates.notes.trim() || undefined : current.notes,
       updatedAt: now,
+      editedByUserId: currentUser.id,
+      editedByName: currentUser.name,
     };
 
     const commit = await SyncService.commitOperation({
@@ -671,9 +731,12 @@ export class PurchaseService {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    const nextPurchases = [...purchases];
-    nextPurchases[index] = updatedPurchase;
-    db.savePurchases(nextPurchases);
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+    if (!reconciled.reconciledPurchase) {
+      const nextPurchases = [...purchases];
+      nextPurchases[index] = updatedPurchase;
+      db.savePurchases(nextPurchases);
+    }
 
     db.addAuditLog({
       id: generateUUID(),
@@ -687,7 +750,7 @@ export class PurchaseService {
       timestamp: now,
     });
 
-    return { success: true, purchase: updatedPurchase };
+    return { success: true, purchase: reconciled.reconciledPurchase || updatedPurchase };
   }
 
   /**
@@ -721,9 +784,13 @@ export class PurchaseService {
     const products = [...db.getProducts()];
     const allStores = db.getStores();
     const shopStores = allStores.filter(s => s.shopId === current.shopId);
-    const targetStore = current.storeId
-      ? shopStores.find(s => s.id === current.storeId && !s.isShopFloor)
-      : undefined;
+    const { targetStore, effectiveShopStores } = resolvePurchaseWarehouseStore(
+      current.storeId,
+      allStores,
+      shopStores,
+      current.shopId,
+      current.storeName
+    );
 
     const movementsToAdd: InventoryMovement[] = [];
     let revertedUnits = 0;
@@ -742,7 +809,7 @@ export class PurchaseService {
           prod,
           -qty,
           targetStore,
-          shopStores,
+          effectiveShopStores,
           { now }
         );
         products[prodIndex] = updatedProduct;
@@ -788,13 +855,19 @@ export class PurchaseService {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    db.saveProducts(products);
-    if (movementsToAdd.length > 0) {
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+
+    if (!reconciled.reconciledProducts) {
+      db.saveProducts(products);
+    }
+    if (!reconciled.reconciledMovements && movementsToAdd.length > 0) {
       db.saveMovements([...movementsToAdd, ...db.getMovements()]);
     }
 
-    const remainingPurchases = purchases.filter(p => p.id !== purchaseId);
-    db.savePurchases(remainingPurchases);
+    if (db.getPurchases().some(p => p.id === purchaseId)) {
+      const remainingPurchases = db.getPurchases().filter(p => p.id !== purchaseId);
+      db.savePurchases(remainingPurchases);
+    }
 
     db.addAuditLog({
       id: generateUUID(),
@@ -849,9 +922,13 @@ export class PurchaseService {
     const products = [...db.getProducts()];
     const allStores = db.getStores();
     const shopStores = allStores.filter(s => s.shopId === current.shopId);
-    const targetStore = current.storeId
-      ? shopStores.find(s => s.id === current.storeId && !s.isShopFloor)
-      : undefined;
+    const { targetStore, effectiveShopStores } = resolvePurchaseWarehouseStore(
+      current.storeId,
+      allStores,
+      shopStores,
+      current.shopId,
+      current.storeName
+    );
 
     const selectionByItemId = new Map<string, number>();
     for (const sel of selections) {
@@ -914,7 +991,7 @@ export class PurchaseService {
           prod,
           -returnQty,
           targetStore,
-          shopStores,
+          effectiveShopStores,
           { now }
         );
         products[prodIndex] = updatedProduct;
@@ -996,13 +1073,19 @@ export class PurchaseService {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    const nextPurchases = [...purchases];
-    nextPurchases[index] = updatedPurchase;
-    db.saveProducts(products);
-    if (movementsToAdd.length > 0) {
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.results);
+
+    if (!reconciled.reconciledProducts) {
+      db.saveProducts(products);
+    }
+    if (!reconciled.reconciledMovements && movementsToAdd.length > 0) {
       db.saveMovements([...movementsToAdd, ...db.getMovements()]);
     }
-    db.savePurchases(nextPurchases);
+    if (!reconciled.reconciledPurchase) {
+      const nextPurchases = [...purchases];
+      nextPurchases[index] = updatedPurchase;
+      db.savePurchases(nextPurchases);
+    }
     db.savePurchaseReturns([purchaseReturn, ...db.getPurchaseReturns()]);
 
     db.addAuditLog({

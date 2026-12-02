@@ -466,14 +466,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [currentUser?.id]);
 
-  // 4b. Pull fresh data whenever user switches to Home dashboard
+  // 4b. Pull fresh data whenever user switches to Home dashboard or Purchases list
   useEffect(() => {
-    if (currentUser?.id && activeTab === 'dashboard') {
+    if (!currentUser?.id) return;
+    if (activeTab === 'dashboard' || (activeTab === 'purchases' && purchasesSubTab !== 'add')) {
       if (Date.now() - lastPullTimeRef.current >= 4000) {
         pullCloudData(true);
       }
     }
-  }, [activeTab, currentUser?.id]);
+  }, [activeTab, purchasesSubTab, currentUser?.id]);
 
   // 5. Track live network & CloudflareApi connection status
   useEffect(() => {

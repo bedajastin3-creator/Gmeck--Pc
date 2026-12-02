@@ -208,9 +208,122 @@ export class SyncService {
 
   public static async commitOperation(
     operation: CloudOperation
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; error?: string; result?: any }> {
     const res = await this.commitOperations([operation]);
-    return { success: res.success, error: res.error };
+    return {
+      success: res.success,
+      error: res.error,
+      result: res.results?.[0],
+    };
+  }
+
+  /**
+   * Reconcile authoritative Cloudflare D1 snapshots returned by purchase/return push
+   * operations directly into MemoryDatabase so desktop & mobile state matches D1 immediately.
+   */
+  public static reconcilePurchasePushResult(pushResults: any[] | any | undefined): {
+    reconciledProducts: boolean;
+    reconciledPurchase?: any;
+    reconciledMovements: boolean;
+  } {
+    const list = Array.isArray(pushResults)
+      ? pushResults.filter(Boolean)
+      : pushResults
+        ? [pushResults]
+        : [];
+
+    if (list.length === 0) {
+      return { reconciledProducts: false, reconciledMovements: false };
+    }
+
+    const syncedProducts: any[] = [];
+    const syncedPurchases: any[] = [];
+    const syncedPurchaseItems: any[] = [];
+    const deletedPurchaseIds = new Set<string>();
+    const syncedMovements: any[] = [];
+
+    for (const item of list) {
+      if (Array.isArray(item.syncedProducts) && item.syncedProducts.length > 0) {
+        syncedProducts.push(...item.syncedProducts);
+      }
+      if (item.syncedPurchase && item.syncedPurchase.id) {
+        syncedPurchases.push(item.syncedPurchase);
+      }
+      if (Array.isArray(item.syncedPurchaseItems) && item.syncedPurchaseItems.length > 0) {
+        syncedPurchaseItems.push(...item.syncedPurchaseItems);
+      }
+      if (typeof item.deletedPurchaseId === 'string' && item.deletedPurchaseId) {
+        deletedPurchaseIds.add(item.deletedPurchaseId);
+      }
+      if (Array.isArray(item.syncedMovements) && item.syncedMovements.length > 0) {
+        syncedMovements.push(...item.syncedMovements);
+      }
+    }
+
+    let reconciledProducts = false;
+    if (syncedProducts.length > 0) {
+      this.applyCloudData({ products: syncedProducts }, false);
+      reconciledProducts = true;
+    }
+
+    let reconciledPurchase: any;
+    if (syncedPurchases.length > 0) {
+      this.applyCloudData(
+        {
+          purchases: syncedPurchases,
+          purchaseItems: syncedPurchaseItems,
+        },
+        false
+      );
+      const lastId = syncedPurchases[syncedPurchases.length - 1]?.id;
+      if (lastId) {
+        reconciledPurchase = db.getPurchases().find(p => p.id === lastId);
+      }
+    }
+
+    if (deletedPurchaseIds.size > 0) {
+      const remaining = db.getPurchases().filter(p => !deletedPurchaseIds.has(p.id));
+      db.savePurchases(remaining);
+    }
+
+    let reconciledMovements = false;
+    if (syncedMovements.length > 0) {
+      const existingMovements = [...db.getMovements()];
+      const movMap = new Map(existingMovements.map(m => [m.id, m]));
+      for (const raw of syncedMovements) {
+        if (!raw?.id) continue;
+        movMap.set(raw.id, {
+          id: raw.id,
+          shopId: raw.shopId ?? raw.shop_id ?? '',
+          shopName: raw.shopName ?? raw.shop_name ?? '',
+          storeId: (raw.storeId ?? raw.store_id) || undefined,
+          productId: raw.productId ?? raw.product_id ?? '',
+          productName: raw.productName ?? raw.product_name ?? '',
+          previousQty: Number(raw.previousQty ?? raw.previous_qty ?? 0),
+          changeQty: Number(raw.changeQty ?? raw.change_qty ?? 0),
+          newQty: Number(raw.newQty ?? raw.new_qty ?? 0),
+          type: raw.type,
+          reason: raw.reason ?? '',
+          costValue:
+            raw.costValue !== undefined && raw.costValue !== null
+              ? Number(raw.costValue)
+              : raw.cost_value !== undefined && raw.cost_value !== null
+                ? Number(raw.cost_value)
+                : undefined,
+          referenceId: raw.referenceId ?? raw.reference_id ?? undefined,
+          userId: raw.userId ?? raw.user_id ?? '',
+          userName: raw.userName ?? raw.user_name ?? '',
+          createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
+        });
+      }
+      const nextMovements = Array.from(movMap.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      db.saveMovements(nextMovements);
+      reconciledMovements = true;
+    }
+
+    return { reconciledProducts, reconciledPurchase, reconciledMovements };
   }
 
   /**
@@ -640,6 +753,11 @@ export class SyncService {
             productName: item.product_name,
             quantity: item.quantity,
             unitCost: item.unit_cost,
+            ...(item.selling_price !== undefined && item.selling_price !== null
+              ? { sellingPrice: Number(item.selling_price) }
+              : item.sellingPrice !== undefined && item.sellingPrice !== null
+                ? { sellingPrice: Number(item.sellingPrice) }
+                : {}),
             total: item.total,
           }));
 
@@ -671,6 +789,9 @@ export class SyncService {
         }
       });
 
+      mergedPurchases.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
       db.savePurchases(mergedPurchases);
     }
 
