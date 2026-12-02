@@ -2976,42 +2976,80 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
   hasCustomerDetails: boolean;
   hasCustomerDetailsByShop: boolean;
 }> {
-  if (settingsFeatureColsChecked) {
+  if (
+    settingsFeatureColsChecked &&
+    hasSettingsAssistantCol &&
+    hasSettingsCustomerDetailsCol &&
+    hasSettingsCustomerDetailsByShopCol
+  ) {
     return {
       hasAssistant: hasSettingsAssistantCol,
       hasCustomerDetails: hasSettingsCustomerDetailsCol,
       hasCustomerDetailsByShop: hasSettingsCustomerDetailsByShopCol,
     };
   }
-  settingsFeatureColsChecked = true;
+
+  let cols = new Set<string>();
   try {
     const info = await db.prepare('PRAGMA table_info(settings)').all();
-    const cols = new Set(
+    cols = new Set(
       (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
     );
-    if (!cols.has('enable_sales_assistant')) {
-      await db
-        .prepare('ALTER TABLE settings ADD COLUMN enable_sales_assistant INTEGER NOT NULL DEFAULT 0')
-        .run();
-    }
-    hasSettingsAssistantCol = true;
-
-    if (!cols.has('enable_customer_details')) {
-      await db
-        .prepare('ALTER TABLE settings ADD COLUMN enable_customer_details INTEGER NOT NULL DEFAULT 0')
-        .run();
-    }
-    hasSettingsCustomerDetailsCol = true;
-
-    if (!cols.has('customer_details_by_shop')) {
-      await db
-        .prepare("ALTER TABLE settings ADD COLUMN customer_details_by_shop TEXT NOT NULL DEFAULT '{}'")
-        .run();
-    }
-    hasSettingsCustomerDetailsByShopCol = true;
   } catch {
-    // Keep partial flags as detected
+    return {
+      hasAssistant: hasSettingsAssistantCol,
+      hasCustomerDetails: hasSettingsCustomerDetailsCol,
+      hasCustomerDetailsByShop: hasSettingsCustomerDetailsByShopCol,
+    };
   }
+
+  const requiredCols: [string, string][] = [
+    [
+      'enable_sales_assistant',
+      'ALTER TABLE settings ADD COLUMN enable_sales_assistant INTEGER NOT NULL DEFAULT 0',
+    ],
+    [
+      'enable_customer_details',
+      'ALTER TABLE settings ADD COLUMN enable_customer_details INTEGER NOT NULL DEFAULT 0',
+    ],
+    [
+      'customer_details_by_shop',
+      "ALTER TABLE settings ADD COLUMN customer_details_by_shop TEXT NOT NULL DEFAULT '{}'",
+    ],
+  ];
+
+  let attemptedAlter = false;
+  for (const [colName, ddl] of requiredCols) {
+    if (!cols.has(colName)) {
+      attemptedAlter = true;
+      try {
+        await db.prepare(ddl).run();
+        cols.add(colName);
+      } catch {
+        // Ignore concurrent duplicate-column race; re-verified below
+      }
+    }
+  }
+
+  if (attemptedAlter) {
+    try {
+      const refreshed = await db.prepare('PRAGMA table_info(settings)').all();
+      cols = new Set(
+        (refreshed?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+      );
+    } catch {
+      // Keep cols set as detected
+    }
+  }
+
+  hasSettingsAssistantCol = cols.has('enable_sales_assistant');
+  hasSettingsCustomerDetailsCol = cols.has('enable_customer_details');
+  hasSettingsCustomerDetailsByShopCol = cols.has('customer_details_by_shop');
+  settingsFeatureColsChecked =
+    hasSettingsAssistantCol &&
+    hasSettingsCustomerDetailsCol &&
+    hasSettingsCustomerDetailsByShopCol;
+
   return {
     hasAssistant: hasSettingsAssistantCol,
     hasCustomerDetails: hasSettingsCustomerDetailsCol,
@@ -3050,7 +3088,31 @@ function sanitizeSettingsShopMap(input: unknown): Record<string, boolean> {
 async function updateSettings(db: any, settings: any) {
   const { hasAssistant, hasCustomerDetails, hasCustomerDetailsByShop } =
     await ensureSettingsFeatureColumns(db);
-  const existingRow = await db.prepare("SELECT * FROM settings WHERE id = 'global'").first();
+  let existingRow = await db.prepare("SELECT * FROM settings WHERE id = 'global'").first();
+  const now = new Date().toISOString();
+
+  if (!existingRow) {
+    await db
+      .prepare(
+        `
+        INSERT OR IGNORE INTO settings (
+          id, business_name, currency_symbol, currency_code,
+          tax_rate_percent, enable_tax, receipt_paper_width,
+          low_stock_threshold_default, updated_at
+        ) VALUES ('global', ?, ?, ?, 0, 0, '80mm', 5, ?)
+      `
+      )
+      .bind(
+        settings.businessName || 'Diocres Hardware&Retail Solutions',
+        settings.currencySymbol || 'TSh',
+        settings.currencyCode || 'TZS',
+        now
+      )
+      .run()
+      .catch(() => {});
+    existingRow = await db.prepare("SELECT * FROM settings WHERE id = 'global'").first();
+  }
+
   const setClauses = [
     'business_name = ?',
     'tagline = ?',
@@ -3081,7 +3143,7 @@ async function updateSettings(db: any, settings: any) {
     settings.receiptFooterNote !== undefined ? settings.receiptFooterNote || null : existingRow?.receipt_footer_note || null,
     settings.receiptPaperWidth || existingRow?.receipt_paper_width || '80mm',
     settings.lowStockThresholdDefault !== undefined ? settings.lowStockThresholdDefault || 5 : existingRow?.low_stock_threshold_default || 5,
-    new Date().toISOString(),
+    now,
   ];
 
   if (hasAssistant) {
@@ -3110,12 +3172,12 @@ async function updateSettings(db: any, settings: any) {
   }
   if (hasCustomerDetailsByShop) {
     const existingMap = sanitizeSettingsShopMap(existingRow?.customer_details_by_shop);
-    const incomingPatch = sanitizeSettingsShopMap(
-      settings.customerDetailsByShopPatch ?? settings.customerDetailsByShop
-    );
-    const mergedMap =
-      settings.customerDetailsByShopPatch !== undefined || settings.customerDetailsByShop !== undefined
-        ? { ...existingMap, ...incomingPatch }
+    const hasPatch = settings.customerDetailsByShopPatch !== undefined;
+    const hasFullMap = settings.customerDetailsByShop !== undefined;
+    const mergedMap = hasPatch
+      ? { ...existingMap, ...sanitizeSettingsShopMap(settings.customerDetailsByShopPatch) }
+      : hasFullMap
+        ? { ...existingMap, ...sanitizeSettingsShopMap(settings.customerDetailsByShop) }
         : existingMap;
     setClauses.push('customer_details_by_shop = ?');
     params.push(JSON.stringify(mergedMap));
