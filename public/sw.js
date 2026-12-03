@@ -1,5 +1,19 @@
-const CACHE_NAME = 'gmeck-home-shell-v1';
+const CACHE_NAME = 'gmeck-home-shell-v2';
 const SHELL_URLS = ['./', './index.html', './icon.png', './icon.ico'];
+
+function isViteDevRequest(url) {
+  return (
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@vite') ||
+    url.pathname.startsWith('/@fs/') ||
+    url.pathname.startsWith('/@id/') ||
+    url.pathname.startsWith('/@react-refresh') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.searchParams.has('t') ||
+    url.searchParams.has('v') ||
+    url.searchParams.has('import')
+  );
+}
 
 self.addEventListener('install', event => {
   event.waitUntil(
@@ -28,8 +42,8 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache API endpoints; business data is strictly online-only
-  if (url.pathname.startsWith('/api/')) return;
+  // Never cache API endpoints or Vite dev-server module requests
+  if (url.pathname.startsWith('/api/') || isViteDevRequest(url)) return;
 
   if (req.mode === 'navigate') {
     event.respondWith(
@@ -46,18 +60,16 @@ self.addEventListener('fetch', event => {
     return;
   }
 
+  // Network-first so updates appear immediately online, with offline cache fallback
   event.respondWith(
-    caches.match(req).then(cached => {
-      const networkFetch = fetch(req)
-        .then(res => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then(cache => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
+    fetch(req)
+      .then(res => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then(cache => cache.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });

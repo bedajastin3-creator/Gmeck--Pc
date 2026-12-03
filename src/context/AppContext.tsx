@@ -90,6 +90,7 @@ interface AppContextType {
   cloudError: string | null;
   cachedHome: CachedHomeSnapshot | null;
   retryConnection: () => Promise<boolean>;
+  ensureOnlineAndRun: (action: () => void, offlineMessage?: string) => void;
   // Sync status
   syncStatus: { state: SyncState; pendingCount: number };
   triggerSync: () => Promise<void>;
@@ -145,11 +146,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const isPullingRef = useRef<boolean>(false);
+  const pullGenerationRef = useRef<number>(0);
   const lastPullTimeRef = useRef<number>(0);
   const currentUserRef = useRef<User | null>(currentUser);
   const isOnlineRef = useRef<boolean>(isOnline);
   const wasOfflineLockedRef = useRef<boolean>(false);
   const prevIsOnlineRef = useRef<boolean>(isOnline);
+  const activeTabRef = useRef<string>(activeTab);
+  const lastOnlineTabRef = useRef<string>(activeTab);
+  const isUnlockingNavRef = useRef<boolean>(false);
   const PULL_INTERVAL = 60000; // 60 seconds between background pulls so desktop/mobile App stays live
   const FOCUS_PULL_COOLDOWN = 10000; // 10 seconds cooldown on window focus
 
@@ -158,8 +163,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [isOnline]);
 
   useEffect(() => {
+    activeTabRef.current = activeTab;
+    if (isOnline && isCloudLoaded && activeTab !== 'dashboard') {
+      lastOnlineTabRef.current = activeTab;
+    }
+  }, [activeTab, isOnline, isCloudLoaded]);
+
+  useEffect(() => {
     currentUserRef.current = currentUser;
     if (currentUser && (!isOnline || !isCloudLoaded)) {
+      if (activeTabRef.current !== 'dashboard') {
+        lastOnlineTabRef.current = activeTabRef.current;
+      }
       setActiveTabState('dashboard');
       return;
     }
@@ -175,7 +190,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUser, isOnline, isCloudLoaded]);
 
-  // Enforce Home-only when offline & restore seller default POS view on reconnect
+  // Enforce Home-only when offline & restore previous view seamlessly on reconnect
   useEffect(() => {
     const wasOnline = prevIsOnlineRef.current;
     prevIsOnlineRef.current = isOnline;
@@ -187,6 +202,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (!isOnline) {
       wasOfflineLockedRef.current = true;
+      if (activeTabRef.current !== 'dashboard') {
+        lastOnlineTabRef.current = activeTabRef.current;
+      }
       setActiveTabState('dashboard');
       if (wasOnline) {
         addToast({
@@ -200,26 +218,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isOnline && isCloudLoaded && wasOfflineLockedRef.current) {
       wasOfflineLockedRef.current = false;
+      const savedTab = lastOnlineTabRef.current;
       if (!hasAdminAccess(currentUser)) {
-        setActiveTabState('new_sale');
+        setActiveTabState(savedTab === 'settings' || savedTab === 'expenses' ? savedTab : 'new_sale');
+      } else if (savedTab && savedTab !== 'dashboard') {
+        setActiveTabState(savedTab);
       }
     }
   }, [isOnline, isCloudLoaded, currentUser?.id]);
 
-  const notifyOfflineBlockedPage = () => {
+  const notifyOfflineBlockedPage = (customMessage?: string) => {
     addToast({
       type: 'warning',
       title: 'Offline — Internet Required',
-      description: 'You are offline. Only cached Home is available until internet returns.',
+      description:
+        customMessage || 'You are offline. Only cached Home is available until internet returns.',
     });
   };
 
   const setActiveTab = (tab: string) => {
     if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      if (tab !== 'dashboard') {
-        notifyOfflineBlockedPage();
+      if (tab === 'dashboard') {
+        setActiveTabState('dashboard');
+        return;
       }
-      setActiveTabState('dashboard');
+      ensureOnlineAndRun(() => setActiveTab(tab));
       return;
     }
     if (currentUserRef.current && !hasAdminAccess(currentUserRef.current)) {
@@ -324,37 +347,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * PULL LATEST CLOUD DATA
    * Pulls on startup, login, reconnect, focus, and periodically every 60s.
    */
-  const pullCloudData = async (force: boolean = false): Promise<boolean> => {
-    if (isPullingRef.current) return false;
+  const pullCloudData = async (
+    force: boolean = false,
+    skipHealthCheck: boolean = false,
+    forceSupersede: boolean = false
+  ): Promise<boolean> => {
+    if (isPullingRef.current && !forceSupersede) return false;
 
     const now = Date.now();
     const timeSinceLastPull = now - lastPullTimeRef.current;
 
     if (!force && timeSinceLastPull < PULL_INTERVAL) return false;
 
+    const gen = ++pullGenerationRef.current;
     isPullingRef.current = true;
 
     try {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setIsOnline(false);
-        setSyncStatus({ state: 'OFFLINE_LOCAL', pendingCount: 0 });
-        if (!db.isCloudLoaded()) {
-          setCloudError(CloudflareApi.OFFLINE_ERROR_MESSAGE);
+      if (!skipHealthCheck && !CloudflareApi.wasRecentlyVerifiedOnline(3000)) {
+        const online = await CloudflareApi.checkConnection(1500, {
+          bypassNavigatorCheck: true,
+        });
+        if (gen !== pullGenerationRef.current) return false;
+        setIsOnline(online);
+        if (!online) {
+          setSyncStatus({ state: 'OFFLINE_LOCAL', pendingCount: 0 });
+          if (!db.isCloudLoaded()) {
+            setCloudError(CloudflareApi.OFFLINE_ERROR_MESSAGE);
+          }
+          return false;
         }
-        return false;
-      }
-
-      const online = await CloudflareApi.checkConnection();
-      setIsOnline(online);
-      if (!online) {
-        setSyncStatus({ state: 'OFFLINE_LOCAL', pendingCount: 0 });
-        if (!db.isCloudLoaded()) {
-          setCloudError(CloudflareApi.OFFLINE_ERROR_MESSAGE);
-        }
-        return false;
       }
 
       const pullResult = await CloudflareApi.pullSync();
+      if (gen !== pullGenerationRef.current) return db.isCloudLoaded();
 
       if (pullResult.success && pullResult.data) {
         SyncService.applyCloudData(pullResult.data, true);
@@ -377,6 +402,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastPullTimeRef.current = Date.now();
       return false;
     } catch (error: any) {
+      if (gen !== pullGenerationRef.current) return db.isCloudLoaded();
       const errMsg = CloudflareApi.formatError(error, CloudflareApi.OFFLINE_ERROR_MESSAGE);
       if (CloudflareApi.isNetworkError(error)) {
         setIsOnline(false);
@@ -387,7 +413,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSyncStatus(SyncService.getSyncStatus());
       return false;
     } finally {
-      isPullingRef.current = false;
+      if (gen === pullGenerationRef.current) {
+        isPullingRef.current = false;
+      }
     }
   };
 
@@ -396,16 +424,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIsInitialLoading(true);
     }
     setCloudError(null);
-    const ok = await pullCloudData(true);
+
+    const alive = await CloudflareApi.checkConnection(1500, {
+      bypassNavigatorCheck: true,
+      forceFresh: true,
+    });
+    if (!alive) {
+      setIsOnline(false);
+      setIsInitialLoading(false);
+      if (!db.isCloudLoaded()) {
+        setCloudError(CloudflareApi.OFFLINE_ERROR_MESSAGE);
+      }
+      return false;
+    }
+
+    // Immediately unlock online UI if cloud data is already loaded, then refresh in background
+    isOnlineRef.current = true;
+    setIsOnline(true);
+    setCloudError(null);
+
+    if (db.isCloudLoaded()) {
+      void pullCloudData(true, true);
+      setIsInitialLoading(false);
+      return true;
+    }
+
+    const ok = await pullCloudData(true, true, true);
     setIsInitialLoading(false);
     return ok;
   };
 
-  // 1. INITIAL CLOUD LOAD ON STARTUP (strictly online-only: never use offline fallback)
+  const ensureOnlineAndRun = (action: () => void, offlineMessage?: string) => {
+    if (isOnlineRef.current && db.isCloudLoaded()) {
+      action();
+      return;
+    }
+    if (isUnlockingNavRef.current) return;
+    isUnlockingNavRef.current = true;
+    void (async () => {
+      try {
+        const unlocked = await retryConnection();
+        if (unlocked && db.isCloudLoaded()) {
+          action();
+        } else {
+          notifyOfflineBlockedPage(offlineMessage);
+        }
+      } finally {
+        isUnlockingNavRef.current = false;
+      }
+    })();
+  };
+
+  // 1. INITIAL CLOUD LOAD ON STARTUP (single round-trip direct pullSync, no redundant pre-probe)
   useEffect(() => {
     let active = true;
     (async () => {
-      await pullCloudData(true);
+      await pullCloudData(true, true, true);
       if (active) {
         setIsInitialLoading(false);
       }
@@ -415,18 +489,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // 2. Retry automatically if initial cloud load has not succeeded yet
+  // 2. Ultra-fast automatic online recovery monitor whenever offline OR before initial cloud load
   useEffect(() => {
-    if (isCloudLoaded) return;
-    const retryTimer = setInterval(() => {
-      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-        pullCloudData(true).then(ok => {
-          if (ok) setIsInitialLoading(false);
+    if (isOnline && isCloudLoaded) return;
+
+    let cancelled = false;
+    let probeInFlight = false;
+    let lastInteractionProbeAt = 0;
+
+    const probeAndRecover = async () => {
+      if (cancelled || probeInFlight) return;
+      probeInFlight = true;
+      try {
+        const alive = await CloudflareApi.checkConnection(1200, {
+          bypassNavigatorCheck: true,
+          silentFail: true,
+          forceFresh: true,
         });
+        if (!alive || cancelled) return;
+
+        isOnlineRef.current = true;
+        setIsOnline(true);
+        setCloudError(null);
+
+        if (db.isCloudLoaded()) {
+          setIsInitialLoading(false);
+          void pullCloudData(true, true);
+          return;
+        }
+
+        const ok = await pullCloudData(true, true, true);
+        if (ok && !cancelled) {
+          setIsInitialLoading(false);
+        }
+      } finally {
+        probeInFlight = false;
       }
-    }, 8000);
-    return () => clearInterval(retryTimer);
-  }, [isCloudLoaded]);
+    };
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      if (now - lastInteractionProbeAt < 900) return;
+      lastInteractionProbeAt = now;
+      void probeAndRecover();
+    };
+
+    void probeAndRecover();
+    const quickBurst1 = window.setTimeout(() => void probeAndRecover(), 300);
+    const quickBurst2 = window.setTimeout(() => void probeAndRecover(), 650);
+    const retryTimer = window.setInterval(() => {
+      void probeAndRecover();
+    }, 800);
+
+    window.addEventListener('pointerdown', handleUserActivity, { passive: true });
+    window.addEventListener('keydown', handleUserActivity, { passive: true });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(quickBurst1);
+      window.clearTimeout(quickBurst2);
+      window.clearInterval(retryTimer);
+      window.removeEventListener('pointerdown', handleUserActivity);
+      window.removeEventListener('keydown', handleUserActivity);
+    };
+  }, [isOnline, isCloudLoaded]);
 
   // 3. Listen to in-memory DB state changes (keep React state & currentUser fresh)
   useEffect(() => {
@@ -443,14 +569,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // 4. Pull cloud data on login, periodically, when viewing dashboard, and when app regains focus
   useEffect(() => {
-    if (currentUser?.id) {
-      pullCloudData(true);
+    if (currentUser?.id && Date.now() - lastPullTimeRef.current >= 2500) {
+      void pullCloudData(true, true);
     }
 
     const interval = setInterval(() => pullCloudData(false), PULL_INTERVAL);
 
     const handleFocusPull = () => {
       if (document.visibilityState === 'hidden') return;
+      if (!isOnlineRef.current || !db.isCloudLoaded()) {
+        CloudflareApi.checkConnection(1200, {
+          bypassNavigatorCheck: true,
+          silentFail: true,
+          forceFresh: true,
+        }).then(alive => {
+          if (alive) {
+            isOnlineRef.current = true;
+            setIsOnline(true);
+            setCloudError(null);
+            if (db.isCloudLoaded()) {
+              setIsInitialLoading(false);
+              void pullCloudData(true, true);
+            } else {
+              pullCloudData(true, true, true).then(ok => {
+                if (ok) setIsInitialLoading(false);
+              });
+            }
+          }
+        });
+        return;
+      }
       if (Date.now() - lastPullTimeRef.current >= FOCUS_PULL_COOLDOWN) {
         pullCloudData(true);
       }
@@ -478,23 +626,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // 5. Track live network & CloudflareApi connection status
   useEffect(() => {
+    let quickRetryTimer: number | undefined;
+    let quickRetryTimer2: number | undefined;
+
     const unsubConn = CloudflareApi.onConnectionChange(online => {
+      isOnlineRef.current = online;
       setIsOnline(online);
       setSyncStatus(SyncService.getSyncStatus());
-      if (!online && !db.isCloudLoaded()) {
+      if (online) {
+        setCloudError(null);
+      } else if (!db.isCloudLoaded()) {
         setCloudError(CloudflareApi.OFFLINE_ERROR_MESSAGE);
       }
     });
 
     const handleOnline = async () => {
-      setIsOnline(true);
-      const ok = await pullCloudData(true);
-      if (ok) {
-        setIsInitialLoading(false);
+      if (quickRetryTimer !== undefined) {
+        window.clearTimeout(quickRetryTimer);
+        quickRetryTimer = undefined;
+      }
+      if (quickRetryTimer2 !== undefined) {
+        window.clearTimeout(quickRetryTimer2);
+        quickRetryTimer2 = undefined;
+      }
+
+      const verifyAndPull = async (): Promise<boolean> => {
+        const alive = await CloudflareApi.checkConnection(1200, {
+          bypassNavigatorCheck: true,
+          silentFail: true,
+          forceFresh: true,
+        });
+        if (!alive) return false;
+        isOnlineRef.current = true;
+        setIsOnline(true);
+        setCloudError(null);
+        if (db.isCloudLoaded()) {
+          setIsInitialLoading(false);
+          void pullCloudData(true, true);
+          return true;
+        }
+        const ok = await pullCloudData(true, true, true);
+        if (ok) {
+          setIsInitialLoading(false);
+        }
+        return true;
+      };
+
+      const recovered = await verifyAndPull();
+      if (!recovered) {
+        // OS sometimes fires `online` 200-600ms before DNS/TLS stabilizes; re-probe rapidly
+        quickRetryTimer = window.setTimeout(() => {
+          void verifyAndPull().then(ok => {
+            if (!ok) {
+              quickRetryTimer2 = window.setTimeout(() => {
+                void verifyAndPull();
+              }, 450);
+            }
+          });
+        }, 250);
       }
     };
 
     const handleOffline = () => {
+      CloudflareApi.clearOnlineVerification();
+      isOnlineRef.current = false;
       setIsOnline(false);
       setSyncStatus({ state: 'OFFLINE_LOCAL', pendingCount: 0 });
       if (!db.isCloudLoaded()) {
@@ -502,13 +697,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
+    const netInfo = (navigator as any)?.connection;
+    const handleNetChange = () => {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        void handleOnline();
+      }
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    netInfo?.addEventListener?.('change', handleNetChange);
 
     return () => {
       unsubConn();
+      if (quickRetryTimer !== undefined) {
+        window.clearTimeout(quickRetryTimer);
+      }
+      if (quickRetryTimer2 !== undefined) {
+        window.clearTimeout(quickRetryTimer2);
+      }
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      netInfo?.removeEventListener?.('change', handleNetChange);
     };
   }, []);
 
@@ -619,14 +829,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openStoresSubTab = (subTab: StoresSubTab) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setStoresSubTab(subTab);
-    setStoresNavTick(prev => prev + 1);
-    setActiveTab('stores');
+    ensureOnlineAndRun(() => {
+      setStoresSubTab(subTab);
+      setStoresNavTick(prev => prev + 1);
+      setActiveTab('stores');
+    });
   };
 
   const bumpShopsNavTick = () => {
@@ -634,14 +841,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openShopsSubTab = (subTab: ShopsSubTab) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setShopsSubTab(subTab);
-    setShopsNavTick(prev => prev + 1);
-    setActiveTab('shops');
+    ensureOnlineAndRun(() => {
+      setShopsSubTab(subTab);
+      setShopsNavTick(prev => prev + 1);
+      setActiveTab('shops');
+    });
   };
 
   const bumpInventoryNavTick = () => {
@@ -649,14 +853,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openInventoryFilter = (filter: InventoryFilter) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setInventoryFilter(filter);
-    setInventoryNavTick(prev => prev + 1);
-    setActiveTab('inventory');
+    ensureOnlineAndRun(() => {
+      setInventoryFilter(filter);
+      setInventoryNavTick(prev => prev + 1);
+      setActiveTab('inventory');
+    });
   };
 
   const bumpProductsNavTick = () => {
@@ -664,14 +865,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openProductsSubTab = (subTab: ProductsSubTab) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setProductsSubTab(subTab);
-    setProductsNavTick(prev => prev + 1);
-    setActiveTab('products');
+    ensureOnlineAndRun(() => {
+      setProductsSubTab(subTab);
+      setProductsNavTick(prev => prev + 1);
+      setActiveTab('products');
+    });
   };
 
   const bumpPurchasesNavTick = () => {
@@ -679,14 +877,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openPurchasesSubTab = (subTab: PurchasesSubTab) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setPurchasesSubTab(subTab);
-    setPurchasesNavTick(prev => prev + 1);
-    setActiveTab('purchases');
+    ensureOnlineAndRun(() => {
+      setPurchasesSubTab(subTab);
+      setPurchasesNavTick(prev => prev + 1);
+      setActiveTab('purchases');
+    });
   };
 
   const bumpExpensesNavTick = () => {
@@ -694,14 +889,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openExpensesSubTab = (subTab: ExpensesSubTab) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setExpensesSubTab(subTab);
-    setExpensesNavTick(prev => prev + 1);
-    setActiveTab('expenses');
+    ensureOnlineAndRun(() => {
+      setExpensesSubTab(subTab);
+      setExpensesNavTick(prev => prev + 1);
+      setActiveTab('expenses');
+    });
   };
 
   const bumpSellersNavTick = () => {
@@ -709,14 +901,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openSellersSubTab = (subTab: SellersSubTab) => {
-    if (!isOnlineRef.current || !db.isCloudLoaded()) {
-      notifyOfflineBlockedPage();
-      setActiveTabState('dashboard');
-      return;
-    }
-    setSellersSubTab(subTab);
-    setSellersNavTick(prev => prev + 1);
-    setActiveTab('sellers');
+    ensureOnlineAndRun(() => {
+      setSellersSubTab(subTab);
+      setSellersNavTick(prev => prev + 1);
+      setActiveTab('sellers');
+    });
   };
 
   const refreshStoresFromCloud = async (
@@ -858,6 +1047,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cloudError,
         cachedHome,
         retryConnection,
+        ensureOnlineAndRun,
         syncStatus,
         triggerSync,
         pullLatestNow: pullCloudData,

@@ -84,18 +84,10 @@ export const Sidebar: React.FC = () => {
     dbState,
     isOnline,
     isCloudLoaded,
-    addToast,
+    ensureOnlineAndRun,
   } = useApp();
 
   const offlineLocked = !isOnline || !isCloudLoaded;
-
-  const notifyOfflineLocked = () => {
-    addToast({
-      type: 'warning',
-      title: 'Offline — Internet Required',
-      description: 'You are offline. Connect to the internet to open this page.',
-    });
-  };
 
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     shops: activeTab === 'shops',
@@ -608,7 +600,14 @@ export const Sidebar: React.FC = () => {
                     title={isItemLocked ? 'Internet connection required to view this page' : undefined}
                     onClick={() => {
                       if (isItemLocked) {
-                        notifyOfflineLocked();
+                        ensureOnlineAndRun(
+                          () =>
+                            setExpandedGroups(prev => ({
+                              ...prev,
+                              [item.id]: !prev[item.id],
+                            })),
+                          'You are offline. Connect to the internet to open this page.'
+                        );
                         return;
                       }
                       setExpandedGroups(prev => ({ ...prev, [item.id]: !prev[item.id] }));
@@ -767,7 +766,10 @@ export const Sidebar: React.FC = () => {
                 title={isItemLocked ? 'Internet connection required to view this page' : undefined}
                 onClick={() => {
                   if (isItemLocked) {
-                    notifyOfflineLocked();
+                    ensureOnlineAndRun(
+                      () => setActiveTab(item.id),
+                      'You are offline. Connect to the internet to open this page.'
+                    );
                     return;
                   }
                   setActiveTab(item.id);

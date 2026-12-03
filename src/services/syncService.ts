@@ -148,14 +148,6 @@ export class SyncService {
       return { success: true, processedCount: 0, results: [] };
     }
 
-    if (!CloudflareApi.isOnline()) {
-      return {
-        success: false,
-        processedCount: 0,
-        error: CloudflareApi.OFFLINE_ERROR_MESSAGE,
-      };
-    }
-
     const sorted = [...operations].sort((a, b) => {
       const tierDiff = (OP_ORDER[a.operation] ?? 99) - (OP_ORDER[b.operation] ?? 99);
       return tierDiff;

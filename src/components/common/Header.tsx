@@ -40,7 +40,7 @@ export const Header: React.FC = () => {
     availableShops,
     activeTab,
     setActiveTab,
-    addToast,
+    ensureOnlineAndRun,
   } = useApp();
   const offlineLocked = !isOnline || !isCloudLoaded;
   const settings = !isCloudLoaded && cachedHome?.settings ? cachedHome.settings : dbState.settings;
@@ -240,11 +240,10 @@ export const Header: React.FC = () => {
               id="header-notification-bell"
               onClick={() => {
                 if (offlineLocked) {
-                  addToast({
-                    type: 'warning',
-                    title: 'Offline — Internet Required',
-                    description: 'You are offline. Connect to the internet to open notifications.',
-                  });
+                  ensureOnlineAndRun(
+                    () => setIsNotifDropdownOpen(prev => !prev),
+                    'You are offline. Connect to the internet to open notifications.'
+                  );
                   return;
                 }
                 setIsNotifDropdownOpen(!isNotifDropdownOpen);

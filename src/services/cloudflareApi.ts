@@ -98,8 +98,47 @@ export class CloudflareApi {
     return err?.message || fallback;
   }
 
+  private static lastVerifiedOnlineAt = 0;
+  private static probeOverrideOnlineUntil = 0;
+  private static activeHealthProbe: Promise<boolean> | null = null;
+  private static healthProbeSeq = 0;
+
+  public static wasRecentlyVerifiedOnline(withinMs: number = 3000): boolean {
+    return Date.now() - this.lastVerifiedOnlineAt < withinMs;
+  }
+
+  public static markOnlineVerified(): void {
+    const now = Date.now();
+    this.lastVerifiedOnlineAt = now;
+    this.probeOverrideOnlineUntil = now + 60000;
+  }
+
+  public static clearOnlineVerification(): void {
+    this.lastVerifiedOnlineAt = 0;
+    this.probeOverrideOnlineUntil = 0;
+  }
+
   public static isOnline(): boolean {
-    return typeof navigator !== 'undefined' && navigator.onLine;
+    if (Date.now() < this.probeOverrideOnlineUntil) {
+      return true;
+    }
+    return typeof navigator === 'undefined' || navigator.onLine !== false;
+  }
+
+  private static handleTransportFailure(isTimeoutOrAbort: boolean = false): void {
+    this.clearOnlineVerification();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.notifyConnection(false);
+      return;
+    }
+    if (!isTimeoutOrAbort) {
+      // Verify immediately against /api/health before locking UI on a transient socket hiccup
+      void this.checkConnection(1200, {
+        bypassNavigatorCheck: true,
+        silentFail: false,
+        forceFresh: true,
+      });
+    }
   }
 
   // ==========================================
@@ -107,13 +146,9 @@ export class CloudflareApi {
   // ==========================================
   private static async request<T = any>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    timeoutMs: number = 15000
   ): Promise<T> {
-    if (!this.isOnline()) {
-      this.notifyConnection(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
-    }
-
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-Device-ID': this.getDeviceId(),
@@ -121,18 +156,31 @@ export class CloudflareApi {
       ...(options.headers as Record<string, string> | undefined),
     };
 
+    const controller =
+      !options.signal && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer =
+      controller && timeoutMs > 0
+        ? window.setTimeout(() => controller.abort(), timeoutMs)
+        : undefined;
+
     let response: Response;
     try {
       response = await fetch(`${this.config.baseUrl}/api${endpoint}`, {
         cache: 'no-store',
         ...options,
         headers,
+        signal: options.signal || controller?.signal,
       });
-    } catch {
-      this.notifyConnection(false);
+    } catch (err: any) {
+      this.handleTransportFailure(err?.name === 'AbortError');
       throw new Error(this.OFFLINE_ERROR_MESSAGE);
+    } finally {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
     }
 
+    this.markOnlineVerified();
     this.notifyConnection(true);
 
     if (!response.ok) {
@@ -146,36 +194,69 @@ export class CloudflareApi {
   // ==========================================
   // HEALTH CHECK
   // ==========================================
-  public static async checkConnection(timeoutMs: number = 4500): Promise<boolean> {
-    if (!this.isOnline()) {
-      this.notifyConnection(false);
-      return false;
-    }
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller
-      ? window.setTimeout(() => controller.abort(), timeoutMs)
-      : undefined;
-    try {
-      const response = await fetch(`${this.config.baseUrl}/api/health`, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {
-          'X-Device-ID': this.getDeviceId(),
-          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-        },
-        signal: controller?.signal,
-      });
-      const ok = response.ok;
-      this.notifyConnection(ok);
-      return ok;
-    } catch {
-      this.notifyConnection(false);
-      return false;
-    } finally {
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
+  public static async checkConnection(
+    timeoutMs: number = 1500,
+    options?: { bypassNavigatorCheck?: boolean; silentFail?: boolean; forceFresh?: boolean }
+  ): Promise<boolean> {
+    const bypassNav = options?.bypassNavigatorCheck ?? true;
+    const silentFail = options?.silentFail ?? false;
+    const forceFresh = options?.forceFresh ?? false;
+
+    if (!bypassNav && !this.isOnline()) {
+      if (!silentFail) {
+        this.notifyConnection(false);
       }
+      return false;
     }
+
+    if (this.activeHealthProbe && !forceFresh) {
+      return this.activeHealthProbe;
+    }
+
+    const seq = ++this.healthProbeSeq;
+    const probe = (async () => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller
+        ? window.setTimeout(() => controller.abort(), timeoutMs)
+        : undefined;
+      try {
+        // Keep GET /api/health as a CORS-simple request (no custom headers) so browser skips OPTIONS preflight
+        const response = await fetch(`${this.config.baseUrl}/api/health`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller?.signal,
+        });
+        const ok = response.ok;
+        if (ok) {
+          this.markOnlineVerified();
+          this.notifyConnection(true);
+        } else if (seq === this.healthProbeSeq) {
+          this.clearOnlineVerification();
+          if (!silentFail) {
+            this.notifyConnection(false);
+          }
+        }
+        return ok;
+      } catch {
+        if (seq === this.healthProbeSeq) {
+          this.clearOnlineVerification();
+          if (!silentFail) {
+            this.notifyConnection(false);
+          }
+        }
+        return false;
+      } finally {
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+        }
+        if (this.activeHealthProbe === probe) {
+          this.activeHealthProbe = null;
+        }
+      }
+    })();
+
+    this.activeHealthProbe = probe;
+    return probe;
   }
 
   // ==========================================
@@ -206,11 +287,6 @@ export class CloudflareApi {
     errors?: any[];
     error?: string;
   }> {
-    if (!this.isOnline()) {
-      this.notifyConnection(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
-    }
-
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-Device-ID': this.getDeviceId(),
@@ -229,10 +305,11 @@ export class CloudflareApi {
         }),
       });
     } catch {
-      this.notifyConnection(false);
+      this.handleTransportFailure(false);
       throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
+    this.markOnlineVerified();
     this.notifyConnection(true);
 
     const data = await response.json().catch(() => null);
@@ -633,11 +710,6 @@ export class CloudflareApi {
     entityId: string,
     imageOrder: number = 0
   ): Promise<any> {
-    if (!this.isOnline()) {
-      this.notifyConnection(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
-    }
-
     const formData = new FormData();
     formData.append('file', file);
     formData.append('type', type);
@@ -655,10 +727,11 @@ export class CloudflareApi {
         body: formData,
       });
     } catch {
-      this.notifyConnection(false);
+      this.handleTransportFailure(false);
       throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
+    this.markOnlineVerified();
     this.notifyConnection(true);
 
     if (!response.ok) {
@@ -740,11 +813,6 @@ export class CloudflareApi {
   }
 
   public static async uploadBackup(backupFile: Blob | File): Promise<any> {
-    if (!this.isOnline()) {
-      this.notifyConnection(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
-    }
-
     const formData = new FormData();
     formData.append('backup', backupFile);
 
@@ -759,10 +827,11 @@ export class CloudflareApi {
         body: formData,
       });
     } catch {
-      this.notifyConnection(false);
+      this.handleTransportFailure(false);
       throw new Error(this.OFFLINE_ERROR_MESSAGE);
     }
 
+    this.markOnlineVerified();
     this.notifyConnection(true);
 
     if (!response.ok) {

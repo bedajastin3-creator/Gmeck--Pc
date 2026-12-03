@@ -25,6 +25,9 @@ import {
   UserPlus,
   Truck,
   RefreshCw,
+  Save,
+  FileText,
+  Send,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PurchaseIcon } from '../common/PurchaseIcon';
@@ -48,6 +51,7 @@ import {
 const PAGE_SIZE = 15;
 const SAVED_SUPPLIERS_KEY = 'omnibiz_saved_suppliers_v1';
 const DELETED_SUPPLIERS_KEY = 'omnibiz_deleted_suppliers_v1';
+const PURCHASE_DRAFTS_KEY = 'omnibiz_purchase_drafts_v1';
 type PurchasePeriodFilter = 'all' | 'day' | 'week' | 'month' | 'custom';
 
 interface SavedSupplier {
@@ -184,6 +188,96 @@ interface PurchaseItemInput {
   sellingPrice: number | string;
 }
 
+interface PurchaseDraft {
+  id: string;
+  draftNumber: string;
+  shopId: string;
+  shopName: string;
+  businessLocationKey: string;
+  destinationType: 'SHOP_FLOOR' | 'STORE';
+  storeId?: string;
+  storeName?: string;
+  date: string;
+  supplierName: string;
+  supplierPhone?: string;
+  invoiceNumber?: string;
+  paymentStatus: 'PAID' | 'PARTIAL' | 'UNPAID';
+  notes?: string;
+  items: PurchaseItemInput[];
+  totalAmount: number;
+  createdByUserId: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function generateDraftNumber(): string {
+  const now = new Date();
+  const ymd = toLocalYMD(now).replace(/-/g, '');
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `DRF-${ymd}-${rand}`;
+}
+
+function loadPurchaseDrafts(): PurchaseDraft[] {
+  try {
+    const raw = localStorage.getItem(PURCHASE_DRAFTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((d: any) => d && typeof d.id === 'string')
+      .map((d: any): PurchaseDraft => ({
+        id: d.id,
+        draftNumber: typeof d.draftNumber === 'string' && d.draftNumber ? d.draftNumber : 'DRF-LOCAL',
+        shopId: typeof d.shopId === 'string' ? d.shopId : '',
+        shopName: typeof d.shopName === 'string' && d.shopName ? d.shopName : 'Shop',
+        businessLocationKey: typeof d.businessLocationKey === 'string' ? d.businessLocationKey : '',
+        destinationType: d.destinationType === 'STORE' ? 'STORE' : 'SHOP_FLOOR',
+        storeId: typeof d.storeId === 'string' && d.storeId ? d.storeId : undefined,
+        storeName: typeof d.storeName === 'string' && d.storeName ? d.storeName : undefined,
+        date: typeof d.date === 'string' && d.date ? d.date : toLocalYMD(new Date()),
+        supplierName: typeof d.supplierName === 'string' ? d.supplierName : '',
+        supplierPhone: typeof d.supplierPhone === 'string' ? d.supplierPhone : undefined,
+        invoiceNumber: typeof d.invoiceNumber === 'string' ? d.invoiceNumber : undefined,
+        paymentStatus:
+          d.paymentStatus === 'PARTIAL' || d.paymentStatus === 'UNPAID' ? d.paymentStatus : 'PAID',
+        notes: typeof d.notes === 'string' ? d.notes : undefined,
+        items: Array.isArray(d.items)
+          ? d.items
+              .filter((it: any) => it && typeof it.productId === 'string' && it.productId)
+              .map((it: any, idx: number) => ({
+                rowId: typeof it.rowId === 'string' ? it.rowId : `${it.productId}-${idx}`,
+                productId: it.productId,
+                productName: typeof it.productName === 'string' ? it.productName : undefined,
+                sku: typeof it.sku === 'string' ? it.sku : undefined,
+                quantity: it.quantity ?? '1',
+                unitCost: it.unitCost ?? '',
+                sellingPrice: it.sellingPrice ?? '',
+              }))
+          : [],
+        totalAmount: Number(d.totalAmount) || 0,
+        createdByUserId: typeof d.createdByUserId === 'string' ? d.createdByUserId : '',
+        createdByName: typeof d.createdByName === 'string' ? d.createdByName : 'User',
+        createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
+        updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString(),
+      }))
+      .sort(
+        (a: PurchaseDraft, b: PurchaseDraft) =>
+          new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+  } catch {
+    return [];
+  }
+}
+
+function persistPurchaseDrafts(drafts: PurchaseDraft[]) {
+  try {
+    localStorage.setItem(PURCHASE_DRAFTS_KEY, JSON.stringify(drafts));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const AdminPurchases: React.FC = () => {
   const {
     currentUser,
@@ -253,6 +347,14 @@ export const AdminPurchases: React.FC = () => {
   const [purchaseProductSearch, setPurchaseProductSearch] = useState('');
   const [purchaseSearchLimit, setPurchaseSearchLimit] = useState(PAGE_SIZE);
   const purchaseProductSearchRef = useRef<HTMLInputElement>(null);
+
+  // Local purchase drafts (stored strictly in localStorage until submitted to database)
+  const [purchaseDrafts, setPurchaseDrafts] = useState<PurchaseDraft[]>(() => loadPurchaseDrafts());
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [purchaseListMode, setPurchaseListMode] = useState<'submitted' | 'drafts'>('submitted');
+  const [draftToDelete, setDraftToDelete] = useState<PurchaseDraft | null>(null);
+  const [submittingDraftId, setSubmittingDraftId] = useState<string | null>(null);
+  const skipNextAddInitRef = useRef(false);
 
   // Inline Create Product Modal state (from Add/Edit Purchase page)
   const [isCreateProductOpen, setIsCreateProductOpen] = useState(false);
@@ -502,6 +604,67 @@ export const AdminPurchases: React.FC = () => {
     };
   }, [purchases]);
 
+  // Shop-scoped local drafts & search filter
+  const scopedDrafts = useMemo(() => {
+    if (!currentUser) return [];
+    const activeShopFilter = isSeller
+      ? currentShop?.id || selectedShopId
+      : selectedShopId === 'ALL'
+        ? undefined
+        : selectedShopId;
+
+    return purchaseDrafts.filter(draft => {
+      if (!draft.shopId) return true;
+      if (!platformAdmin && !visibleShopIdSet.has(draft.shopId)) return false;
+      if (activeShopFilter && activeShopFilter !== 'ALL' && draft.shopId !== activeShopFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    purchaseDrafts,
+    currentUser,
+    isSeller,
+    currentShop,
+    selectedShopId,
+    platformAdmin,
+    visibleShopIdSet,
+  ]);
+
+  const filteredDrafts = useMemo(() => {
+    const rawQ = searchQuery.trim().toLowerCase();
+    const tokens = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
+    const list =
+      tokens.length === 0
+        ? scopedDrafts
+        : scopedDrafts.filter(draft => {
+            const storeLabel =
+              draft.storeName || (draft.storeId ? storeNameMap[draft.storeId] || '' : '');
+            const itemsText = (draft.items || [])
+              .map(i => `${i.productName || ''} ${i.sku || ''} ${i.productId}`)
+              .join(' ');
+            const haystack = [
+              draft.supplierName || 'Walk-in Supplier',
+              draft.supplierPhone || '',
+              draft.draftNumber,
+              draft.invoiceNumber || '',
+              draft.shopName || '',
+              storeLabel,
+              draft.notes || '',
+              draft.paymentStatus,
+              draft.date || '',
+              itemsText,
+            ]
+              .join(' ')
+              .toLowerCase();
+            return tokens.every(tok => haystack.includes(tok));
+          });
+
+    return [...list].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  }, [scopedDrafts, searchQuery, storeNameMap]);
+
   // Filter purchase returns (Return List)
   const purchaseReturns = useMemo(() => {
     if (!currentUser) return [];
@@ -579,6 +742,7 @@ export const AdminPurchases: React.FC = () => {
     setNotes('');
     setIsEditMode(false);
     setEditingPurchase(null);
+    setEditingDraftId(null);
 
     setItems([]);
     setPurchaseProductSearch('');
@@ -590,9 +754,15 @@ export const AdminPurchases: React.FC = () => {
 
   // Initialize fresh Add Purchase form whenever user selects "Add Purchase" from menu
   useEffect(() => {
-    if (purchasesSubTab === 'add' && !isEditMode) {
+    if (
+      purchasesSubTab === 'add' &&
+      !isEditMode &&
+      !editingDraftId &&
+      !skipNextAddInitRef.current
+    ) {
       initNewPurchaseForm();
     }
+    skipNextAddInitRef.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [purchasesSubTab, purchasesNavTick]);
 
@@ -606,6 +776,7 @@ export const AdminPurchases: React.FC = () => {
       } else {
         setEditingPurchase(null);
         setIsEditMode(false);
+        setEditingDraftId(null);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -623,6 +794,17 @@ export const AdminPurchases: React.FC = () => {
     };
     document.addEventListener('mousedown', handleOutsideClick);
     return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  // Keep local purchase drafts synced across windows (never expire until user removes or submits)
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === PURCHASE_DRAFTS_KEY) {
+        setPurchaseDrafts(loadPurchaseDrafts());
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
   const shopNameById = useMemo(() => {
@@ -1255,6 +1437,7 @@ export const AdminPurchases: React.FC = () => {
   };
 
   const openEditPurchase = (purchase: Purchase) => {
+    setEditingDraftId(null);
     setEditingPurchase(purchase);
     setIsEditMode(true);
     setPurchaseShopId(purchase.shopId);
@@ -1299,6 +1482,52 @@ export const AdminPurchases: React.FC = () => {
     setVendorSearchQuery('');
     setIsVendorSearchOpen(false);
     setFormError('');
+    setPurchasesSubTab('add');
+  };
+
+  const openEditDraft = (draft: PurchaseDraft, errorMessage: string = '') => {
+    skipNextAddInitRef.current = true;
+    setEditingPurchase(null);
+    setIsEditMode(false);
+    setEditingDraftId(draft.id);
+    setPurchaseShopId(draft.shopId || availableShops[0]?.id || '');
+    setBusinessLocationKey(
+      draft.businessLocationKey ||
+        (draft.storeId ? `STORE:${draft.storeId}` : draft.shopId ? `SHOP:${draft.shopId}` : '')
+    );
+    setDestinationType(draft.destinationType || (draft.storeId ? 'STORE' : 'SHOP_FLOOR'));
+    setPurchaseStoreId(draft.storeId || '');
+    setPurchaseDate(draft.date || toLocalYMD(new Date()));
+    setSupplierName(
+      draft.supplierName && draft.supplierName.toLowerCase() !== 'walk-in supplier'
+        ? draft.supplierName
+        : ''
+    );
+    setSupplierPhone(draft.supplierPhone || '');
+    setInvoiceNumber(draft.invoiceNumber || '');
+    setPaymentStatus(draft.paymentStatus || 'PAID');
+    setNotes(draft.notes || '');
+
+    setItems(
+      (draft.items || []).map((item, idx) => {
+        const matchedProd = visibleProducts.find(p => p.id === item.productId);
+        return {
+          rowId: item.rowId || `draft-${item.productId || 'row'}-${idx}-${Date.now()}`,
+          productId: item.productId,
+          productName: matchedProd?.name || item.productName,
+          sku: matchedProd?.sku || item.sku,
+          quantity: String(item.quantity ?? '1'),
+          unitCost: String(item.unitCost ?? ''),
+          sellingPrice: String(item.sellingPrice ?? ''),
+        };
+      })
+    );
+
+    setPurchaseProductSearch('');
+    setPurchaseSearchLimit(PAGE_SIZE);
+    setVendorSearchQuery('');
+    setIsVendorSearchOpen(false);
+    setFormError(errorMessage);
     setPurchasesSubTab('add');
   };
 
@@ -1368,6 +1597,7 @@ export const AdminPurchases: React.FC = () => {
   };
 
   const removeItemRow = (idx: number) => {
+    if (editingPurchase && !editingDraftId) return;
     setItems(prev => prev.filter((_, i) => i !== idx));
   };
 
@@ -1676,6 +1906,244 @@ export const AdminPurchases: React.FC = () => {
     }
   };
 
+  const removeLocalDraftById = (draftId: string) => {
+    setPurchaseDrafts(prev => {
+      const next = prev.filter(d => d.id !== draftId);
+      persistPurchaseDrafts(next);
+      return next;
+    });
+  };
+
+  const handleSaveDraft = () => {
+    if (isSavingPurchaseRef.current || editingPurchase) return;
+    setFormError('');
+
+    const targetShopId = purchaseShopId || availableShops[0]?.id || '';
+    if (!targetShopId) {
+      setFormError('Please select a Target Shop / Unit before saving a draft.');
+      return;
+    }
+
+    const effectiveDate = purchaseDate.trim() || toLocalYMD(new Date());
+    if (effectiveDate > toLocalYMD(new Date())) {
+      setFormError('Purchase date cannot be in the future. Choose today or a previous date.');
+      return;
+    }
+
+    const hasDetails =
+      items.length > 0 ||
+      Boolean(supplierName.trim()) ||
+      Boolean(invoiceNumber.trim()) ||
+      Boolean(notes.trim());
+    if (!hasDetails) {
+      setFormError('Add at least one product or supplier details before saving a draft.');
+      return;
+    }
+
+    for (const item of items) {
+      const rawQty = String(item.quantity ?? '').trim();
+      if (rawQty !== '') {
+        const q = parseFloat(rawQty);
+        if (!Number.isFinite(q) || q < 0) {
+          setFormError('Draft item quantity cannot be negative.');
+          return;
+        }
+      }
+      const rawCost = String(item.unitCost ?? '').trim();
+      if (rawCost !== '') {
+        const c = parseFloat(rawCost);
+        if (!Number.isFinite(c) || c < 0) {
+          setFormError('Draft buy price cannot be negative.');
+          return;
+        }
+      }
+      const rawSell = String(item.sellingPrice ?? '').trim();
+      if (rawSell !== '') {
+        const s = parseFloat(rawSell);
+        if (!Number.isFinite(s) || s < 0) {
+          setFormError('Draft selling price cannot be negative.');
+          return;
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const existingDraft = editingDraftId
+      ? purchaseDrafts.find(d => d.id === editingDraftId)
+      : undefined;
+    const draftTotal = items.reduce((sum, item) => {
+      const qty = Math.max(0, parseFloat(String(item.quantity ?? '')) || 0);
+      const cost = Math.max(0, parseFloat(String(item.unitCost ?? '')) || 0);
+      return sum + qty * cost;
+    }, 0);
+
+    const storeIdVal =
+      destinationType === 'STORE' && purchaseStoreId ? purchaseStoreId : undefined;
+    const draftRecord: PurchaseDraft = {
+      id: existingDraft?.id || `draft_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      draftNumber: existingDraft?.draftNumber || generateDraftNumber(),
+      shopId: targetShopId,
+      shopName: shopNameById[targetShopId] || 'Shop',
+      businessLocationKey,
+      destinationType,
+      storeId: storeIdVal,
+      storeName: storeIdVal ? storeNameMap[storeIdVal] : undefined,
+      date: effectiveDate,
+      supplierName: supplierName.trim(),
+      supplierPhone: supplierPhone.trim() || undefined,
+      invoiceNumber: invoiceNumber.trim() || undefined,
+      paymentStatus,
+      notes: notes.trim() || undefined,
+      items: items.map((item, idx) => {
+        const matchedProd = visibleProducts.find(p => p.id === item.productId);
+        return {
+          rowId: item.rowId || `draft-${item.productId || 'row'}-${idx}`,
+          productId: item.productId,
+          productName: matchedProd?.name || item.productName,
+          sku: matchedProd?.sku || item.sku,
+          quantity: String(item.quantity ?? ''),
+          unitCost: String(item.unitCost ?? ''),
+          sellingPrice: String(item.sellingPrice ?? ''),
+        };
+      }),
+      totalAmount: Number(draftTotal.toFixed(2)),
+      createdByUserId: existingDraft?.createdByUserId || currentUser.id,
+      createdByName: existingDraft?.createdByName || currentUser.name,
+      createdAt: existingDraft?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextDrafts = [
+      draftRecord,
+      ...purchaseDrafts.filter(d => d.id !== draftRecord.id),
+    ];
+    setPurchaseDrafts(nextDrafts);
+    persistPurchaseDrafts(nextDrafts);
+
+    setEditingDraftId(null);
+    setEditingPurchase(null);
+    setIsEditMode(false);
+    setPurchaseListMode('drafts');
+    setPurchasesSubTab('list');
+
+    addToast({
+      type: 'info',
+      title: existingDraft ? 'Local Draft Updated' : 'Saved as Local Draft',
+      description: `${draftRecord.draftNumber} saved on this device only (not sent to database yet).`,
+    });
+  };
+
+  const handleSubmitDraftFromList = async (draft: PurchaseDraft) => {
+    if (submittingDraftId || isSavingPurchaseRef.current) return;
+
+    if (!draft.businessLocationKey) {
+      openEditDraft(draft, 'Please select a Business Location before submitting to database.');
+      return;
+    }
+    if (draft.destinationType === 'STORE' && !draft.storeId) {
+      openEditDraft(draft, 'Please select a valid Store location before submitting.');
+      return;
+    }
+    if (!draft.items || draft.items.length === 0) {
+      openEditDraft(draft, 'Please add at least one product before submitting to database.');
+      return;
+    }
+
+    const validatedItems: Array<{
+      productId: string;
+      quantity: number;
+      unitCost: number;
+      sellingPrice?: number;
+    }> = [];
+
+    for (const item of draft.items) {
+      if (!item.productId) {
+        openEditDraft(draft, 'All draft items must have a valid product selected.');
+        return;
+      }
+      const qty = parseFloat(String(item.quantity ?? '').trim());
+      if (!Number.isFinite(qty) || qty <= 0) {
+        openEditDraft(draft, 'All products must have quantity greater than 0 before submitting.');
+        return;
+      }
+      const rawCost = String(item.unitCost ?? '').trim();
+      const parsedCost = rawCost !== '' ? parseFloat(rawCost) : NaN;
+      if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+        openEditDraft(draft, 'Enter a valid non-negative buy price for every product.');
+        return;
+      }
+      const rawSell = String(item.sellingPrice ?? '').trim();
+      const parsedSell = rawSell !== '' ? parseFloat(rawSell) : undefined;
+      if (parsedSell !== undefined && (!Number.isFinite(parsedSell) || parsedSell < 0)) {
+        openEditDraft(draft, 'Selling price cannot be negative.');
+        return;
+      }
+      validatedItems.push({
+        productId: item.productId,
+        quantity: qty,
+        unitCost: parsedCost,
+        sellingPrice: parsedSell,
+      });
+    }
+
+    const effectiveDate =
+      draft.date && draft.date <= toLocalYMD(new Date())
+        ? draft.date
+        : toLocalYMD(new Date());
+    const finalSupplierName = draft.supplierName?.trim() || 'Walk-in Supplier';
+
+    setSubmittingDraftId(draft.id);
+    try {
+      const res = await PurchaseService.createPurchase(
+        {
+          shopId: draft.shopId || availableShops[0]?.id || '',
+          storeId: draft.destinationType === 'STORE' ? draft.storeId : undefined,
+          supplierName: finalSupplierName,
+          supplierPhone: draft.supplierPhone?.trim() || undefined,
+          date: effectiveDate,
+          invoiceNumber: draft.invoiceNumber?.trim() || undefined,
+          items: validatedItems,
+          paymentStatus: draft.paymentStatus,
+          notes: draft.notes,
+        },
+        currentUser
+      );
+
+      if (res.success) {
+        removeLocalDraftById(draft.id);
+        setPurchaseListMode('submitted');
+        addToast({
+          type: 'success',
+          title: 'Draft Submitted to Database',
+          description: `${draft.draftNumber} was recorded to the live database and inventory was updated.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Submit Failed',
+          description: res.error || 'Could not submit draft to database.',
+        });
+      }
+    } finally {
+      setSubmittingDraftId(null);
+    }
+  };
+
+  const handleConfirmDeleteDraft = () => {
+    if (!draftToDelete) return;
+    const removedNum = draftToDelete.draftNumber;
+    removeLocalDraftById(draftToDelete.id);
+    if (editingDraftId === draftToDelete.id) {
+      setEditingDraftId(null);
+    }
+    setDraftToDelete(null);
+    addToast({
+      type: 'info',
+      title: 'Local Draft Deleted',
+      description: `${removedNum} was removed from local drafts.`,
+    });
+  };
+
   const handleSavePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSavingPurchaseRef.current) return;
@@ -1692,45 +2160,88 @@ export const AdminPurchases: React.FC = () => {
       return;
     }
 
-    const finalItems: Array<{
+    let finalItems: Array<{
       productId: string;
       quantity: number;
       unitCost: number;
       sellingPrice?: number;
     }> = [];
 
-    for (const item of items) {
-      if (!item.productId) {
-        setFormError('Please select a product for all items.');
+    if (editingPurchase && !editingDraftId) {
+      // Submitted purchases cannot remove products, while quantities and prices remain editable.
+      const originalItems = editingPurchase.items || [];
+      if (originalItems.length === 0) {
+        setFormError('Cannot save an empty submitted purchase.');
         return;
       }
 
-      const qty = parseFloat(String(item.quantity ?? '').trim());
-      if (!Number.isFinite(qty) || qty <= 0) {
-        setFormError('Quantity must be greater than 0 for all items.');
-        return;
-      }
+      for (let i = 0; i < originalItems.length; i++) {
+        const orig = originalItems[i];
+        const editedRow =
+          items.find(row => row.rowId && row.rowId === orig.id) || items[i];
 
-      const rawCost = String(item.unitCost ?? '').trim();
-      const parsedCost = rawCost !== '' ? parseFloat(rawCost) : NaN;
-      if (!Number.isFinite(parsedCost) || parsedCost < 0) {
-        setFormError('Enter a valid non-negative buy price for all items.');
-        return;
-      }
+        const rawQty = String(editedRow?.quantity ?? orig.quantity).trim();
+        const parsedQty = rawQty !== '' ? parseFloat(rawQty) : NaN;
+        if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+          setFormError('Quantity must be greater than 0 for all items.');
+          return;
+        }
 
-      const rawSell = String(item.sellingPrice ?? '').trim();
-      const parsedSell = rawSell !== '' ? parseFloat(rawSell) : undefined;
-      if (parsedSell !== undefined && (!Number.isFinite(parsedSell) || parsedSell < 0)) {
-        setFormError('Selling price cannot be negative.');
-        return;
-      }
+        const rawCost = String(editedRow?.unitCost ?? orig.unitCost).trim();
+        const parsedCost = rawCost !== '' ? parseFloat(rawCost) : NaN;
+        if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+          setFormError('Enter a valid non-negative buy price for all items.');
+          return;
+        }
 
-      finalItems.push({
-        productId: item.productId,
-        quantity: qty,
-        unitCost: parsedCost,
-        sellingPrice: parsedSell,
-      });
+        const rawSell = String(editedRow?.sellingPrice ?? '').trim();
+        const parsedSell = rawSell !== '' ? parseFloat(rawSell) : undefined;
+        if (parsedSell !== undefined && (!Number.isFinite(parsedSell) || parsedSell < 0)) {
+          setFormError('Selling price cannot be negative.');
+          return;
+        }
+
+        finalItems.push({
+          productId: orig.productId,
+          quantity: parsedQty,
+          unitCost: parsedCost,
+          sellingPrice: parsedSell,
+        });
+      }
+    } else {
+      for (const item of items) {
+        if (!item.productId) {
+          setFormError('Please select a product for all items.');
+          return;
+        }
+
+        const qty = parseFloat(String(item.quantity ?? '').trim());
+        if (!Number.isFinite(qty) || qty <= 0) {
+          setFormError('Quantity must be greater than 0 for all items.');
+          return;
+        }
+
+        const rawCost = String(item.unitCost ?? '').trim();
+        const parsedCost = rawCost !== '' ? parseFloat(rawCost) : NaN;
+        if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+          setFormError('Enter a valid non-negative buy price for all items.');
+          return;
+        }
+
+        const rawSell = String(item.sellingPrice ?? '').trim();
+        const parsedSell = rawSell !== '' ? parseFloat(rawSell) : undefined;
+        if (parsedSell !== undefined && (!Number.isFinite(parsedSell) || parsedSell < 0)) {
+          setFormError('Selling price cannot be negative.');
+          return;
+        }
+
+        finalItems.push({
+          productId: item.productId,
+          quantity: qty,
+          unitCost: parsedCost,
+          sellingPrice: parsedSell,
+        });
+      }
     }
 
     if (!editingPurchase) {
@@ -1811,10 +2322,12 @@ export const AdminPurchases: React.FC = () => {
             title: 'Purchase Updated',
             description: `Purchase ${
               editingPurchase.purchaseNumber || editingPurchase.id
-            } updated (${effectiveDate}). Database & stock recalculated.`,
+            } details updated (${effectiveDate}).`,
           });
           setEditingPurchase(null);
           setIsEditMode(false);
+          setEditingDraftId(null);
+          setPurchaseListMode('submitted');
           setPurchasesSubTab('list');
         } else {
           setFormError(res.error || 'Failed to update purchase.');
@@ -1836,17 +2349,25 @@ export const AdminPurchases: React.FC = () => {
         );
 
         if (res.success) {
+          const submittedFromDraftId = editingDraftId;
+          if (submittedFromDraftId) {
+            removeLocalDraftById(submittedFromDraftId);
+            setEditingDraftId(null);
+          }
           const isPast = effectiveDate < toLocalYMD(new Date());
           addToast({
             type: 'success',
-            title: isPast
-              ? `Past Purchase Recorded (${effectiveDate})`
-              : 'Purchase Recorded & Stock Ingested',
+            title: submittedFromDraftId
+              ? 'Draft Submitted & Stock Ingested'
+              : isPast
+                ? `Past Purchase Recorded (${effectiveDate})`
+                : 'Purchase Recorded & Stock Ingested',
             description:
               destinationType === 'STORE'
                 ? `Order from ${finalSupplierName} recorded for ${effectiveDate} and added to Store warehouse stock.`
                 : `Order from ${finalSupplierName} recorded for ${effectiveDate}. Shop floor inventories were restocked.`,
           });
+          setPurchaseListMode('submitted');
           setPurchasesSubTab('list');
         } else {
           setFormError(res.error || 'Failed to record purchase.');
@@ -1860,9 +2381,14 @@ export const AdminPurchases: React.FC = () => {
 
   const handleCancelForm = () => {
     if (isSavingPurchaseRef.current) return;
+    const wasDraft = Boolean(editingDraftId);
     setEditingPurchase(null);
     setIsEditMode(false);
+    setEditingDraftId(null);
     setFormError('');
+    if (wasDraft) {
+      setPurchaseListMode('drafts');
+    }
     setPurchasesSubTab('list');
   };
 
@@ -2022,6 +2548,11 @@ export const AdminPurchases: React.FC = () => {
       }
     };
 
+    const isSubmittedEdit = Boolean(editingPurchase && !editingDraftId);
+    const activeDraft = editingDraftId
+      ? purchaseDrafts.find(d => d.id === editingDraftId) || null
+      : null;
+
     return (
       <div
         id="admin-purchases-add-page"
@@ -2041,22 +2572,33 @@ export const AdminPurchases: React.FC = () => {
                 <ArrowLeft className="w-4 h-4" />
               </button>
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  {isEditMode ? (
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isSubmittedEdit ? (
                     <Pencil className="w-5 h-5 text-amber-400 shrink-0" />
+                  ) : activeDraft ? (
+                    <FileText className="w-5 h-5 text-amber-400 shrink-0" />
                   ) : (
                     <PurchaseIcon className="w-5 h-5 text-orange-400 shrink-0" />
                   )}
                   <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight truncate">
-                    {editingPurchase
-                      ? `Edit Purchase ${editingPurchase.purchaseNumber || ''}`
-                      : 'Add Purchase'}
+                    {isSubmittedEdit
+                      ? `Edit Purchase ${editingPurchase?.purchaseNumber || ''}`
+                      : activeDraft
+                        ? `Edit Draft ${activeDraft.draftNumber}`
+                        : 'Add Purchase'}
                   </h2>
+                  {activeDraft && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-bold uppercase tracking-wider">
+                      Local Draft
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  {editingPurchase
-                    ? 'Correct purchased quantities or costs and recalculate inventory automatically'
-                    : 'Record incoming supplier stock and add quantities directly to Shop Floor or Store Warehouse'}
+                  {isSubmittedEdit
+                    ? 'Update supplier, invoice, date, payment, quantities, or unit prices'
+                    : activeDraft
+                      ? 'Add or remove products and adjust quantities locally before submitting to the database'
+                      : 'Record incoming supplier stock or save a local draft before submitting to database'}
                 </p>
               </div>
             </div>
@@ -2068,7 +2610,7 @@ export const AdminPurchases: React.FC = () => {
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs font-semibold transition shrink-0 disabled:opacity-50"
             >
               <ClipboardList className="w-3.5 h-3.5 text-orange-400" />
-              <span>Purchase List</span>
+              <span>{activeDraft ? 'Local Drafts' : 'Purchase List'}</span>
             </button>
           </div>
 
@@ -2465,74 +3007,69 @@ export const AdminPurchases: React.FC = () => {
               </div>
             </div>
 
-            {/* Line Items — Quick Search Bar + Create Product Button */}
+            {/* Line Items — Quick Search Bar + Create Product Button (Draft / New only) */}
             <div className="space-y-3">
-              {isEditMode && (
-                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px]">
-                  Changing quantities recalculates stock automatically. Old quantities will be
-                  reversed and new ones applied.
-                </div>
-              )}
+              {/* Search Bar + Create Product + Clear All (hidden once submitted to database) */}
+              {!isSubmittedEdit && (
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      ref={purchaseProductSearchRef}
+                      type="text"
+                      value={purchaseProductSearch}
+                      inputMode="search"
+                      autoComplete="off"
+                      onChange={e => {
+                        setPurchaseProductSearch(e.target.value);
+                        setPurchaseSearchLimit(PAGE_SIZE);
+                      }}
+                      onKeyDown={handlePurchaseSearchKeyDown}
+                      placeholder="Search product name, SKU, or barcode — tap to add..."
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-9 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 transition"
+                    />
+                    {purchaseProductSearch && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPurchaseProductSearch('');
+                          setPurchaseSearchLimit(PAGE_SIZE);
+                          purchaseProductSearchRef.current?.focus();
+                        }}
+                        aria-label="Clear search"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
 
-              {/* Search Bar + Create Product + Clear All */}
-              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
-                <div className="relative flex-1 min-w-[200px]">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    ref={purchaseProductSearchRef}
-                    type="text"
-                    value={purchaseProductSearch}
-                    inputMode="search"
-                    autoComplete="off"
-                    onChange={e => {
-                      setPurchaseProductSearch(e.target.value);
-                      setPurchaseSearchLimit(PAGE_SIZE);
-                    }}
-                    onKeyDown={handlePurchaseSearchKeyDown}
-                    placeholder="Search product name, SKU, or barcode — tap to add..."
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-9 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 transition"
-                  />
-                  {purchaseProductSearch && (
+                  <button
+                    type="button"
+                    onClick={() => openCreateProductModal()}
+                    className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-semibold shadow-sm whitespace-nowrap transition"
+                  >
+                    <PackagePlus className="w-4 h-4" />
+                    <span>Create Product</span>
+                  </button>
+
+                  {items.length > 0 && (
                     <button
                       type="button"
                       onClick={() => {
-                        setPurchaseProductSearch('');
-                        setPurchaseSearchLimit(PAGE_SIZE);
-                        purchaseProductSearchRef.current?.focus();
+                        setItems([]);
+                        setFormError('');
                       }}
-                      aria-label="Clear search"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                      className="shrink-0 px-3 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 active:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-semibold whitespace-nowrap transition"
                     >
-                      <X className="w-4 h-4" />
+                      Clear All
                     </button>
                   )}
                 </div>
+              )}
 
-                <button
-                  type="button"
-                  onClick={() => openCreateProductModal()}
-                  className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-semibold shadow-sm whitespace-nowrap transition"
-                >
-                  <PackagePlus className="w-4 h-4" />
-                  <span>Create Product</span>
-                </button>
-
-                {items.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setItems([]);
-                      setFormError('');
-                    }}
-                    className="shrink-0 px-3 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 active:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-semibold whitespace-nowrap transition"
-                  >
-                    Clear All
-                  </button>
-                )}
-              </div>
-
-              {/* Matching Results Dropdown — shown strictly when user types in search */}
-              {purchaseProductSearch.trim() && (
+              {/* Matching Results Dropdown — shown strictly when user types in search (Draft / New only) */}
+              {!isSubmittedEdit && purchaseProductSearch.trim() && (
                 <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
                   <div className="px-3 py-2 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between gap-2 text-[11px]">
                     <span className="text-slate-400">
@@ -2707,16 +3244,18 @@ export const AdminPurchases: React.FC = () => {
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={isSavingPurchase}
-                            onClick={() => removeItemRow(idx)}
-                            className="shrink-0 p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition disabled:opacity-50"
-                            title="Remove product"
-                            aria-label="Remove product"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {!isSubmittedEdit && (
+                            <button
+                              type="button"
+                              disabled={isSavingPurchase}
+                              onClick={() => removeItemRow(idx)}
+                              className="shrink-0 p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition disabled:opacity-50"
+                              title="Remove product"
+                              aria-label="Remove product"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
 
                         {(() => {
@@ -2900,10 +3439,23 @@ export const AdminPurchases: React.FC = () => {
                   type="button"
                   disabled={isSavingPurchase}
                   onClick={handleCancelForm}
-                  className="sm:w-40 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition disabled:opacity-50"
+                  className="sm:w-36 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition disabled:opacity-50"
                 >
                   Cancel
                 </button>
+
+                {!isSubmittedEdit && (
+                  <button
+                    type="button"
+                    disabled={isSavingPurchase}
+                    onClick={handleSaveDraft}
+                    className="sm:w-52 px-4 py-3 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 active:bg-amber-600/40 border border-amber-500/40 text-amber-300 font-bold transition flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{editingDraftId ? 'Update Local Draft' : 'Save Draft (Local)'}</span>
+                  </button>
+                )}
+
                 <button
                   type="submit"
                   disabled={isSavingPurchase}
@@ -2913,16 +3465,22 @@ export const AdminPurchases: React.FC = () => {
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
                       <span>
-                        {editingPurchase ? 'Updating Purchase...' : 'Saving Purchase...'}
+                        {isSubmittedEdit ? 'Saving Changes...' : 'Submitting to Database...'}
                       </span>
                     </>
                   ) : (
                     <>
-                      <Check className="w-4 h-4" />
+                      {isSubmittedEdit ? (
+                        <Check className="w-4 h-4" />
+                      ) : (
+                        <Send className="w-4 h-4" />
+                      )}
                       <span>
-                        {editingPurchase
-                          ? 'Update & Recalculate Stock'
-                          : 'Record Purchase & Add Stock'}
+                        {isSubmittedEdit
+                          ? 'Save Purchase Details'
+                          : editingDraftId
+                            ? 'Submit Draft to Database'
+                            : 'Submit Purchase to Database'}
                       </span>
                     </>
                   )}
@@ -4336,6 +4894,63 @@ export const AdminPurchases: React.FC = () => {
         </div>
       </div>
 
+      {/* Submitted vs Local Drafts Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800">
+          <button
+            type="button"
+            onClick={() => setPurchaseListMode('submitted')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition ${
+              purchaseListMode === 'submitted'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            <span>Submitted Purchases</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                purchaseListMode === 'submitted'
+                  ? 'bg-blue-500/40 text-white'
+                  : 'bg-slate-800 text-slate-300'
+              }`}
+            >
+              {purchases.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPurchaseListMode('drafts')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition ${
+              purchaseListMode === 'drafts'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Local Drafts</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                purchaseListMode === 'drafts'
+                  ? 'bg-amber-500/40 text-white'
+                  : scopedDrafts.length > 0
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {scopedDrafts.length}
+            </span>
+          </button>
+        </div>
+
+        {purchaseListMode === 'drafts' && (
+          <div className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 px-3 py-1.5 rounded-lg">
+            Saved locally on this device only — edit products/quantities freely, then submit to database.
+          </div>
+        )}
+      </div>
+
       {/* Period Filter + Search Toolbar */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 sm:p-3.5 mb-4 space-y-3 text-xs">
         <div className="flex flex-col md:flex-row md:items-center gap-2.5">
@@ -4346,7 +4961,11 @@ export const AdminPurchases: React.FC = () => {
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Search supplier, phone, PO #, product, invoice #, date..."
+              placeholder={
+                purchaseListMode === 'drafts'
+                  ? 'Search draft #, supplier, phone, product, invoice #...'
+                  : 'Search supplier, phone, PO #, product, invoice #, date...'
+              }
               className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-9 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
             />
             {searchQuery && (
@@ -4362,34 +4981,36 @@ export const AdminPurchases: React.FC = () => {
           </div>
 
           {/* Period Pills: All | Day | Week | Month | Custom */}
-          <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 overflow-x-auto shrink-0">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'day', label: 'Day' },
-                { id: 'week', label: 'Week' },
-                { id: 'month', label: 'Month' },
-                { id: 'custom', label: 'Custom' },
-              ] as const
-            ).map(p => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setPeriodFilter(p.id)}
-                className={`px-3 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap transition ${
-                  periodFilter === p.id
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
+          {purchaseListMode === 'submitted' && (
+            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 overflow-x-auto shrink-0">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'day', label: 'Day' },
+                  { id: 'week', label: 'Week' },
+                  { id: 'month', label: 'Month' },
+                  { id: 'custom', label: 'Custom' },
+                ] as const
+              ).map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setPeriodFilter(p.id)}
+                  className={`px-3 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap transition ${
+                    periodFilter === p.id
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Custom Date Range Inputs */}
-        {periodFilter === 'custom' && (
+        {purchaseListMode === 'submitted' && periodFilter === 'custom' && (
           <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-800/80">
             <div className="flex items-center gap-2">
               <label className="text-[11px] text-slate-400 font-medium">From</label>
@@ -4415,44 +5036,282 @@ export const AdminPurchases: React.FC = () => {
         )}
 
         {/* Search-across-all-dates indicator + Period Summary Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70 text-[11px]">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+        {purchaseListMode === 'submitted' ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+              <span>
+                Orders: <strong className="text-white font-mono">{listMetrics.orderCount}</strong>
+              </span>
+              <span>
+                Units:{' '}
+                <strong className="text-blue-300 font-mono">
+                  {listMetrics.totalUnits.toLocaleString()}
+                </strong>
+              </span>
+              <span>
+                Total Spend:{' '}
+                <strong className="text-emerald-400 font-mono">
+                  {formatCurrency(listMetrics.totalSpend, settings.currencySymbol)}
+                </strong>
+              </span>
+              <span className="text-slate-500 hidden sm:inline">
+                · {isGlobalSearchActive ? 'Searching across all dates' : periodRange.dateRangeText}
+              </span>
+            </div>
+
+            {searchQuery.trim() && periodFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setSearchPeriodOnly(prev => !prev)}
+                className="text-[11px] font-semibold text-blue-400 hover:text-blue-300 underline-offset-2 hover:underline"
+              >
+                {searchPeriodOnly
+                  ? `Searching ${periodRange.periodLabel} only — Search all dates`
+                  : `Searching all dates — Filter to ${periodRange.periodLabel} only`}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-2 border-t border-slate-800/70 text-[11px] text-slate-400">
             <span>
-              Orders: <strong className="text-white font-mono">{listMetrics.orderCount}</strong>
+              Local Drafts: <strong className="text-amber-300 font-mono">{filteredDrafts.length}</strong>
             </span>
             <span>
-              Units:{' '}
-              <strong className="text-blue-300 font-mono">
-                {listMetrics.totalUnits.toLocaleString()}
-              </strong>
-            </span>
-            <span>
-              Total Spend:{' '}
+              Draft Value:{' '}
               <strong className="text-emerald-400 font-mono">
-                {formatCurrency(listMetrics.totalSpend, settings.currencySymbol)}
+                {formatCurrency(
+                  filteredDrafts.reduce((sum, d) => sum + (Number(d.totalAmount) || 0), 0),
+                  settings.currencySymbol
+                )}
               </strong>
             </span>
-            <span className="text-slate-500 hidden sm:inline">
-              · {isGlobalSearchActive ? 'Searching across all dates' : periodRange.dateRangeText}
+            <span className="text-slate-500">
+              Saved on this device until you submit or delete them.
             </span>
           </div>
-
-          {searchQuery.trim() && periodFilter !== 'all' && (
-            <button
-              type="button"
-              onClick={() => setSearchPeriodOnly(prev => !prev)}
-              className="text-[11px] font-semibold text-blue-400 hover:text-blue-300 underline-offset-2 hover:underline"
-            >
-              {searchPeriodOnly
-                ? `Searching ${periodRange.periodLabel} only — Search all dates`
-                : `Searching all dates — Filter to ${periodRange.periodLabel} only`}
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
-      {/* Purchases: Cards + Table */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+      {/* Purchases or Local Drafts: Cards + Table */}
+      {purchaseListMode === 'drafts' ? (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+          {filteredDrafts.length === 0 ? (
+            <div className="py-12 text-center text-slate-500 px-4">
+              <FileText className="w-8 h-8 mx-auto mb-2 opacity-40 text-amber-400" />
+              <p className="text-xs text-slate-300 font-medium">
+                {searchQuery.trim()
+                  ? `No local drafts match "${searchQuery.trim()}".`
+                  : 'No local purchase drafts saved on this device.'}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Use &ldquo;Add Purchase&rdquo; and click &ldquo;Save Draft (Local)&rdquo; to prepare a purchase before submitting it to the database.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Mobile Cards (< md) */}
+              <div className="md:hidden divide-y divide-slate-800/80">
+                {filteredDrafts.map(draft => (
+                  <div key={draft.id} className="p-3.5 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <h4 className="font-bold text-xs text-white truncate">
+                            {draft.supplierName || 'Walk-in Supplier'}
+                          </h4>
+                          <span className="text-[10px] font-mono text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                            {draft.draftNumber}
+                          </span>
+                          <span className="text-[9px] font-bold text-slate-300 bg-slate-800 px-1.5 py-0.5 rounded uppercase">
+                            Local
+                          </span>
+                        </div>
+                        {draft.supplierPhone && (
+                          <div className="flex items-center gap-1 text-[10px] font-mono text-sky-400 mt-0.5">
+                            <Phone className="w-2.5 h-2.5 shrink-0" />
+                            <span>{draft.supplierPhone}</span>
+                          </div>
+                        )}
+                        <p className="text-[10px] font-mono text-slate-400 mt-0.5">
+                          {formatReadableYMD(draft.date)} · Updated {formatDateTime(draft.updatedAt)}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="font-mono font-bold text-white text-sm">
+                          {formatCurrency(draft.totalAmount, settings.currencySymbol)}
+                        </div>
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold inline-block mt-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          DRAFT
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="text-xs text-slate-300 bg-slate-950/60 p-2 rounded-lg border border-slate-800 space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400 font-medium">
+                          {draft.items.length} item(s) · {draft.shopName}
+                          {draft.storeId && (
+                            <span className="text-blue-400 ml-1">
+                              ({draft.storeName || storeNameMap[draft.storeId] || 'Store'})
+                            </span>
+                          )}
+                        </span>
+                        {draft.invoiceNumber && (
+                          <span className="font-mono text-slate-400">
+                            Inv: {draft.invoiceNumber}
+                          </span>
+                        )}
+                      </div>
+                      {draft.items.length > 0 && (
+                        <p className="text-[10px] text-slate-500 truncate">
+                          {draft.items
+                            .map(i => `${i.quantity || 0}x ${i.productName || i.productId}`)
+                            .join(', ')}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 pt-1.5 border-t border-slate-800/60">
+                      <button
+                        type="button"
+                        onClick={() => openEditDraft(draft)}
+                        className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white transition text-[11px] font-semibold"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Edit Draft</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submittingDraftId === draft.id}
+                        onClick={() => handleSubmitDraftFromList(draft)}
+                        className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        {submittingDraftId === draft.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" />
+                        )}
+                        <span>Submit</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submittingDraftId === draft.id}
+                        onClick={() => setDraftToDelete(draft)}
+                        className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-rose-500/10 hover:bg-rose-600 text-rose-400 hover:text-white border border-rose-500/20 transition text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table (md+) */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
+                      <th className="py-3 px-4 font-semibold">Date &amp; Draft #</th>
+                      <th className="py-3 px-4 font-semibold">Supplier &amp; Phone</th>
+                      <th className="py-3 px-4 font-semibold">Shop / Location</th>
+                      <th className="py-3 px-4 font-semibold">Items</th>
+                      <th className="py-3 px-4 font-semibold">Status</th>
+                      <th className="py-3 px-4 text-right font-semibold">Total</th>
+                      <th className="py-3 px-4 text-right font-semibold">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {filteredDrafts.map(draft => (
+                      <tr key={draft.id} className="hover:bg-slate-800/30 transition">
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          <div className="text-slate-200 font-semibold font-mono text-[11px]">
+                            {formatReadableYMD(draft.date)}
+                          </div>
+                          <div className="text-[10px] font-mono text-amber-300 mt-0.5">
+                            {draft.draftNumber}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="font-bold text-white">
+                            {draft.supplierName || 'Walk-in Supplier'}
+                          </div>
+                          {draft.supplierPhone && (
+                            <div className="flex items-center gap-1 text-[10px] font-mono text-sky-400 mt-0.5">
+                              <Phone className="w-2.5 h-2.5 shrink-0" />
+                              <span>{draft.supplierPhone}</span>
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-300">
+                          <div>{draft.shopName}</div>
+                          <div className="text-[10px] text-slate-400">
+                            {draft.storeId
+                              ? `Store: ${draft.storeName || storeNameMap[draft.storeId] || 'Warehouse'}`
+                              : draft.businessLocationKey
+                                ? 'Shop Floor'
+                                : 'Location not selected'}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-300">
+                          <div>{draft.items.length} item(s)</div>
+                          <div className="text-[10px] text-slate-500 truncate max-w-xs">
+                            {draft.items
+                              .map(i => `${i.quantity || 0}x ${i.productName || i.productId}`)
+                              .join(', ')}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            LOCAL DRAFT
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono font-bold text-white text-sm">
+                          {formatCurrency(draft.totalAmount, settings.currencySymbol)}
+                        </td>
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditDraft(draft)}
+                              className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white text-[11px] font-medium transition inline-flex items-center gap-1"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit Draft
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submittingDraftId === draft.id}
+                              onClick={() => handleSubmitDraftFromList(draft)}
+                              className="px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              {submittingDraftId === draft.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Send className="w-3 h-3" />
+                              )}
+                              Submit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submittingDraftId === draft.id}
+                              onClick={() => setDraftToDelete(draft)}
+                              className="px-2.5 py-1.5 rounded bg-rose-500/10 hover:bg-rose-600 text-rose-400 hover:text-white border border-rose-500/20 text-[11px] font-medium transition inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
         {purchases.length === 0 ? (
           <div className="py-12 text-center text-slate-500 px-4">
             <PurchaseIcon className="w-8 h-8 mx-auto mb-2 opacity-40" />
@@ -4776,7 +5635,49 @@ export const AdminPurchases: React.FC = () => {
             )}
           </>
         )}
-      </div>
+        </div>
+      )}
+
+      {/* Delete Local Draft Confirmation Modal */}
+      {draftToDelete && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm sm:p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-sm w-full p-5 shadow-2xl">
+            <div className="flex items-center gap-2.5 text-rose-400 mb-3">
+              <div className="p-2 rounded-xl bg-rose-500/15 border border-rose-500/25">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm sm:text-base font-bold text-white">Delete Local Draft</h3>
+                <p className="text-[11px] text-slate-400">{draftToDelete.draftNumber}</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed mb-4">
+              Delete draft{' '}
+              <strong className="text-white">{draftToDelete.draftNumber}</strong> (
+              {draftToDelete.items.length} item(s)) from this device? This draft was not submitted
+              to the database, so inventory is unaffected.
+            </p>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDraftToDelete(null)}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteDraft}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white text-xs font-bold shadow-lg transition"
+              >
+                Delete Draft
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Purchase Return Modal */}
       {returningPurchase && canRecordPurchase && (

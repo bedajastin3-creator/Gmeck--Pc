@@ -32,6 +32,8 @@ import {
   FileText,
   Boxes,
   Loader2,
+  Save,
+  Send,
 } from 'lucide-react';
 import { useApp, StoresSubTab } from '../../context/AppContext';
 import { StoreService } from '../../services/storeService';
@@ -67,8 +69,45 @@ import type {
 } from '../../types';
 
 const STORE_PAGE_SIZE = 15;
+const TRANSFER_DRAFTS_KEY = 'omnibiz_transfer_drafts_v1';
 
 export type TransferDatePreset = 'TODAY' | 'WEEKLY' | 'MONTH' | 'CUSTOM';
+
+interface TransferDraftItemPreview {
+  productId: string;
+  productName: string;
+  sku?: string;
+  quantity: string;
+  unitPrice: string;
+}
+
+interface TransferDraft {
+  id: string;
+  draftNumber: string;
+  transferDate: string;
+  sourceLocationKey: string;
+  sourceName: string;
+  sourceShopId: string;
+  sourceShopName: string;
+  destLocationKey: string;
+  destName: string;
+  destShopId: string;
+  destShopName: string;
+  status: StockTransferStatus;
+  selectedTransferMap: Record<string, string>;
+  selectedTransferOrder: string[];
+  selectedPriceMap: Record<string, string>;
+  shippingCharges: string;
+  notice: string;
+  itemCount: number;
+  totalUnits: number;
+  totalAmount: number;
+  itemsPreview: TransferDraftItemPreview[];
+  createdByUserId: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export const formatDateYMD = (d: Date): string => {
   const y = d.getFullYear();
@@ -76,6 +115,74 @@ export const formatDateYMD = (d: Date): string => {
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
 };
+
+function generateTransferDraftNumber(): string {
+  const ymd = formatDateYMD(new Date()).replace(/-/g, '');
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `DRF-TRF-${ymd}-${rand}`;
+}
+
+function loadTransferDrafts(): TransferDraft[] {
+  try {
+    const raw = localStorage.getItem(TRANSFER_DRAFTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((d: any) => d && typeof d.id === 'string')
+      .map((d: any): TransferDraft => ({
+        id: d.id,
+        draftNumber:
+          typeof d.draftNumber === 'string' && d.draftNumber ? d.draftNumber : 'DRF-TRF-LOCAL',
+        transferDate:
+          typeof d.transferDate === 'string' && d.transferDate
+            ? d.transferDate
+            : formatDateYMD(new Date()),
+        sourceLocationKey: typeof d.sourceLocationKey === 'string' ? d.sourceLocationKey : '',
+        sourceName: typeof d.sourceName === 'string' ? d.sourceName : '',
+        sourceShopId: typeof d.sourceShopId === 'string' ? d.sourceShopId : '',
+        sourceShopName: typeof d.sourceShopName === 'string' ? d.sourceShopName : '',
+        destLocationKey: typeof d.destLocationKey === 'string' ? d.destLocationKey : '',
+        destName: typeof d.destName === 'string' ? d.destName : '',
+        destShopId: typeof d.destShopId === 'string' ? d.destShopId : '',
+        destShopName: typeof d.destShopName === 'string' ? d.destShopName : '',
+        status: d.status === 'NOT_COMPLETED' ? 'NOT_COMPLETED' : 'COMPLETED',
+        selectedTransferMap:
+          d.selectedTransferMap && typeof d.selectedTransferMap === 'object'
+            ? d.selectedTransferMap
+            : {},
+        selectedTransferOrder: Array.isArray(d.selectedTransferOrder)
+          ? d.selectedTransferOrder.filter((x: any) => typeof x === 'string')
+          : [],
+        selectedPriceMap:
+          d.selectedPriceMap && typeof d.selectedPriceMap === 'object' ? d.selectedPriceMap : {},
+        shippingCharges: typeof d.shippingCharges === 'string' ? d.shippingCharges : '',
+        notice: typeof d.notice === 'string' ? d.notice : '',
+        itemCount: Number(d.itemCount) || 0,
+        totalUnits: Number(d.totalUnits) || 0,
+        totalAmount: Number(d.totalAmount) || 0,
+        itemsPreview: Array.isArray(d.itemsPreview) ? d.itemsPreview : [],
+        createdByUserId: typeof d.createdByUserId === 'string' ? d.createdByUserId : '',
+        createdByName: typeof d.createdByName === 'string' ? d.createdByName : 'User',
+        createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
+        updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString(),
+      }))
+      .sort(
+        (a: TransferDraft, b: TransferDraft) =>
+          new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+  } catch {
+    return [];
+  }
+}
+
+function persistTransferDrafts(drafts: TransferDraft[]) {
+  try {
+    localStorage.setItem(TRANSFER_DRAFTS_KEY, JSON.stringify(drafts));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export const computeTransferDatePresetRange = (
   preset: TransferDatePreset,
@@ -194,6 +301,13 @@ export const AdminStores: React.FC = () => {
   const [deletingTransfer, setDeletingTransfer] = useState<StockTransfer | null>(null);
   const [printingTransferId, setPrintingTransferId] = useState<string | null>(null);
   const [downloadingTransferId, setDownloadingTransferId] = useState<string | null>(null);
+
+  // Local transfer drafts (stored strictly in localStorage until transferred)
+  const [transferDrafts, setTransferDrafts] = useState<TransferDraft[]>(() => loadTransferDrafts());
+  const [editingTransferDraftId, setEditingTransferDraftId] = useState<string | null>(null);
+  const [transferListMode, setTransferListMode] = useState<'transferred' | 'drafts'>('transferred');
+  const [deletingTransferDraft, setDeletingTransferDraft] = useState<TransferDraft | null>(null);
+  const [submittingTransferDraftId, setSubmittingTransferDraftId] = useState<string | null>(null);
 
   const handlePrintTransfer = async (transfer: StockTransfer) => {
     if (printingTransferId) return;
@@ -1158,6 +1272,50 @@ export const AdminStores: React.FC = () => {
     [viewingTransferId, allTransfersConsolidated]
   );
 
+  // Shop-scoped local transfer drafts & list filters
+  const scopedTransferDrafts = useMemo(() => {
+    return transferDrafts.filter(draft => {
+      if (platformAdmin) return true;
+      if (!draft.sourceShopId && !draft.destShopId) return true;
+      return (
+        (draft.sourceShopId && accessibleShopIdSet.has(draft.sourceShopId)) ||
+        (draft.destShopId && accessibleShopIdSet.has(draft.destShopId))
+      );
+    });
+  }, [transferDrafts, platformAdmin, accessibleShopIdSet]);
+
+  const filteredTransferDrafts = useMemo(() => {
+    const q = listSearchQuery.trim().toLowerCase();
+    return scopedTransferDrafts.filter(draft => {
+      if (listLocationFilter !== 'ALL') {
+        const srcDecoded = decodeLocationKey(draft.sourceLocationKey);
+        const dstDecoded = decodeLocationKey(draft.destLocationKey);
+        if (
+          srcDecoded?.id !== listLocationFilter &&
+          dstDecoded?.id !== listLocationFilter &&
+          draft.sourceLocationKey !== listLocationFilter &&
+          draft.destLocationKey !== listLocationFilter
+        ) {
+          return false;
+        }
+      }
+      if (q) {
+        const hitHeader =
+          (draft.draftNumber || '').toLowerCase().includes(q) ||
+          (draft.sourceName || '').toLowerCase().includes(q) ||
+          (draft.destName || '').toLowerCase().includes(q) ||
+          (draft.notice || '').toLowerCase().includes(q);
+        const hitItem = (draft.itemsPreview || []).some(
+          it =>
+            (it.productName || '').toLowerCase().includes(q) ||
+            (it.sku || '').toLowerCase().includes(q)
+        );
+        if (!hitHeader && !hitItem) return false;
+      }
+      return true;
+    });
+  }, [scopedTransferDrafts, listLocationFilter, listSearchQuery]);
+
   const totalStoreStockUnits = useMemo(() => {
     return accessibleProducts.reduce((sum, p) => sum + Number(p.storeStock || 0), 0);
   }, [accessibleProducts]);
@@ -1322,6 +1480,7 @@ export const AdminStores: React.FC = () => {
   const openNewTransferForm = (_preferredStoreId?: string) => {
     void _preferredStoreId;
     setEditingTransferId(null);
+    setEditingTransferDraftId(null);
     setTransferDate(formatDateYMD(new Date()));
     setSourceLocationKey('');
     setDestLocationKey('');
@@ -1350,6 +1509,17 @@ export const AdminStores: React.FC = () => {
       setListLocationFilter('ALL');
     }
   }, [storesNavTick, activeSubTab]);
+
+  // Keep local transfer drafts synced across windows (never expire until user removes or submits)
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === TRANSFER_DRAFTS_KEY) {
+        setTransferDrafts(loadTransferDrafts());
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   if (!currentUser || !hasAdminAccess(currentUser)) return null;
 
@@ -1459,6 +1629,7 @@ export const AdminStores: React.FC = () => {
       });
       return;
     }
+    setEditingTransferDraftId(null);
     setEditingTransferId(transfer.id);
     setTransferDate(transfer.transferDate || formatDateYMD(new Date()));
     setSourceLocationKey(encodeLocationKey(transfer.sourceType, transfer.sourceId));
@@ -1483,6 +1654,27 @@ export const AdminStores: React.FC = () => {
     setTransferNotes(transfer.notice || '');
     setTransferStatus(transfer.status);
     setTransferError('');
+    setTransferProgressPct(null);
+    setActiveSubTab('transfer');
+  };
+
+  const openEditTransferDraft = (draft: TransferDraft, errorMessage: string = '') => {
+    setEditingTransferId(null);
+    setEditingTransferDraftId(draft.id);
+    setTransferDate(draft.transferDate || formatDateYMD(new Date()));
+    setSourceLocationKey(draft.sourceLocationKey || '');
+    setDestLocationKey(draft.destLocationKey || '');
+    setSelectedTransferMap({ ...(draft.selectedTransferMap || {}) });
+    setSelectedTransferOrder([...(draft.selectedTransferOrder || [])]);
+    setSelectedPriceMap({ ...(draft.selectedPriceMap || {}) });
+    setProductSearch('');
+    setTransferVisibleLimit(STORE_PAGE_SIZE);
+    setSelectedQueueFilter('');
+    setSelectedQueueVisibleLimit(STORE_PAGE_SIZE);
+    setShippingCharges(draft.shippingCharges || '');
+    setTransferNotes(draft.notice || '');
+    setTransferStatus(draft.status || 'COMPLETED');
+    setTransferError(errorMessage);
     setTransferProgressPct(null);
     setActiveSubTab('transfer');
   };
@@ -1595,6 +1787,288 @@ export const AdminStores: React.FC = () => {
     }));
   };
 
+  const removeTransferDraftById = (draftId: string) => {
+    setTransferDrafts(prev => {
+      const next = prev.filter(d => d.id !== draftId);
+      persistTransferDrafts(next);
+      return next;
+    });
+  };
+
+  const handleSaveTransferDraft = () => {
+    if (transferProgressPct !== null || editingTransferId) return;
+    setTransferError('');
+
+    const hasDetails =
+      Boolean(effectiveSourceLocationKey) ||
+      selectedTransferEntries.length > 0 ||
+      Boolean(transferNotes.trim());
+    if (!hasDetails) {
+      setTransferError(
+        'Select a Location From, add products, or enter a notice before saving a draft.'
+      );
+      return;
+    }
+
+    for (const entry of selectedTransferEntries) {
+      const rawQty = entry.qtyStr.trim();
+      if (rawQty !== '') {
+        const q = Number(rawQty);
+        if (!Number.isFinite(q) || q < 0) {
+          setTransferError(`Quantity cannot be negative for "${entry.product.name}".`);
+          return;
+        }
+      }
+      const rawPrice = entry.priceStr.trim();
+      if (rawPrice !== '') {
+        const p = Number(rawPrice);
+        if (!Number.isFinite(p) || p < 0) {
+          setTransferError(`Price cannot be negative for "${entry.product.name}".`);
+          return;
+        }
+      }
+    }
+
+    if (shippingCharges.trim() !== '') {
+      const shipNum = Number(shippingCharges);
+      if (!Number.isFinite(shipNum) || shipNum < 0) {
+        setTransferError('Shipping charges must be 0 or greater.');
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const existingDraft = editingTransferDraftId
+      ? transferDrafts.find(d => d.id === editingTransferDraftId)
+      : undefined;
+
+    let totalUnits = 0;
+    let totalAmount = 0;
+    const itemsPreview: TransferDraftItemPreview[] = [];
+    for (const entry of selectedTransferEntries) {
+      const safeQty = Number.isFinite(entry.parsedQty) && entry.parsedQty > 0 ? entry.parsedQty : 0;
+      const safePrice =
+        Number.isFinite(entry.parsedPrice) && entry.parsedPrice >= 0 ? entry.parsedPrice : 0;
+      totalUnits += safeQty;
+      totalAmount += safeQty * safePrice;
+      itemsPreview.push({
+        productId: entry.product.id,
+        productName: entry.product.name,
+        sku: entry.product.sku,
+        quantity: entry.qtyStr,
+        unitPrice: entry.priceStr,
+      });
+    }
+
+    const srcShop = accessibleShops.find(s => s.id === selectedSourceLocation?.shopId);
+    const dstShop = accessibleShops.find(s => s.id === selectedDestLocation?.shopId);
+
+    const draftRecord: TransferDraft = {
+      id:
+        existingDraft?.id ||
+        `trf_draft_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      draftNumber: existingDraft?.draftNumber || generateTransferDraftNumber(),
+      transferDate: transferDate || formatDateYMD(new Date()),
+      sourceLocationKey: effectiveSourceLocationKey,
+      sourceName: selectedSourceLocation?.name || '',
+      sourceShopId: selectedSourceLocation?.shopId || '',
+      sourceShopName: srcShop?.name || '',
+      destLocationKey: effectiveDestLocationKey,
+      destName: selectedDestLocation?.name || '',
+      destShopId: selectedDestLocation?.shopId || '',
+      destShopName: dstShop?.name || '',
+      status: transferStatus,
+      selectedTransferMap: { ...selectedTransferMap },
+      selectedTransferOrder: [...selectedTransferOrder],
+      selectedPriceMap: { ...selectedPriceMap },
+      shippingCharges,
+      notice: transferNotes.trim(),
+      itemCount: itemsPreview.length,
+      totalUnits: Number(totalUnits.toFixed(4)),
+      totalAmount: Math.round(totalAmount * 100) / 100,
+      itemsPreview,
+      createdByUserId: existingDraft?.createdByUserId || currentUser?.id || '',
+      createdByName: existingDraft?.createdByName || currentUser?.name || 'User',
+      createdAt: existingDraft?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextDrafts = [
+      draftRecord,
+      ...transferDrafts.filter(d => d.id !== draftRecord.id),
+    ];
+    setTransferDrafts(nextDrafts);
+    persistTransferDrafts(nextDrafts);
+
+    setEditingTransferDraftId(null);
+    setEditingTransferId(null);
+    setSelectedTransferMap({});
+    setSelectedTransferOrder([]);
+    setSelectedPriceMap({});
+    setProductSearch('');
+    setSelectedQueueFilter('');
+    setShippingCharges('');
+    setTransferNotes('');
+    setTransferError('');
+    setTransferListMode('drafts');
+    setActiveSubTab('list');
+
+    addToast({
+      type: 'info',
+      title: existingDraft ? 'Transfer Draft Updated' : 'Saved to Local Draft',
+      description: `${draftRecord.draftNumber} saved on this device only (stock has not been moved yet).`,
+    });
+  };
+
+  const handleSubmitTransferDraftFromList = async (draft: TransferDraft) => {
+    if (submittingTransferDraftId || transferProgressPct !== null) return;
+
+    const srcLoc = decodeLocationKey(draft.sourceLocationKey);
+    const dstLoc = decodeLocationKey(draft.destLocationKey);
+    if (!srcLoc) {
+      openEditTransferDraft(draft, 'Please select a Location From before transferring.');
+      return;
+    }
+    if (!dstLoc) {
+      openEditTransferDraft(draft, 'Please select a Location To before transferring.');
+      return;
+    }
+
+    const srcOpt = sourceLocationOptions.find(o => o.key === draft.sourceLocationKey);
+    const srcStore =
+      srcLoc.type === 'STORE'
+        ? transferableStores.find(st => st.id === srcLoc.id)
+        : undefined;
+
+    const orderSet = new Set(draft.selectedTransferOrder || []);
+    const orderedIds = [
+      ...(draft.selectedTransferOrder || []).filter(id => id in (draft.selectedTransferMap || {})),
+      ...Object.keys(draft.selectedTransferMap || {}).filter(id => !orderSet.has(id)),
+    ];
+
+    if (orderedIds.length === 0) {
+      openEditTransferDraft(draft, 'Add at least one product before transferring.');
+      return;
+    }
+
+    const itemsPayload: Array<{ productId: string; quantity: number; unitPrice: number }> = [];
+    for (const productId of orderedIds) {
+      const product = productByIdMap.get(productId);
+      if (!product) {
+        openEditTransferDraft(
+          draft,
+          'One or more products in this draft are no longer available. Review draft items.'
+        );
+        return;
+      }
+
+      const qtyStr = String(draft.selectedTransferMap[productId] ?? '').trim();
+      const parsedQty = qtyStr === '' ? NaN : Number(qtyStr);
+      if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+        openEditTransferDraft(draft, `Enter a valid quantity (0 or greater) for "${product.name}".`);
+        return;
+      }
+
+      const defaultPrice = Number(product.sellingPrice || product.purchasePrice || 0);
+      const priceStr =
+        productId in (draft.selectedPriceMap || {})
+          ? String(draft.selectedPriceMap[productId])
+          : String(defaultPrice);
+      const parsedPrice = Number(priceStr);
+      if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+        openEditTransferDraft(draft, `Enter a valid price (0 or greater) for "${product.name}".`);
+        return;
+      }
+
+      if (draft.status === 'COMPLETED') {
+        const available =
+          srcLoc.type === 'STORE' && srcStore
+            ? getProductQtyInStore(product, srcStore)
+            : srcLoc.type === 'SHOP'
+              ? Math.max(0, Number(product.currentStock || 0))
+              : 0;
+        if (parsedQty > available) {
+          const srcLabel = srcOpt?.name || draft.sourceName || 'Source location';
+          const unit = product.unit || 'pcs';
+          openEditTransferDraft(
+            draft,
+            available <= 0
+              ? `${srcLabel} has 0 ${unit} of "${product.name}", you cannot transfer ${parsedQty}. Enter 0 to copy it to the destination with 0 quantity.`
+              : `${srcLabel} has ${available} ${unit} of "${product.name}", you cannot transfer ${parsedQty}.`
+          );
+          return;
+        }
+      }
+
+      itemsPayload.push({
+        productId: product.id,
+        quantity: parsedQty,
+        unitPrice: parsedPrice,
+      });
+    }
+
+    const parsedShipping = Number(draft.shippingCharges || 0);
+    if (!Number.isFinite(parsedShipping) || parsedShipping < 0) {
+      openEditTransferDraft(draft, 'Shipping charges must be 0 or greater.');
+      return;
+    }
+
+    setSubmittingTransferDraftId(draft.id);
+    try {
+      const res = await StoreService.executeStockTransfer(
+        {
+          transferDate: draft.transferDate || formatDateYMD(new Date()),
+          sourceType: srcLoc.type,
+          sourceId: srcLoc.id,
+          destType: dstLoc.type,
+          destId: dstLoc.id,
+          items: itemsPayload,
+          shippingCharges: parsedShipping,
+          notice: draft.notice?.trim() || undefined,
+          status: draft.status || 'COMPLETED',
+        },
+        currentUser
+      );
+
+      if (res.success && res.transfer) {
+        removeTransferDraftById(draft.id);
+        setTransferListMode('transferred');
+        const t = res.transfer;
+        addToast({
+          type: 'success',
+          title:
+            t.status === 'COMPLETED'
+              ? `Draft Transferred (${t.items.length} Product${t.items.length === 1 ? '' : 's'})`
+              : 'Draft Saved as Incomplete Transfer',
+          description: `${t.sourceName} → ${t.destName} (${t.totalUnits.toLocaleString()} units · ${formatCurrency(t.totalAmount, settings.currencySymbol)})`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Transfer Failed',
+          description: res.error || 'Could not submit draft transfer.',
+        });
+      }
+    } finally {
+      setSubmittingTransferDraftId(null);
+    }
+  };
+
+  const handleConfirmDeleteTransferDraft = () => {
+    if (!deletingTransferDraft) return;
+    const removedNum = deletingTransferDraft.draftNumber;
+    removeTransferDraftById(deletingTransferDraft.id);
+    if (editingTransferDraftId === deletingTransferDraft.id) {
+      setEditingTransferDraftId(null);
+    }
+    setDeletingTransferDraft(null);
+    addToast({
+      type: 'info',
+      title: 'Local Draft Deleted',
+      description: `${removedNum} was removed from local drafts.`,
+    });
+  };
+
   const handleSubmitTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (transferProgressPct !== null) return;
@@ -1683,19 +2157,27 @@ export const AdminStores: React.FC = () => {
       setTransferProgressPct(100);
       await new Promise(resolve => window.setTimeout(resolve, 180));
 
+      const submittedFromDraftId = editingTransferDraftId;
+      if (submittedFromDraftId) {
+        removeTransferDraftById(submittedFromDraftId);
+      }
+
       const t = res.transfer;
       addToast({
         type: 'success',
         title: editingTransferId
           ? 'Stock Transfer Updated'
-          : t.status === 'COMPLETED'
-            ? `${t.items.length.toLocaleString()} Product${t.items.length === 1 ? '' : 's'} Transferred`
-            : 'Incomplete Transfer Saved',
+          : submittedFromDraftId
+            ? `Draft Transferred (${t.items.length.toLocaleString()} Product${t.items.length === 1 ? '' : 's'})`
+            : t.status === 'COMPLETED'
+              ? `${t.items.length.toLocaleString()} Product${t.items.length === 1 ? '' : 's'} Transferred`
+              : 'Incomplete Transfer Saved',
         description: `${t.sourceName} → ${t.destName} (${t.totalUnits.toLocaleString()} units · ${formatCurrency(t.totalAmount, settings.currencySymbol)})`,
       });
 
       const wasEditing = Boolean(editingTransferId);
       setEditingTransferId(null);
+      setEditingTransferDraftId(null);
       setSelectedTransferMap({});
       setSelectedTransferOrder([]);
       setSelectedPriceMap({});
@@ -1706,7 +2188,8 @@ export const AdminStores: React.FC = () => {
       setTransferError('');
       setTransferProgressPct(null);
 
-      if (wasEditing) {
+      if (wasEditing || submittedFromDraftId) {
+        setTransferListMode('transferred');
         setActiveSubTab('list');
       }
     } else {
@@ -3058,8 +3541,15 @@ export const AdminStores: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  const wasDraft = Boolean(editingTransferDraftId);
                   setEditingTransferId(null);
-                  setActiveSubTab('stores');
+                  setEditingTransferDraftId(null);
+                  if (wasDraft) {
+                    setTransferListMode('drafts');
+                    setActiveSubTab('list');
+                  } else {
+                    setActiveSubTab('stores');
+                  }
                 }}
                 className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition shrink-0"
                 aria-label="Back to Stores"
@@ -3067,11 +3557,27 @@ export const AdminStores: React.FC = () => {
                 <ArrowLeft className="w-4 h-4" />
               </button>
               <div className="min-w-0">
-                <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight truncate">
-                  {editingTransferId ? 'Edit Stock Transfer' : 'Transfer Stock'}
-                </h2>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight truncate">
+                    {editingTransferId
+                      ? 'Edit Stock Transfer'
+                      : editingTransferDraftId
+                        ? `Edit Draft ${
+                            transferDrafts.find(d => d.id === editingTransferDraftId)?.draftNumber ||
+                            ''
+                          }`
+                        : 'Transfer Stock'}
+                  </h2>
+                  {editingTransferDraftId && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-bold uppercase tracking-wider">
+                      Local Draft
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-400 truncate">
-                  Supports Store → Shop, Store → Store (same shop), and Shop → Store transfers
+                  {editingTransferDraftId
+                    ? 'Modify products or quantities locally on this device, then Save Draft or Transfer'
+                    : 'Supports Store → Shop, Store → Store (same shop), and Shop → Store transfers'}
                 </p>
               </div>
             </div>
@@ -3080,12 +3586,18 @@ export const AdminStores: React.FC = () => {
               type="button"
               onClick={() => {
                 setListLocationFilter('ALL');
+                if (editingTransferDraftId) {
+                  setTransferListMode('drafts');
+                }
                 setActiveSubTab('list');
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-xs font-semibold transition"
             >
               <ClipboardList className="w-4 h-4" />
-              <span>List ({allTransfersConsolidated.length})</span>
+              <span>
+                List ({allTransfersConsolidated.length}
+                {scopedTransferDrafts.length > 0 ? ` · ${scopedTransferDrafts.length} Draft` : ''})
+              </span>
             </button>
           </div>
 
@@ -3866,7 +4378,7 @@ export const AdminStores: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {editingTransferId && (
                       <button
                         type="button"
@@ -3880,6 +4392,34 @@ export const AdminStores: React.FC = () => {
                         Cancel Edit
                       </button>
                     )}
+
+                    {editingTransferDraftId && !editingTransferId && (
+                      <button
+                        type="button"
+                        disabled={transferProgressPct !== null}
+                        onClick={() => {
+                          setEditingTransferDraftId(null);
+                          setTransferListMode('drafts');
+                          setActiveSubTab('list');
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition"
+                      >
+                        Cancel
+                      </button>
+                    )}
+
+                    {!editingTransferId && (
+                      <button
+                        type="button"
+                        disabled={transferProgressPct !== null}
+                        onClick={handleSaveTransferDraft}
+                        className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 active:bg-amber-600/40 border border-amber-500/40 text-amber-300 font-bold transition disabled:opacity-45 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                      >
+                        <Save className="w-4 h-4" />
+                        <span>{editingTransferDraftId ? 'Update Draft' : 'Save to Draft'}</span>
+                      </button>
+                    )}
+
                     <button
                       type="submit"
                       disabled={
@@ -3898,7 +4438,9 @@ export const AdminStores: React.FC = () => {
                           ? `Transferring (${transferProgressPct}%)...`
                           : editingTransferId
                             ? 'Save Changes'
-                            : 'Transfer'}
+                            : editingTransferDraftId
+                              ? 'Submit Transfer'
+                              : 'Transfer'}
                       </span>
                     </button>
                   </div>
@@ -3942,110 +4484,179 @@ export const AdminStores: React.FC = () => {
             </button>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Calendar className="w-4 h-4 text-blue-400" />
-                <span className="font-bold text-white uppercase tracking-wider text-[11px]">
-                  Transfer Period
+          {/* Transferred List vs Local Drafts Switcher */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setTransferListMode('transferred')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition ${
+                  transferListMode === 'transferred'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <ClipboardList className="w-3.5 h-3.5" />
+                <span>Transferred List</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                    transferListMode === 'transferred'
+                      ? 'bg-blue-500/40 text-white'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {allTransfersConsolidated.length}
                 </span>
-              </div>
-              <span className="text-[11px] font-mono text-slate-400">
-                {transferStartDate === transferEndDate
-                  ? transferStartDate
-                  : `${transferStartDate || '...'} → ${transferEndDate || '...'}`}{' '}
-                ·{' '}
-                <strong className="text-white">
-                  {filteredTransferList.length.toLocaleString()}
-                </strong>{' '}
-                transfer{filteredTransferList.length === 1 ? '' : 's'}
-              </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTransferListMode('drafts')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition ${
+                  transferListMode === 'drafts'
+                    ? 'bg-amber-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Local Drafts</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                    transferListMode === 'drafts'
+                      ? 'bg-amber-500/40 text-white'
+                      : scopedTransferDrafts.length > 0
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {scopedTransferDrafts.length}
+                </span>
+              </button>
             </div>
 
-            <div className="grid grid-cols-4 gap-1.5">
-              {(
-                [
-                  {
-                    id: 'TODAY',
-                    label: 'Today',
-                    activeClass:
-                      'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30',
-                    idleClass:
-                      'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20',
-                  },
-                  {
-                    id: 'WEEKLY',
-                    label: 'Weekly',
-                    activeClass:
-                      'bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-500/30',
-                    idleClass:
-                      'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20',
-                  },
-                  {
-                    id: 'MONTH',
-                    label: 'Month',
-                    activeClass:
-                      'bg-violet-600 border-violet-500 text-white shadow-md shadow-violet-500/30',
-                    idleClass:
-                      'bg-violet-500/10 border-violet-500/30 text-violet-300 hover:bg-violet-500/20',
-                  },
-                  {
-                    id: 'CUSTOM',
-                    label: 'Custom',
-                    activeClass:
-                      'bg-amber-500 border-amber-400 text-white shadow-md shadow-amber-500/30',
-                    idleClass:
-                      'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20',
-                  },
-                ] as const
-              ).map(preset => {
-                const isActive = transferDatePreset === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => setTransferDatePreset(preset.id)}
-                    className={`py-2 rounded-lg border text-[11px] font-semibold transition active:scale-95 ${
-                      isActive ? preset.activeClass : preset.idleClass
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {transferDatePreset === 'CUSTOM' && (
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <div>
-                  <label className="text-[10px] text-slate-500 block mb-1">From</label>
-                  <input
-                    type="date"
-                    value={transferStartDate}
-                    onChange={e => setTransferStartDate(e.target.value)}
-                    className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white w-full focus:outline-none focus:ring-1 focus:ring-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="text-[10px] text-slate-500 block mb-1">To</label>
-                  <input
-                    type="date"
-                    value={transferEndDate}
-                    onChange={e => setTransferEndDate(e.target.value)}
-                    className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white w-full focus:outline-none focus:ring-1 focus:ring-amber-500"
-                  />
-                </div>
+            {transferListMode === 'drafts' && (
+              <div className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 px-3 py-1.5 rounded-lg">
+                Saved locally on this device only — stock has not been moved yet.
               </div>
             )}
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-3 text-xs">
+            {transferListMode === 'transferred' && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-blue-400" />
+                    <span className="font-bold text-white uppercase tracking-wider text-[11px]">
+                      Transfer Period
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {transferStartDate === transferEndDate
+                      ? transferStartDate
+                      : `${transferStartDate || '...'} → ${transferEndDate || '...'}`}{' '}
+                    ·{' '}
+                    <strong className="text-white">
+                      {filteredTransferList.length.toLocaleString()}
+                    </strong>{' '}
+                    transfer{filteredTransferList.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      {
+                        id: 'TODAY',
+                        label: 'Today',
+                        activeClass:
+                          'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30',
+                        idleClass:
+                          'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20',
+                      },
+                      {
+                        id: 'WEEKLY',
+                        label: 'Weekly',
+                        activeClass:
+                          'bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-500/30',
+                        idleClass:
+                          'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20',
+                      },
+                      {
+                        id: 'MONTH',
+                        label: 'Month',
+                        activeClass:
+                          'bg-violet-600 border-violet-500 text-white shadow-md shadow-violet-500/30',
+                        idleClass:
+                          'bg-violet-500/10 border-violet-500/30 text-violet-300 hover:bg-violet-500/20',
+                      },
+                      {
+                        id: 'CUSTOM',
+                        label: 'Custom',
+                        activeClass:
+                          'bg-amber-500 border-amber-400 text-white shadow-md shadow-amber-500/30',
+                        idleClass:
+                          'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20',
+                      },
+                    ] as const
+                  ).map(preset => {
+                    const isActive = transferDatePreset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setTransferDatePreset(preset.id)}
+                        className={`py-2 rounded-lg border text-[11px] font-semibold transition active:scale-95 ${
+                          isActive ? preset.activeClass : preset.idleClass
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {transferDatePreset === 'CUSTOM' && (
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <label className="text-[10px] text-slate-500 block mb-1">From</label>
+                      <input
+                        type="date"
+                        value={transferStartDate}
+                        onChange={e => setTransferStartDate(e.target.value)}
+                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white w-full focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-500 block mb-1">To</label>
+                      <input
+                        type="date"
+                        value={transferEndDate}
+                        onChange={e => setTransferEndDate(e.target.value)}
+                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white w-full focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 gap-2.5 ${
+                transferListMode === 'transferred' ? 'pt-2 border-t border-slate-800/80' : ''
+              }`}
+            >
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
                 <input
                   type="text"
                   value={listSearchQuery}
                   onChange={e => setListSearchQuery(e.target.value)}
-                  placeholder="Search transfer #, location, notice, or product..."
+                  placeholder={
+                    transferListMode === 'drafts'
+                      ? 'Search draft #, location, notice, or product...'
+                      : 'Search transfer #, location, notice, or product...'
+                  }
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
               </div>
@@ -4065,7 +4676,200 @@ export const AdminStores: React.FC = () => {
             </div>
           </div>
 
-          {filteredTransferList.length === 0 ? (
+          {transferListMode === 'drafts' ? (
+            filteredTransferDrafts.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl py-12 px-4 text-center">
+                <FileText className="w-10 h-10 mx-auto text-amber-400/50 mb-2" />
+                <p className="text-sm font-semibold text-white">No Local Transfer Drafts</p>
+                <p className="text-xs text-slate-400 mt-1">
+                  Use &ldquo;Transfer Stock&rdquo; and click &ldquo;Save to Draft&rdquo; to prepare a
+                  transfer locally. Drafts stay saved on this device until you submit or delete them.
+                </p>
+              </div>
+            ) : (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-950 border-b border-slate-800 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        <th className="py-3 px-4">Date &amp; Draft #</th>
+                        <th className="py-3 px-4">Location From</th>
+                        <th className="py-3 px-4">Location To</th>
+                        <th className="py-3 px-4">Items</th>
+                        <th className="py-3 px-4 text-right">Shipping</th>
+                        <th className="py-3 px-4 text-right">Total Amount</th>
+                        <th className="py-3 px-4 text-center">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {filteredTransferDrafts.map(draft => (
+                        <tr key={draft.id} className="hover:bg-slate-800/35 transition">
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div className="font-mono font-semibold text-white">
+                              {draft.transferDate}
+                            </div>
+                            <div className="text-[10px] font-mono text-amber-300">
+                              {draft.draftNumber}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-slate-100">
+                              {draft.sourceName || 'Not selected'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">{draft.sourceShopName}</div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-emerald-300">
+                              {draft.destName || 'Not selected'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">{draft.destShopName}</div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border bg-amber-500/15 border-amber-500/30 text-amber-300">
+                              LOCAL DRAFT
+                            </span>
+                            <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                              {draft.itemCount} item{draft.itemCount === 1 ? '' : 's'} ·{' '}
+                              {draft.totalUnits.toLocaleString()} units
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                            {formatCurrency(
+                              Number(draft.shippingCharges || 0),
+                              settings.currencySymbol
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                            <div className="font-bold text-white">
+                              {formatCurrency(draft.totalAmount || 0, settings.currencySymbol)}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEditTransferDraft(draft)}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white text-[11px] font-medium transition inline-flex items-center gap-1"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={submittingTransferDraftId === draft.id}
+                                onClick={() => handleSubmitTransferDraftFromList(draft)}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                {submittingTransferDraftId === draft.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Send className="w-3 h-3" />
+                                )}
+                                <span>Transfer</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={submittingTransferDraftId === draft.id}
+                                onClick={() => setDeletingTransferDraft(draft)}
+                                className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 transition disabled:opacity-50"
+                                title="Delete Local Draft"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="md:hidden divide-y divide-slate-800/80">
+                  {filteredTransferDrafts.map(draft => (
+                    <div key={draft.id} className="p-3.5 space-y-2.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-mono font-bold text-white">
+                            {draft.transferDate} ·{' '}
+                            <span className="text-amber-300">{draft.draftNumber}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-1">
+                            <span className="font-semibold text-white">
+                              {draft.sourceName || 'Not selected'}
+                            </span>
+                            <span className="mx-1.5 text-blue-400">→</span>
+                            <span className="font-semibold text-emerald-300">
+                              {draft.destName || 'Not selected'}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold border shrink-0 bg-amber-500/15 border-amber-500/30 text-amber-300">
+                          DRAFT
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 bg-slate-950/70 border border-slate-800 rounded-lg p-2 text-[11px] font-mono tabular-nums">
+                        <div>
+                          <span className="text-[9px] text-slate-500 block uppercase">Items</span>
+                          <span className="text-slate-200 font-semibold">
+                            {draft.itemCount} ({draft.totalUnits})
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[9px] text-slate-500 block uppercase">Shipping</span>
+                          <span className="text-slate-200">
+                            {formatCurrency(
+                              Number(draft.shippingCharges || 0),
+                              settings.currencySymbol
+                            )}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[9px] text-slate-500 block uppercase">Total</span>
+                          <span className="text-emerald-400 font-bold">
+                            {formatCurrency(draft.totalAmount || 0, settings.currencySymbol)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => openEditTransferDraft(draft)}
+                          className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white text-[11px] font-semibold"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          <span>Edit Draft</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submittingTransferDraftId === draft.id}
+                          onClick={() => handleSubmitTransferDraftFromList(draft)}
+                          className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-50"
+                        >
+                          {submittingTransferDraftId === draft.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Send className="w-3 h-3" />
+                          )}
+                          <span>Transfer</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submittingTransferDraftId === draft.id}
+                          onClick={() => setDeletingTransferDraft(draft)}
+                          className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] font-semibold disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )
+          ) : filteredTransferList.length === 0 ? (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl py-12 px-4 text-center">
               <ClipboardList className="w-10 h-10 mx-auto text-slate-600 mb-2" />
               <p className="text-sm font-semibold text-white">No Transfers Found</p>
@@ -4177,7 +4981,7 @@ export const AdminStores: React.FC = () => {
                               type="button"
                               title="Edit"
                               onClick={() => openEditTransferForm(t)}
-                              className="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 transition"
+                              className="hidden p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 transition"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
@@ -4244,7 +5048,7 @@ export const AdminStores: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-5 gap-1.5 pt-1">
+                    <div className="grid grid-cols-4 gap-1.5 pt-1">
                       <button
                         type="button"
                         onClick={() => {
@@ -4285,7 +5089,7 @@ export const AdminStores: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openEditTransferForm(t)}
-                        className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold"
+                        className="hidden items-center justify-center gap-1 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold"
                       >
                         <Edit3 className="w-3 h-3" />
                         <span>Edit</span>
@@ -4418,7 +5222,7 @@ export const AdminStores: React.FC = () => {
               <button
                 type="button"
                 onClick={() => openEditTransferForm(viewingTransfer)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold transition"
+                className="hidden items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold transition"
               >
                 <Edit3 className="w-4 h-4" />
                 <span>Edit</span>
@@ -5339,6 +6143,48 @@ export const AdminStores: React.FC = () => {
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Delete Transfer</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Delete Local Transfer Draft Confirmation Modal */}
+      {deletingTransferDraft && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm sm:p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-sm w-full p-5 shadow-2xl">
+            <div className="flex items-center gap-2.5 text-rose-400 mb-3">
+              <div className="p-2 rounded-xl bg-rose-500/15 border border-rose-500/25">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm sm:text-base font-bold text-white">Delete Local Draft</h3>
+                <p className="text-[11px] text-slate-400 font-mono">
+                  {deletingTransferDraft.draftNumber}
+                </p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed mb-4">
+              Delete draft{' '}
+              <strong className="text-white">{deletingTransferDraft.draftNumber}</strong> (
+              {deletingTransferDraft.itemCount} item(s)) from this device? This draft has not been
+              transferred yet, so inventory is unaffected.
+            </p>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeletingTransferDraft(null)}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteTransferDraft}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white text-xs font-bold shadow-lg transition"
+              >
+                Delete Draft
               </button>
             </div>
           </div>
