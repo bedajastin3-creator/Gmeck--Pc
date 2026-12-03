@@ -8,7 +8,6 @@ import {
   RefreshCw,
   Eye,
   EyeOff,
-  WifiOff,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { AuthService } from '../../services/authService';
@@ -16,7 +15,7 @@ import { CloudflareApi } from '../../services/cloudflareApi';
 import { UserRole } from '../../types';
 
 export const LoginView: React.FC = () => {
-  const { login, dbState, isOnline, retryConnection } = useApp();
+  const { login, dbState, isOnline } = useApp();
   const [activePortal, setActivePortal] = useState<UserRole>('SELLER');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -41,11 +40,6 @@ export const LoginView: React.FC = () => {
 
     if (!password) {
       setErrorMsg('Please enter your password.');
-      return;
-    }
-
-    if (!isOnline || !CloudflareApi.isOnline()) {
-      setErrorMsg(CloudflareApi.OFFLINE_ERROR_MESSAGE);
       return;
     }
 
@@ -98,15 +92,15 @@ export const LoginView: React.FC = () => {
         <div className="flex items-center gap-1.5">
           <span
             className={`w-2.5 h-2.5 rounded-full inline-block ${
-              isOnline ? 'bg-emerald-500' : 'bg-rose-500'
+              isOnline ? 'bg-emerald-500' : 'bg-amber-500'
             }`}
           ></span>
           <span
             className={`text-[11px] font-medium ${
-              isOnline ? 'text-emerald-400' : 'text-rose-400'
+              isOnline ? 'text-emerald-400' : 'text-amber-400'
             }`}
           >
-            {isOnline ? 'Cloud Database Connected' : 'Offline — Wait for Internet'}
+            {isOnline ? 'Cloud Database Connected' : 'Reconnecting...'}
           </span>
         </div>
       </div>
@@ -161,23 +155,6 @@ export const LoginView: React.FC = () => {
                 <span>Admin Login</span>
               </button>
             </div>
-
-            {/* Offline warning banner */}
-            {!isOnline && (
-              <div className="mb-4 p-3 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <WifiOff className="w-4 h-4 shrink-0 text-rose-400" />
-                  <span>You are offline. Wait for internet connection to sign in.</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => retryConnection()}
-                  className="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 font-semibold shrink-0 cursor-pointer"
-                >
-                  Retry
-                </button>
-              </div>
-            )}
 
             {/* Status message (checking cloud) */}
             {statusMsg && (
@@ -295,7 +272,7 @@ export const LoginView: React.FC = () => {
               <button
                 type="submit"
                 id="login-submit-btn"
-                disabled={isLoading || !isOnline}
+                disabled={isLoading}
                 className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold text-white shadow-lg transition-all ${
                   activePortal === 'ADMIN'
                     ? 'bg-amber-600 hover:bg-amber-500 focus:ring-amber-500'

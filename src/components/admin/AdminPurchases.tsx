@@ -52,6 +52,7 @@ const PAGE_SIZE = 15;
 const SAVED_SUPPLIERS_KEY = 'omnibiz_saved_suppliers_v1';
 const DELETED_SUPPLIERS_KEY = 'omnibiz_deleted_suppliers_v1';
 const PURCHASE_DRAFTS_KEY = 'omnibiz_purchase_drafts_v1';
+const PURCHASE_WIP_KEY = 'omnibiz_purchase_wip_v1';
 type PurchasePeriodFilter = 'all' | 'day' | 'week' | 'month' | 'custom';
 
 interface SavedSupplier {
@@ -278,6 +279,67 @@ function persistPurchaseDrafts(drafts: PurchaseDraft[]) {
   }
 }
 
+interface PurchaseWipState {
+  editingDraftId: string | null;
+  purchaseShopId: string;
+  businessLocationKey: string;
+  destinationType: 'SHOP_FLOOR' | 'STORE';
+  purchaseStoreId: string;
+  purchaseDate: string;
+  supplierName: string;
+  supplierPhone: string;
+  invoiceNumber: string;
+  paymentStatus: 'PAID' | 'PARTIAL' | 'UNPAID';
+  notes: string;
+  items: PurchaseItemInput[];
+  updatedAt: string;
+}
+
+function loadPurchaseWip(): PurchaseWipState | null {
+  try {
+    const raw = localStorage.getItem(PURCHASE_WIP_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw);
+    if (!d || typeof d !== 'object') return null;
+    return {
+      editingDraftId: typeof d.editingDraftId === 'string' && d.editingDraftId ? d.editingDraftId : null,
+      purchaseShopId: typeof d.purchaseShopId === 'string' ? d.purchaseShopId : '',
+      businessLocationKey: typeof d.businessLocationKey === 'string' ? d.businessLocationKey : '',
+      destinationType: d.destinationType === 'STORE' ? 'STORE' : 'SHOP_FLOOR',
+      purchaseStoreId: typeof d.purchaseStoreId === 'string' ? d.purchaseStoreId : '',
+      purchaseDate: typeof d.purchaseDate === 'string' && d.purchaseDate ? d.purchaseDate : toLocalYMD(new Date()),
+      supplierName: typeof d.supplierName === 'string' ? d.supplierName : '',
+      supplierPhone: typeof d.supplierPhone === 'string' ? d.supplierPhone : '',
+      invoiceNumber: typeof d.invoiceNumber === 'string' ? d.invoiceNumber : '',
+      paymentStatus:
+        d.paymentStatus === 'PARTIAL' || d.paymentStatus === 'UNPAID' ? d.paymentStatus : 'PAID',
+      notes: typeof d.notes === 'string' ? d.notes : '',
+      items: Array.isArray(d.items)
+        ? d.items.filter((it: any) => it && typeof it.productId === 'string' && it.productId)
+        : [],
+      updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePurchaseWip(wip: PurchaseWipState): void {
+  try {
+    localStorage.setItem(PURCHASE_WIP_KEY, JSON.stringify(wip));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearPurchaseWip(): void {
+  try {
+    localStorage.removeItem(PURCHASE_WIP_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const AdminPurchases: React.FC = () => {
   const {
     currentUser,
@@ -328,18 +390,28 @@ export const AdminPurchases: React.FC = () => {
   const [returnPeriod, setReturnPeriod] = useState<'ALL' | 'TODAY' | 'WEEK' | 'MONTH'>('ALL');
   const [visibleReturnsCount, setVisibleReturnsCount] = useState(PAGE_SIZE);
 
+  const initialWip = useMemo(() => loadPurchaseWip(), []);
+
   // Form state (full-page Add / Edit Purchase)
-  const [purchaseShopId, setPurchaseShopId] = useState('');
-  const [businessLocationKey, setBusinessLocationKey] = useState('');
-  const [destinationType, setDestinationType] = useState<'SHOP_FLOOR' | 'STORE'>('SHOP_FLOOR');
-  const [purchaseStoreId, setPurchaseStoreId] = useState('');
-  const [purchaseDate, setPurchaseDate] = useState(() => toLocalYMD(new Date()));
-  const [supplierName, setSupplierName] = useState('');
-  const [supplierPhone, setSupplierPhone] = useState('');
-  const [invoiceNumber, setInvoiceNumber] = useState('');
-  const [paymentStatus, setPaymentStatus] = useState<'PAID' | 'PARTIAL' | 'UNPAID'>('PAID');
-  const [notes, setNotes] = useState('');
-  const [items, setItems] = useState<PurchaseItemInput[]>([]);
+  const [purchaseShopId, setPurchaseShopId] = useState(() => initialWip?.purchaseShopId || '');
+  const [businessLocationKey, setBusinessLocationKey] = useState(
+    () => initialWip?.businessLocationKey || ''
+  );
+  const [destinationType, setDestinationType] = useState<'SHOP_FLOOR' | 'STORE'>(
+    () => initialWip?.destinationType || 'SHOP_FLOOR'
+  );
+  const [purchaseStoreId, setPurchaseStoreId] = useState(() => initialWip?.purchaseStoreId || '');
+  const [purchaseDate, setPurchaseDate] = useState(
+    () => initialWip?.purchaseDate || toLocalYMD(new Date())
+  );
+  const [supplierName, setSupplierName] = useState(() => initialWip?.supplierName || '');
+  const [supplierPhone, setSupplierPhone] = useState(() => initialWip?.supplierPhone || '');
+  const [invoiceNumber, setInvoiceNumber] = useState(() => initialWip?.invoiceNumber || '');
+  const [paymentStatus, setPaymentStatus] = useState<'PAID' | 'PARTIAL' | 'UNPAID'>(
+    () => initialWip?.paymentStatus || 'PAID'
+  );
+  const [notes, setNotes] = useState(() => initialWip?.notes || '');
+  const [items, setItems] = useState<PurchaseItemInput[]>(() => initialWip?.items || []);
   const [formError, setFormError] = useState('');
   const [isSavingPurchase, setIsSavingPurchase] = useState(false);
   const isSavingPurchaseRef = useRef(false);
@@ -350,7 +422,9 @@ export const AdminPurchases: React.FC = () => {
 
   // Local purchase drafts (stored strictly in localStorage until submitted to database)
   const [purchaseDrafts, setPurchaseDrafts] = useState<PurchaseDraft[]>(() => loadPurchaseDrafts());
-  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(
+    () => initialWip?.editingDraftId || null
+  );
   const [purchaseListMode, setPurchaseListMode] = useState<'submitted' | 'drafts'>('submitted');
   const [draftToDelete, setDraftToDelete] = useState<PurchaseDraft | null>(null);
   const [submittingDraftId, setSubmittingDraftId] = useState<string | null>(null);
@@ -723,13 +797,16 @@ export const AdminPurchases: React.FC = () => {
     setVisibleReturnsCount(PAGE_SIZE);
   }, [returnSearchQuery, returnPeriod, selectedShopId]);
 
-  const initNewPurchaseForm = () => {
+  const initNewPurchaseForm = (forceClear: boolean = false) => {
     const targetShop =
       (currentShop?.id && visibleShopIdSet.has(currentShop.id) ? currentShop.id : undefined) ||
       (selectedShopId !== 'ALL' && visibleShopIdSet.has(selectedShopId)
         ? selectedShopId
         : availableShops[0]?.id) ||
       '';
+    if (forceClear) {
+      clearPurchaseWip();
+    }
     setPurchaseShopId(targetShop);
     setBusinessLocationKey('');
     setDestinationType('SHOP_FLOOR');
@@ -752,32 +829,81 @@ export const AdminPurchases: React.FC = () => {
     setFormError('');
   };
 
-  // Initialize fresh Add Purchase form whenever user selects "Add Purchase" from menu
+  // Ensure default shop is selected if empty on Add Purchase
   useEffect(() => {
-    if (
-      purchasesSubTab === 'add' &&
-      !isEditMode &&
-      !editingDraftId &&
-      !skipNextAddInitRef.current
-    ) {
-      initNewPurchaseForm();
+    if (!isEditMode && !purchaseShopId && availableShops.length > 0) {
+      const targetShop =
+        (currentShop?.id && visibleShopIdSet.has(currentShop.id) ? currentShop.id : undefined) ||
+        (selectedShopId !== 'ALL' && visibleShopIdSet.has(selectedShopId)
+          ? selectedShopId
+          : availableShops[0]?.id) ||
+        '';
+      if (targetShop) {
+        setPurchaseShopId(targetShop);
+      }
     }
-    skipNextAddInitRef.current = false;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [purchasesSubTab, purchasesNavTick]);
+  }, [isEditMode, purchaseShopId, availableShops, currentShop?.id, selectedShopId, visibleShopIdSet]);
 
-  // Clicking "Add Purchase" in menu while editing resets to fresh new purchase form
+  // Auto-persist active new purchase / draft work locally so it never disappears on glitches or tab switches
+  useEffect(() => {
+    if (isEditMode || editingPurchase) return;
+    const hasWork =
+      items.length > 0 ||
+      Boolean(businessLocationKey) ||
+      Boolean(supplierName.trim()) ||
+      Boolean(supplierPhone.trim()) ||
+      Boolean(invoiceNumber.trim()) ||
+      Boolean(notes.trim()) ||
+      Boolean(editingDraftId);
+    if (!hasWork) {
+      clearPurchaseWip();
+      return;
+    }
+    savePurchaseWip({
+      editingDraftId,
+      purchaseShopId,
+      businessLocationKey,
+      destinationType,
+      purchaseStoreId,
+      purchaseDate,
+      supplierName,
+      supplierPhone,
+      invoiceNumber,
+      paymentStatus,
+      notes,
+      items,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    isEditMode,
+    editingPurchase,
+    editingDraftId,
+    purchaseShopId,
+    businessLocationKey,
+    destinationType,
+    purchaseStoreId,
+    purchaseDate,
+    supplierName,
+    supplierPhone,
+    invoiceNumber,
+    paymentStatus,
+    notes,
+    items,
+  ]);
+
+  // Clicking "Add Purchase" in menu exits submitted-purchase edit mode without wiping in-progress new purchase work
   const prevNavTickRef = useRef(purchasesNavTick);
   useEffect(() => {
-    if (prevNavTickRef.current !== purchasesNavTick) {
-      prevNavTickRef.current = purchasesNavTick;
-      if (purchasesSubTab === 'add') {
-        initNewPurchaseForm();
-      } else {
-        setEditingPurchase(null);
-        setIsEditMode(false);
-        setEditingDraftId(null);
+    if (prevNavTickRef.current === purchasesNavTick) return;
+    prevNavTickRef.current = purchasesNavTick;
+    skipNextAddInitRef.current = false;
+    if (purchasesSubTab === 'add') {
+      if (isEditMode || editingPurchase) {
+        initNewPurchaseForm(true);
       }
+    } else {
+      setEditingPurchase(null);
+      setIsEditMode(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [purchasesNavTick, purchasesSubTab]);
@@ -1147,7 +1273,9 @@ export const AdminPurchases: React.FC = () => {
   };
 
   const openNewPurchasePage = () => {
-    initNewPurchaseForm();
+    if (isEditMode || editingPurchase || editingDraftId) {
+      initNewPurchaseForm(true);
+    }
     setPurchasesSubTab('add');
   };
 
@@ -2020,6 +2148,15 @@ export const AdminPurchases: React.FC = () => {
     setPurchaseDrafts(nextDrafts);
     persistPurchaseDrafts(nextDrafts);
 
+    clearPurchaseWip();
+    setItems([]);
+    setBusinessLocationKey('');
+    setDestinationType('SHOP_FLOOR');
+    setPurchaseStoreId('');
+    setSupplierName('');
+    setSupplierPhone('');
+    setInvoiceNumber('');
+    setNotes('');
     setEditingDraftId(null);
     setEditingPurchase(null);
     setIsEditMode(false);
@@ -2354,6 +2491,15 @@ export const AdminPurchases: React.FC = () => {
             removeLocalDraftById(submittedFromDraftId);
             setEditingDraftId(null);
           }
+          clearPurchaseWip();
+          setItems([]);
+          setBusinessLocationKey('');
+          setDestinationType('SHOP_FLOOR');
+          setPurchaseStoreId('');
+          setSupplierName('');
+          setSupplierPhone('');
+          setInvoiceNumber('');
+          setNotes('');
           const isPast = effectiveDate < toLocalYMD(new Date());
           addToast({
             type: 'success',
@@ -2382,13 +2528,28 @@ export const AdminPurchases: React.FC = () => {
   const handleCancelForm = () => {
     if (isSavingPurchaseRef.current) return;
     const wasDraft = Boolean(editingDraftId);
-    setEditingPurchase(null);
-    setIsEditMode(false);
-    setEditingDraftId(null);
-    setFormError('');
+    const wasSubmitted = Boolean(editingPurchase);
     if (wasDraft) {
+      initNewPurchaseForm(true);
       setPurchaseListMode('drafts');
+    } else if (wasSubmitted) {
+      const savedWip = loadPurchaseWip();
+      setEditingPurchase(null);
+      setIsEditMode(false);
+      setEditingDraftId(savedWip?.editingDraftId || null);
+      setPurchaseShopId(savedWip?.purchaseShopId || '');
+      setBusinessLocationKey(savedWip?.businessLocationKey || '');
+      setDestinationType(savedWip?.destinationType || 'SHOP_FLOOR');
+      setPurchaseStoreId(savedWip?.purchaseStoreId || '');
+      setPurchaseDate(savedWip?.purchaseDate || toLocalYMD(new Date()));
+      setSupplierName(savedWip?.supplierName || '');
+      setSupplierPhone(savedWip?.supplierPhone || '');
+      setInvoiceNumber(savedWip?.invoiceNumber || '');
+      setPaymentStatus(savedWip?.paymentStatus || 'PAID');
+      setNotes(savedWip?.notes || '');
+      setItems(savedWip?.items || []);
     }
+    setFormError('');
     setPurchasesSubTab('list');
   };
 
@@ -3059,6 +3220,7 @@ export const AdminPurchases: React.FC = () => {
                       onClick={() => {
                         setItems([]);
                         setFormError('');
+                        clearPurchaseWip();
                       }}
                       className="shrink-0 px-3 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 active:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-semibold whitespace-nowrap transition"
                     >

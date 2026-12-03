@@ -70,6 +70,7 @@ import type {
 
 const STORE_PAGE_SIZE = 15;
 const TRANSFER_DRAFTS_KEY = 'omnibiz_transfer_drafts_v1';
+const TRANSFER_WIP_KEY = 'omnibiz_transfer_wip_v1';
 
 export type TransferDatePreset = 'TODAY' | 'WEEKLY' | 'MONTH' | 'CUSTOM';
 
@@ -184,6 +185,72 @@ function persistTransferDrafts(drafts: TransferDraft[]) {
   }
 }
 
+interface TransferWipState {
+  editingTransferDraftId: string | null;
+  transferDate: string;
+  sourceLocationKey: string;
+  destLocationKey: string;
+  selectedTransferMap: Record<string, string>;
+  selectedTransferOrder: string[];
+  selectedPriceMap: Record<string, string>;
+  shippingCharges: string;
+  transferNotes: string;
+  transferStatus: StockTransferStatus;
+  updatedAt: string;
+}
+
+function loadTransferWip(): TransferWipState | null {
+  try {
+    const raw = localStorage.getItem(TRANSFER_WIP_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw);
+    if (!d || typeof d !== 'object') return null;
+    return {
+      editingTransferDraftId:
+        typeof d.editingTransferDraftId === 'string' && d.editingTransferDraftId
+          ? d.editingTransferDraftId
+          : null,
+      transferDate:
+        typeof d.transferDate === 'string' && d.transferDate
+          ? d.transferDate
+          : formatDateYMD(new Date()),
+      sourceLocationKey: typeof d.sourceLocationKey === 'string' ? d.sourceLocationKey : '',
+      destLocationKey: typeof d.destLocationKey === 'string' ? d.destLocationKey : '',
+      selectedTransferMap:
+        d.selectedTransferMap && typeof d.selectedTransferMap === 'object'
+          ? d.selectedTransferMap
+          : {},
+      selectedTransferOrder: Array.isArray(d.selectedTransferOrder)
+        ? d.selectedTransferOrder.filter((x: any) => typeof x === 'string')
+        : [],
+      selectedPriceMap:
+        d.selectedPriceMap && typeof d.selectedPriceMap === 'object' ? d.selectedPriceMap : {},
+      shippingCharges: typeof d.shippingCharges === 'string' ? d.shippingCharges : '',
+      transferNotes: typeof d.transferNotes === 'string' ? d.transferNotes : '',
+      transferStatus: d.transferStatus === 'NOT_COMPLETED' ? 'NOT_COMPLETED' : 'COMPLETED',
+      updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveTransferWip(wip: TransferWipState): void {
+  try {
+    localStorage.setItem(TRANSFER_WIP_KEY, JSON.stringify(wip));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearTransferWip(): void {
+  try {
+    localStorage.removeItem(TRANSFER_WIP_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const computeTransferDatePresetRange = (
   preset: TransferDatePreset,
   now: Date = new Date()
@@ -271,21 +338,41 @@ export const AdminStores: React.FC = () => {
   const [invVisibleCounts, setInvVisibleCounts] = useState<Record<string, number>>({});
   const [collapsedInvStores, setCollapsedInvStores] = useState<Record<string, boolean>>({});
 
+  const initialTransferWip = useMemo(() => loadTransferWip(), []);
+
   // Full-Page Stock Transfer Form state (Store->Shop, Store->Store same shop, Shop->Store)
   const [editingTransferId, setEditingTransferId] = useState<string | null>(null);
-  const [transferDate, setTransferDate] = useState(() => formatDateYMD(new Date()));
-  const [sourceLocationKey, setSourceLocationKey] = useState('');
-  const [destLocationKey, setDestLocationKey] = useState('');
-  const [selectedTransferMap, setSelectedTransferMap] = useState<Record<string, string>>({});
-  const [selectedTransferOrder, setSelectedTransferOrder] = useState<string[]>([]);
-  const [selectedPriceMap, setSelectedPriceMap] = useState<Record<string, string>>({});
+  const [transferDate, setTransferDate] = useState(
+    () => initialTransferWip?.transferDate || formatDateYMD(new Date())
+  );
+  const [sourceLocationKey, setSourceLocationKey] = useState(
+    () => initialTransferWip?.sourceLocationKey || ''
+  );
+  const [destLocationKey, setDestLocationKey] = useState(
+    () => initialTransferWip?.destLocationKey || ''
+  );
+  const [selectedTransferMap, setSelectedTransferMap] = useState<Record<string, string>>(
+    () => initialTransferWip?.selectedTransferMap || {}
+  );
+  const [selectedTransferOrder, setSelectedTransferOrder] = useState<string[]>(
+    () => initialTransferWip?.selectedTransferOrder || []
+  );
+  const [selectedPriceMap, setSelectedPriceMap] = useState<Record<string, string>>(
+    () => initialTransferWip?.selectedPriceMap || {}
+  );
   const [productSearch, setProductSearch] = useState('');
   const [transferVisibleLimit, setTransferVisibleLimit] = useState(STORE_PAGE_SIZE);
   const [selectedQueueFilter, setSelectedQueueFilter] = useState('');
   const [selectedQueueVisibleLimit, setSelectedQueueVisibleLimit] = useState(STORE_PAGE_SIZE);
-  const [shippingCharges, setShippingCharges] = useState('');
-  const [transferNotes, setTransferNotes] = useState('');
-  const [transferStatus, setTransferStatus] = useState<StockTransferStatus>('COMPLETED');
+  const [shippingCharges, setShippingCharges] = useState(
+    () => initialTransferWip?.shippingCharges || ''
+  );
+  const [transferNotes, setTransferNotes] = useState(
+    () => initialTransferWip?.transferNotes || ''
+  );
+  const [transferStatus, setTransferStatus] = useState<StockTransferStatus>(
+    () => initialTransferWip?.transferStatus || 'COMPLETED'
+  );
   const [transferError, setTransferError] = useState('');
   const [transferProgressPct, setTransferProgressPct] = useState<number | null>(null);
   const transferProductSearchRef = useRef<HTMLInputElement>(null);
@@ -304,7 +391,9 @@ export const AdminStores: React.FC = () => {
 
   // Local transfer drafts (stored strictly in localStorage until transferred)
   const [transferDrafts, setTransferDrafts] = useState<TransferDraft[]>(() => loadTransferDrafts());
-  const [editingTransferDraftId, setEditingTransferDraftId] = useState<string | null>(null);
+  const [editingTransferDraftId, setEditingTransferDraftId] = useState<string | null>(
+    () => initialTransferWip?.editingTransferDraftId || null
+  );
   const [transferListMode, setTransferListMode] = useState<'transferred' | 'drafts'>('transferred');
   const [deletingTransferDraft, setDeletingTransferDraft] = useState<TransferDraft | null>(null);
   const [submittingTransferDraftId, setSubmittingTransferDraftId] = useState<string | null>(null);
@@ -1477,34 +1566,88 @@ export const AdminStores: React.FC = () => {
 
   const MAX_BATCH_TRANSFER_PRODUCTS = 1000;
 
-  const openNewTransferForm = (_preferredStoreId?: string) => {
-    void _preferredStoreId;
-    setEditingTransferId(null);
-    setEditingTransferDraftId(null);
-    setTransferDate(formatDateYMD(new Date()));
-    setSourceLocationKey('');
-    setDestLocationKey('');
-    setSelectedTransferMap({});
-    setSelectedTransferOrder([]);
-    setSelectedPriceMap({});
-    setProductSearch('');
-    setTransferVisibleLimit(STORE_PAGE_SIZE);
-    setSelectedQueueFilter('');
-    setSelectedQueueVisibleLimit(STORE_PAGE_SIZE);
-    setShippingCharges('');
-    setTransferNotes('');
-    setTransferStatus('COMPLETED');
-    setTransferError('');
-    setTransferProgressPct(null);
+  const openNewTransferForm = (preferredStoreId?: string, forceClear: boolean = false) => {
+    if (forceClear || editingTransferId) {
+      if (forceClear) {
+        clearTransferWip();
+      }
+      const savedWip = forceClear ? null : loadTransferWip();
+      setEditingTransferId(null);
+      setEditingTransferDraftId(savedWip?.editingTransferDraftId || null);
+      setTransferDate(savedWip?.transferDate || formatDateYMD(new Date()));
+      setSourceLocationKey(
+        savedWip?.sourceLocationKey ||
+          (preferredStoreId ? encodeLocationKey('STORE', preferredStoreId) : '')
+      );
+      setDestLocationKey(savedWip?.destLocationKey || '');
+      setSelectedTransferMap(savedWip?.selectedTransferMap || {});
+      setSelectedTransferOrder(savedWip?.selectedTransferOrder || []);
+      setSelectedPriceMap(savedWip?.selectedPriceMap || {});
+      setProductSearch('');
+      setTransferVisibleLimit(STORE_PAGE_SIZE);
+      setSelectedQueueFilter('');
+      setSelectedQueueVisibleLimit(STORE_PAGE_SIZE);
+      setShippingCharges(savedWip?.shippingCharges || '');
+      setTransferNotes(savedWip?.transferNotes || '');
+      setTransferStatus(savedWip?.transferStatus || 'COMPLETED');
+      setTransferError('');
+      setTransferProgressPct(null);
+    } else if (preferredStoreId && !sourceLocationKey && Object.keys(selectedTransferMap).length === 0) {
+      setSourceLocationKey(encodeLocationKey('STORE', preferredStoreId));
+      setTransferError('');
+    }
     setActiveSubTab('transfer');
   };
 
-  // Sync sidebar / sub-tab dropdown clicks
+  // Auto-persist active new transfer / draft work locally so it never disappears on glitches or tab switches
+  useEffect(() => {
+    if (editingTransferId) return;
+    const hasWork =
+      Boolean(sourceLocationKey) ||
+      Boolean(destLocationKey) ||
+      Object.keys(selectedTransferMap).length > 0 ||
+      Boolean(shippingCharges.trim()) ||
+      Boolean(transferNotes.trim()) ||
+      Boolean(editingTransferDraftId);
+    if (!hasWork) {
+      clearTransferWip();
+      return;
+    }
+    saveTransferWip({
+      editingTransferDraftId,
+      transferDate,
+      sourceLocationKey,
+      destLocationKey,
+      selectedTransferMap,
+      selectedTransferOrder,
+      selectedPriceMap,
+      shippingCharges,
+      transferNotes,
+      transferStatus,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    editingTransferId,
+    editingTransferDraftId,
+    transferDate,
+    sourceLocationKey,
+    destLocationKey,
+    selectedTransferMap,
+    selectedTransferOrder,
+    selectedPriceMap,
+    shippingCharges,
+    transferNotes,
+    transferStatus,
+  ]);
+
+  // Sync sidebar / sub-tab dropdown clicks without wiping in-progress new transfer items
   useEffect(() => {
     if (storesNavTick === lastHandledNavTickRef.current) return;
     lastHandledNavTickRef.current = storesNavTick;
     if (activeSubTab === 'transfer') {
-      openNewTransferForm();
+      if (editingTransferId) {
+        openNewTransferForm();
+      }
     } else if (activeSubTab === 'list') {
       setListLocationFilter('ALL');
     }
@@ -1900,8 +2043,11 @@ export const AdminStores: React.FC = () => {
     setTransferDrafts(nextDrafts);
     persistTransferDrafts(nextDrafts);
 
+    clearTransferWip();
     setEditingTransferDraftId(null);
     setEditingTransferId(null);
+    setSourceLocationKey('');
+    setDestLocationKey('');
     setSelectedTransferMap({});
     setSelectedTransferOrder([]);
     setSelectedPriceMap({});
@@ -2176,8 +2322,13 @@ export const AdminStores: React.FC = () => {
       });
 
       const wasEditing = Boolean(editingTransferId);
+      if (!wasEditing) {
+        clearTransferWip();
+      }
       setEditingTransferId(null);
       setEditingTransferDraftId(null);
+      setSourceLocationKey('');
+      setDestLocationKey('');
       setSelectedTransferMap({});
       setSelectedTransferOrder([]);
       setSelectedPriceMap({});
@@ -3819,6 +3970,7 @@ export const AdminStores: React.FC = () => {
                           setSelectedPriceMap({});
                           setSelectedQueueFilter('');
                           setTransferError('');
+                          clearTransferWip();
                         }}
                         className="shrink-0 px-3 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 active:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-semibold whitespace-nowrap transition"
                       >

@@ -252,70 +252,72 @@ export class SyncService {
       }
     }
 
-    let reconciledProducts = false;
-    if (syncedProducts.length > 0) {
-      this.applyCloudData({ products: syncedProducts }, false);
-      reconciledProducts = true;
-    }
-
-    let reconciledPurchase: any;
-    if (syncedPurchases.length > 0) {
-      this.applyCloudData(
-        {
-          purchases: syncedPurchases,
-          purchaseItems: syncedPurchaseItems,
-        },
-        false
-      );
-      const lastId = syncedPurchases[syncedPurchases.length - 1]?.id;
-      if (lastId) {
-        reconciledPurchase = db.getPurchases().find(p => p.id === lastId);
+    return db.runBatch(() => {
+      let reconciledProducts = false;
+      if (syncedProducts.length > 0) {
+        this.applyCloudData({ products: syncedProducts }, false);
+        reconciledProducts = true;
       }
-    }
 
-    if (deletedPurchaseIds.size > 0) {
-      const remaining = db.getPurchases().filter(p => !deletedPurchaseIds.has(p.id));
-      db.savePurchases(remaining);
-    }
-
-    let reconciledMovements = false;
-    if (syncedMovements.length > 0) {
-      const existingMovements = [...db.getMovements()];
-      const movMap = new Map(existingMovements.map(m => [m.id, m]));
-      for (const raw of syncedMovements) {
-        if (!raw?.id) continue;
-        movMap.set(raw.id, {
-          id: raw.id,
-          shopId: raw.shopId ?? raw.shop_id ?? '',
-          shopName: raw.shopName ?? raw.shop_name ?? '',
-          storeId: (raw.storeId ?? raw.store_id) || undefined,
-          productId: raw.productId ?? raw.product_id ?? '',
-          productName: raw.productName ?? raw.product_name ?? '',
-          previousQty: Number(raw.previousQty ?? raw.previous_qty ?? 0),
-          changeQty: Number(raw.changeQty ?? raw.change_qty ?? 0),
-          newQty: Number(raw.newQty ?? raw.new_qty ?? 0),
-          type: raw.type,
-          reason: raw.reason ?? '',
-          costValue:
-            raw.costValue !== undefined && raw.costValue !== null
-              ? Number(raw.costValue)
-              : raw.cost_value !== undefined && raw.cost_value !== null
-                ? Number(raw.cost_value)
-                : undefined,
-          referenceId: raw.referenceId ?? raw.reference_id ?? undefined,
-          userId: raw.userId ?? raw.user_id ?? '',
-          userName: raw.userName ?? raw.user_name ?? '',
-          createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
-        });
+      let reconciledPurchase: any;
+      if (syncedPurchases.length > 0) {
+        this.applyCloudData(
+          {
+            purchases: syncedPurchases,
+            purchaseItems: syncedPurchaseItems,
+          },
+          false
+        );
+        const lastId = syncedPurchases[syncedPurchases.length - 1]?.id;
+        if (lastId) {
+          reconciledPurchase = db.getPurchases().find(p => p.id === lastId);
+        }
       }
-      const nextMovements = Array.from(movMap.values()).sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-      );
-      db.saveMovements(nextMovements);
-      reconciledMovements = true;
-    }
 
-    return { reconciledProducts, reconciledPurchase, reconciledMovements };
+      if (deletedPurchaseIds.size > 0) {
+        const remaining = db.getPurchases().filter(p => !deletedPurchaseIds.has(p.id));
+        db.savePurchases(remaining);
+      }
+
+      let reconciledMovements = false;
+      if (syncedMovements.length > 0) {
+        const existingMovements = [...db.getMovements()];
+        const movMap = new Map(existingMovements.map(m => [m.id, m]));
+        for (const raw of syncedMovements) {
+          if (!raw?.id) continue;
+          movMap.set(raw.id, {
+            id: raw.id,
+            shopId: raw.shopId ?? raw.shop_id ?? '',
+            shopName: raw.shopName ?? raw.shop_name ?? '',
+            storeId: (raw.storeId ?? raw.store_id) || undefined,
+            productId: raw.productId ?? raw.product_id ?? '',
+            productName: raw.productName ?? raw.product_name ?? '',
+            previousQty: Number(raw.previousQty ?? raw.previous_qty ?? 0),
+            changeQty: Number(raw.changeQty ?? raw.change_qty ?? 0),
+            newQty: Number(raw.newQty ?? raw.new_qty ?? 0),
+            type: raw.type,
+            reason: raw.reason ?? '',
+            costValue:
+              raw.costValue !== undefined && raw.costValue !== null
+                ? Number(raw.costValue)
+                : raw.cost_value !== undefined && raw.cost_value !== null
+                  ? Number(raw.cost_value)
+                  : undefined,
+            referenceId: raw.referenceId ?? raw.reference_id ?? undefined,
+            userId: raw.userId ?? raw.user_id ?? '',
+            userName: raw.userName ?? raw.user_name ?? '',
+            createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
+          });
+        }
+        const nextMovements = Array.from(movMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        db.saveMovements(nextMovements);
+        reconciledMovements = true;
+      }
+
+      return { reconciledProducts, reconciledPurchase, reconciledMovements };
+    });
   }
 
   /**
@@ -488,10 +490,12 @@ export class SyncService {
   public static applyCloudData(cloudData: any, isFullPull: boolean = true): void {
     if (!cloudData) return;
 
-    // Apply shops
-    if (Array.isArray(cloudData.shops)) {
-      this.applyCloudShops(cloudData.shops, { reconcileDeleted: isFullPull });
-    }
+    db.beginBatch();
+    try {
+      // Apply shops
+      if (Array.isArray(cloudData.shops)) {
+        this.applyCloudShops(cloudData.shops, { reconcileDeleted: isFullPull });
+      }
 
     // Apply stores (warehouses)
     if (Array.isArray(cloudData.stores)) {
@@ -1240,9 +1244,12 @@ export class SyncService {
       db.saveProductAuditLogs(mergedAuditList);
     }
 
-    // Reconstruct per-store stock breakdown from movements/purchases when missing after cloud pull
-    this.reconcileStoreStocksFromMovements();
-    db.setCloudLoaded(true);
+      // Reconstruct per-store stock breakdown from movements/purchases when missing after cloud pull
+      this.reconcileStoreStocksFromMovements();
+      db.setCloudLoaded(true);
+    } finally {
+      db.endBatch();
+    }
   }
 
   public static reconcileStoreStocksFromMovements(): void {

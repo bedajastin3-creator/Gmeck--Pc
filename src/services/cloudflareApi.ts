@@ -55,7 +55,7 @@ export class CloudflareApi {
   }
 
   public static readonly OFFLINE_ERROR_MESSAGE =
-    'You are offline. Wait for internet connection.';
+    'No internet connection. Please check your network and try again.';
 
   private static connectionListeners = new Set<(online: boolean) => void>();
 
@@ -82,6 +82,7 @@ export class CloudflareApi {
     return (
       err?.name === 'TypeError' ||
       msg.includes('offline') ||
+      msg.includes('no internet') ||
       msg.includes('failed to fetch') ||
       msg.includes('networkerror') ||
       msg.includes('network error') ||
@@ -92,8 +93,11 @@ export class CloudflareApi {
   }
 
   public static formatError(err: any, fallback: string = 'Request failed'): string {
-    if (this.isNetworkError(err)) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return this.OFFLINE_ERROR_MESSAGE;
+    }
+    if (this.isNetworkError(err)) {
+      return 'Connection hiccup reaching server. Please try again.';
     }
     return err?.message || fallback;
   }
@@ -126,19 +130,18 @@ export class CloudflareApi {
   }
 
   private static handleTransportFailure(isTimeoutOrAbort: boolean = false): void {
-    this.clearOnlineVerification();
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.clearOnlineVerification();
       this.notifyConnection(false);
       return;
     }
-    if (!isTimeoutOrAbort) {
-      // Verify immediately against /api/health before locking UI on a transient socket hiccup
-      void this.checkConnection(1200, {
-        bypassNavigatorCheck: true,
-        silentFail: false,
-        forceFresh: true,
-      });
-    }
+    // Browser reports online: do not flip UI offline on a transient timeout or socket hiccup.
+    // Silently refresh health status in the background.
+    void this.checkConnection(isTimeoutOrAbort ? 5000 : 4000, {
+      bypassNavigatorCheck: true,
+      silentFail: true,
+      forceFresh: true,
+    });
   }
 
   // ==========================================
@@ -147,7 +150,7 @@ export class CloudflareApi {
   private static async request<T = any>(
     endpoint: string,
     options: RequestInit = {},
-    timeoutMs: number = 15000
+    timeoutMs: number = 20000
   ): Promise<T> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -172,8 +175,15 @@ export class CloudflareApi {
         signal: options.signal || controller?.signal,
       });
     } catch (err: any) {
-      this.handleTransportFailure(err?.name === 'AbortError');
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      const isTimeoutOrAbort = err?.name === 'AbortError';
+      this.handleTransportFailure(isTimeoutOrAbort);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      }
+      if (isTimeoutOrAbort) {
+        throw new Error('Server request took too long to respond. Please try again.');
+      }
+      throw new Error('Temporary connection issue reaching server. Please try again.');
     } finally {
       if (timer !== undefined) {
         window.clearTimeout(timer);
@@ -195,14 +205,14 @@ export class CloudflareApi {
   // HEALTH CHECK
   // ==========================================
   public static async checkConnection(
-    timeoutMs: number = 1500,
+    timeoutMs: number = 4000,
     options?: { bypassNavigatorCheck?: boolean; silentFail?: boolean; forceFresh?: boolean }
   ): Promise<boolean> {
-    const bypassNav = options?.bypassNavigatorCheck ?? true;
-    const silentFail = options?.silentFail ?? false;
+    const bypassNav = options?.bypassNavigatorCheck ?? false;
+    const silentFail = options?.silentFail ?? true;
     const forceFresh = options?.forceFresh ?? false;
 
-    if (!bypassNav && !this.isOnline()) {
+    if (!bypassNav && typeof navigator !== 'undefined' && navigator.onLine === false) {
       if (!silentFail) {
         this.notifyConnection(false);
       }
@@ -230,19 +240,25 @@ export class CloudflareApi {
         if (ok) {
           this.markOnlineVerified();
           this.notifyConnection(true);
-        } else if (seq === this.healthProbeSeq) {
+        } else if (
+          seq === this.healthProbeSeq &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false &&
+          !silentFail
+        ) {
           this.clearOnlineVerification();
-          if (!silentFail) {
-            this.notifyConnection(false);
-          }
+          this.notifyConnection(false);
         }
         return ok;
       } catch {
-        if (seq === this.healthProbeSeq) {
+        if (
+          seq === this.healthProbeSeq &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false &&
+          !silentFail
+        ) {
           this.clearOnlineVerification();
-          if (!silentFail) {
-            this.notifyConnection(false);
-          }
+          this.notifyConnection(false);
         }
         return false;
       } finally {
@@ -306,7 +322,10 @@ export class CloudflareApi {
       });
     } catch {
       this.handleTransportFailure(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      }
+      throw new Error('Could not reach cloud server. Please try again.');
     }
 
     this.markOnlineVerified();
@@ -332,7 +351,7 @@ export class CloudflareApi {
     if (since) params.append('since', since);
     if (shopId && shopId !== 'ALL') params.append('shopId', shopId);
     const qs = params.toString();
-    return this.request(qs ? `/sync/pull?${qs}` : '/sync/pull');
+    return this.request(qs ? `/sync/pull?${qs}` : '/sync/pull', {}, 35000);
   }
 
   // ==========================================
@@ -728,7 +747,10 @@ export class CloudflareApi {
       });
     } catch {
       this.handleTransportFailure(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      }
+      throw new Error('Image upload connection interrupted. Please try again.');
     }
 
     this.markOnlineVerified();
@@ -828,7 +850,10 @@ export class CloudflareApi {
       });
     } catch {
       this.handleTransportFailure(false);
-      throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error(this.OFFLINE_ERROR_MESSAGE);
+      }
+      throw new Error('Backup upload connection interrupted. Please try again.');
     }
 
     this.markOnlineVerified();

@@ -13,8 +13,6 @@ import {
   Shield,
   CreditCard,
   RefreshCw,
-  WifiOff,
-  Lock,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ReportService } from '../../services/reportService';
@@ -37,7 +35,6 @@ export const AdminDashboard: React.FC = () => {
     selectedShopId,
     currentShop,
     pullLatestNow,
-    isOnline,
     isCloudLoaded,
     cachedHome,
     retryConnection,
@@ -47,7 +44,7 @@ export const AdminDashboard: React.FC = () => {
   const [todayKey, setTodayKey] = useState<string>(() => toLocalYMD(new Date()));
   const [isRefreshingLive, setIsRefreshingLive] = useState(false);
 
-  const isOfflineMode = !isOnline || !isCloudLoaded;
+  const usingCachedHome = !isCloudLoaded;
 
   // Pull live data immediately on Home mount and every 30s while visible
   useEffect(() => {
@@ -95,7 +92,7 @@ export const AdminDashboard: React.FC = () => {
   const canAccessDashboard = Boolean(currentUser && hasAdminAccess(currentUser));
 
   const liveSummary = useMemo(() => {
-    if (!canAccessDashboard || !currentUser || isOfflineMode) {
+    if (!canAccessDashboard || !currentUser || usingCachedHome) {
       return null;
     }
     return ReportService.getFinancialSummary(
@@ -103,14 +100,14 @@ export const AdminDashboard: React.FC = () => {
       { shopId: selectedShopId },
       currentUser
     );
-  }, [canAccessDashboard, dateRange, selectedShopId, currentUser, dbState, isOfflineMode]);
+  }, [canAccessDashboard, dateRange, selectedShopId, currentUser, dbState, usingCachedHome]);
 
   const cachedShopEntry = useMemo(() => {
     if (!cachedHome?.adminByShop) return null;
     return cachedHome.adminByShop[selectedShopId] || cachedHome.adminByShop['ALL'] || null;
   }, [cachedHome, selectedShopId]);
 
-  const summary = isOfflineMode
+  const summary = usingCachedHome
     ? cachedShopEntry?.periods?.[timeFilter] || null
     : liveSummary;
 
@@ -127,8 +124,8 @@ export const AdminDashboard: React.FC = () => {
       if (!ok) {
         addToast({
           type: 'warning',
-          title: 'Still Offline',
-          description: 'Wait for internet connection to refresh live cloud data.',
+          title: 'Refresh Delayed',
+          description: 'Could not reach server right now. Please try again.',
         });
       }
     } finally {
@@ -137,7 +134,7 @@ export const AdminDashboard: React.FC = () => {
   };
 
   // Inventory stats filtered by shop if specific shop is selected
-  const lowStockCount = isOfflineMode
+  const lowStockCount = usingCachedHome
     ? cachedShopEntry?.lowStockCount || 0
     : (dbState.products || []).filter(
         p =>
@@ -167,17 +164,9 @@ export const AdminDashboard: React.FC = () => {
             <span className="px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 text-[10px] font-bold border border-blue-500/30">
               {shopScopeLabel}
             </span>
-            {isOfflineMode && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-bold border border-amber-500/35">
-                <WifiOff className="w-3 h-3" />
-                Cached Home (Offline)
-              </span>
-            )}
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            {isOfflineMode && cachedHome?.cachedAt
-              ? `Offline snapshot cached ${formatDateTime(cachedHome.cachedAt)} • Reconnect to open other pages`
-              : selectedShopId === 'ALL'
+            {selectedShopId === 'ALL'
               ? 'Consolidated company-wide financial performance across all business units'
               : `Real-time analytics and financial metrics for ${currentShop?.name || 'selected shop'}`}
           </p>
@@ -193,7 +182,7 @@ export const AdminDashboard: React.FC = () => {
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-emerald-300 transition disabled:opacity-60"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingLive ? 'animate-spin' : ''}`} />
-            <span>{isRefreshingLive ? 'Syncing...' : isOfflineMode ? 'Retry Online' : 'Refresh'}</span>
+            <span>{isRefreshingLive ? 'Syncing...' : 'Refresh'}</span>
           </button>
 
           <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800 text-xs font-semibold">
@@ -298,13 +287,8 @@ export const AdminDashboard: React.FC = () => {
           </div>
           <button
             onClick={() => setActiveTab('inventory')}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition shrink-0 inline-flex items-center gap-1.5 ${
-              isOfflineMode
-                ? 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed opacity-70'
-                : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-            }`}
+            className="px-3.5 py-1.5 rounded-lg text-xs font-bold transition shrink-0 inline-flex items-center gap-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950"
           >
-            {isOfflineMode && <Lock className="w-3 h-3" />}
             <span>Manage Inventory</span>
           </button>
         </div>
@@ -366,13 +350,8 @@ export const AdminDashboard: React.FC = () => {
             </div>
             <button
               onClick={() => setActiveTab('sellers')}
-              className={`text-xs font-semibold transition inline-flex items-center gap-1 ${
-                isOfflineMode
-                  ? 'text-slate-500 cursor-not-allowed'
-                  : 'text-blue-400 hover:text-blue-300'
-              }`}
+              className="text-xs font-semibold transition inline-flex items-center gap-1 text-blue-400 hover:text-blue-300"
             >
-              {isOfflineMode && <Lock className="w-3 h-3" />}
               <span>Manage Sellers</span>
             </button>
           </div>
@@ -419,20 +398,13 @@ export const AdminDashboard: React.FC = () => {
           <div>
             <h3 className="text-sm font-bold text-white">Recent Transactions</h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              {isOfflineMode
-                ? 'Cached Home snapshot (offline)'
-                : 'Live store transactions from cloud database'}
+              Live store transactions from cloud database
             </p>
           </div>
           <button
             onClick={() => setActiveTab('sales')}
-            className={`text-xs font-semibold flex items-center gap-1 transition ${
-              isOfflineMode
-                ? 'text-slate-500 cursor-not-allowed'
-                : 'text-blue-400 hover:text-blue-300'
-            }`}
+            className="text-xs font-semibold flex items-center gap-1 transition text-blue-400 hover:text-blue-300"
           >
-            {isOfflineMode && <Lock className="w-3 h-3" />}
             <span>View All Sales</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>

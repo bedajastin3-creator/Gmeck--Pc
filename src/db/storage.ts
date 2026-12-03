@@ -57,6 +57,8 @@ class MemoryDatabase {
   private memoryCache: DatabaseState | null = null;
   private cloudLoaded = false;
   private preMigrationSnapshot: any = null;
+  private batchDepth = 0;
+  private pendingNotify = false;
 
   constructor() {
     this.cleanupLegacyStorage();
@@ -138,7 +140,34 @@ class MemoryDatabase {
     };
   }
 
+  public beginBatch(): void {
+    this.batchDepth += 1;
+  }
+
+  public endBatch(): void {
+    if (this.batchDepth > 0) {
+      this.batchDepth -= 1;
+    }
+    if (this.batchDepth === 0 && this.pendingNotify) {
+      this.pendingNotify = false;
+      this.notify();
+    }
+  }
+
+  public runBatch<T>(fn: () => T): T {
+    this.beginBatch();
+    try {
+      return fn();
+    } finally {
+      this.endBatch();
+    }
+  }
+
   private notify(): void {
+    if (this.batchDepth > 0) {
+      this.pendingNotify = true;
+      return;
+    }
     this.listeners.forEach(fn => {
       try {
         fn();

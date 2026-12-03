@@ -3,7 +3,6 @@ import {
   WifiOff,
   RefreshCw,
   CheckCircle2,
-  AlertCircle,
   LogOut,
   Shield,
   Clock,
@@ -15,12 +14,10 @@ import {
   AlertTriangle,
   Package,
   DollarSign,
-  FileText,
   ShoppingCart,
-  Lock,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { formatDate, formatDateTime } from '../../utils/formatters';
+import { formatDate } from '../../utils/formatters';
 import { NotificationService } from '../../services/notificationService';
 import { hasAdminAccess } from '../../utils/permissions';
 
@@ -40,9 +37,7 @@ export const Header: React.FC = () => {
     availableShops,
     activeTab,
     setActiveTab,
-    ensureOnlineAndRun,
   } = useApp();
-  const offlineLocked = !isOnline || !isCloudLoaded;
   const settings = !isCloudLoaded && cachedHome?.settings ? cachedHome.settings : dbState.settings;
 
   const [isNotifDropdownOpen, setIsNotifDropdownOpen] = useState(false);
@@ -148,7 +143,7 @@ export const Header: React.FC = () => {
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              @{currentUser?.username} • {isOnline ? 'Online Cloud Mode Active' : 'Offline — Wait for Internet'}
+              @{currentUser?.username} • {isOnline ? 'Online Cloud Mode Active' : 'Reconnecting...'}
             </p>
           </div>
         </div>
@@ -212,24 +207,14 @@ export const Header: React.FC = () => {
             id="header-pos-shortcut-btn"
             type="button"
             onClick={() => setActiveTab('new_sale')}
-            title={
-              offlineLocked
-                ? 'Internet connection required to open POS'
-                : 'Open Add Sale (POS)'
-            }
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold tracking-wide transition-all border ${
-              offlineLocked
-                ? 'bg-slate-800/70 text-slate-400 border-slate-700 opacity-65 cursor-not-allowed'
-                : activeTab === 'new_sale'
-                ? 'bg-blue-500 text-white border-blue-300 shadow-lg shadow-blue-600/35 ring-2 ring-blue-400/40 cursor-pointer'
-                : 'bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 text-white border-blue-400/40 shadow-md shadow-blue-950/50 hover:shadow-blue-600/30 active:scale-[0.98] cursor-pointer'
+            title="Open Add Sale (POS)"
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold tracking-wide transition-all border cursor-pointer ${
+              activeTab === 'new_sale'
+                ? 'bg-blue-500 text-white border-blue-300 shadow-lg shadow-blue-600/35 ring-2 ring-blue-400/40'
+                : 'bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 text-white border-blue-400/40 shadow-md shadow-blue-950/50 hover:shadow-blue-600/30 active:scale-[0.98]'
             }`}
           >
-            {offlineLocked ? (
-              <Lock className="w-3.5 h-3.5 shrink-0 text-slate-400" />
-            ) : (
-              <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
-            )}
+            <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
             <span>POS</span>
           </button>
 
@@ -238,31 +223,16 @@ export const Header: React.FC = () => {
           <div className="relative" ref={notifDropdownRef}>
             <button
               id="header-notification-bell"
-              onClick={() => {
-                if (offlineLocked) {
-                  ensureOnlineAndRun(
-                    () => setIsNotifDropdownOpen(prev => !prev),
-                    'You are offline. Connect to the internet to open notifications.'
-                  );
-                  return;
-                }
-                setIsNotifDropdownOpen(!isNotifDropdownOpen);
-              }}
-              title={
-                offlineLocked
-                  ? 'Internet connection required for notifications'
-                  : 'Kituo cha Taarifa na Vikumbusho'
-              }
+              onClick={() => setIsNotifDropdownOpen(!isNotifDropdownOpen)}
+              title="Kituo cha Taarifa na Vikumbusho"
               className={`p-2 rounded-md transition relative flex items-center justify-center border ${
-                offlineLocked
-                  ? 'bg-slate-800/60 text-slate-500 border-slate-800 opacity-60 cursor-not-allowed'
-                  : unreadCount > 0
+                unreadCount > 0
                   ? 'bg-slate-800 text-amber-400 border-amber-500/40 hover:bg-slate-750'
                   : 'bg-slate-800/90 text-slate-300 border-slate-700 hover:bg-slate-800'
               }`}
             >
               <Bell className="w-4 h-4" />
-              {!offlineLocked && unreadCount > 0 && (
+              {unreadCount > 0 && (
                 <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white font-mono text-[10px] font-bold flex items-center justify-center border-2 border-slate-900 animate-pulse">
                   {unreadCount > 9 ? '9+' : unreadCount}
                 </span>
@@ -270,7 +240,7 @@ export const Header: React.FC = () => {
             </button>
 
             {/* Notification Popover Dropdown */}
-            {!offlineLocked && isNotifDropdownOpen && (
+            {isNotifDropdownOpen && (
               <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-100">
                 <div className="p-3 bg-slate-850 border-b border-slate-800 flex items-center justify-between">
                   <div className="flex items-center gap-2">
