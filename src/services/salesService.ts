@@ -22,7 +22,7 @@ export interface CartItemInput {
 
 /** Returns the accounting date used for reporting (saleDate, or createdAt fallback). */
 const getSaleAccountingDate = (sale: Sale): string => {
-  const sd = (sale as any).saleDate as string | undefined;
+  const sd = sale.saleDate;
   if (sd && /^\d{4}-\d{2}-\d{2}$/.test(sd)) return sd;
   if (sale.createdAt) {
     return sale.createdAt.slice(0, 10);
@@ -155,7 +155,7 @@ export class SalesService {
     const now = new Date();
     const localTodayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
-    // 🔑 CHANGED: Determine accounting date (saleDate) and audit timestamp (createdAt) separately.
+    // Determine accounting date (saleDate) and audit timestamp (createdAt) separately.
     const canBackdateSale =
       isPlatformAdmin(currentUser) || canAccessShopAsAdmin(currentUser, params.shopId);
 
@@ -170,12 +170,9 @@ export class SalesService {
     }
 
     // Audit timestamp — ALWAYS "now". Not the backdated value.
-    // This keeps reporting honest and matches the mobile app (which writes createdAt now,
-    // and stores saleDate separately for accounting).
     const nowTimestamp = now.toISOString();
 
-    // Movement timestamps: keep them at "now" for inventory audit purposes,
-    // but use the accounting date on the sale record for reporting.
+    // Movement timestamps: keep them at "now" for inventory audit purposes.
     const txTimestamp = nowTimestamp;
 
     const saleId = generateUUID();
@@ -207,10 +204,10 @@ export class SalesService {
       status: 'COMPLETED',
       notes: params.notes?.trim(),
       createdAt: nowTimestamp,
-      // 🔑 CHANGED: persist the accounting date so the reporting layer can filter on it
+      // persist the accounting date so the reporting layer can filter on it
       saleDate: accountingSaleDate,
       items: saleItems,
-    } as Sale;
+    };
 
     const runningStock = new Map<string, number>();
     products.forEach(p => {
@@ -427,18 +424,31 @@ export class SalesService {
     newItems: CartItemInput[],
     reason: string,
     currentUser: User,
-    newSaleDate?: string // 🔑 CHANGED
+    newSaleDate?: string
   ): Promise<{ success: boolean; error?: string; requiresApproval?: boolean }> {
     const sales = db.getSales();
     const sale = sales.find(s => s.id === saleId);
 
     if (!sale) return { success: false, error: 'Sale not found.' };
     if (sale.status === 'VOIDED') return { success: false, error: 'Cannot edit a voided sale.' };
-    if (!newItems || newItems.length === 0) {
-      return { success: false, error: 'Please provide at least one item.' };
+
+    // 🚨 FIX: If items are missing from the UI but we have a date change, fall back to the original items.
+    // This prevents "Please provide at least one item" when only editing the date.
+    let effectiveItems = newItems;
+    if (!effectiveItems || effectiveItems.length === 0) {
+      if (newSaleDate) {
+        effectiveItems = sale.items.map(item => ({
+          productId: item.productId,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          discount: item.discount || 0,
+        }));
+      } else {
+        return { success: false, error: 'Please provide at least one item.' };
+      }
     }
 
-    // 🔑 CHANGED: Validate newSaleDate
+    // Validate newSaleDate
     const currentSaleDate = getSaleAccountingDate(sale);
     let effectiveSaleDate = currentSaleDate;
     if (newSaleDate !== undefined && newSaleDate !== null && newSaleDate !== '') {
@@ -463,7 +473,7 @@ export class SalesService {
         Number(((oldQtyByProd.get(oi.productId) || 0) + Number(oi.quantity || 0)).toFixed(4))
       );
     }
-    for (const ni of newItems) {
+    for (const ni of effectiveItems) {
       if (!Number.isFinite(ni.quantity) || ni.quantity <= 0) {
         return { success: false, error: 'All edited sale items must have quantity greater than 0.' };
       }
@@ -494,7 +504,7 @@ export class SalesService {
     let newSubtotal = 0;
     let newCostOfGoods = 0;
 
-    const newSaleItems: SaleItem[] = newItems.map(itemInput => {
+    const newSaleItems: SaleItem[] = effectiveItems.map(itemInput => {
       const product = products.find(p => p.id === itemInput.productId)!;
       const itemTotal = itemInput.quantity * itemInput.unitPrice - (itemInput.discount || 0);
       newSubtotal += itemTotal;
@@ -548,7 +558,7 @@ export class SalesService {
           grossProfit: newGrossProfit,
           amountReceived: newTotal,
           change: 0,
-          saleDate: effectiveSaleDate, // 🔑 CHANGED
+          saleDate: effectiveSaleDate,
         },
         currentUser,
         reason
@@ -581,10 +591,9 @@ export class SalesService {
       reason,
       status: 'PENDING',
       createdAt: new Date().toISOString(),
-      // 🔑 CHANGED: Carry the date change through the request
       originalSaleDate: currentSaleDate,
       newSaleDate: effectiveSaleDate,
-    } as SaleEditRequest;
+    };
 
     const commit = await SyncService.commitOperation({
       operation: 'CREATE_SALE_EDIT_REQUEST',
@@ -617,7 +626,7 @@ export class SalesService {
       grossProfit: number;
       amountReceived: number;
       change: number;
-      saleDate?: string; // 🔑 CHANGED
+      saleDate?: string;
     },
     currentUser: User,
     reason?: string
@@ -678,9 +687,8 @@ export class SalesService {
 
     const updatedSales = [...sales];
     const saleIndex = updatedSales.findIndex(s => s.id === sale.id);
-    let updatedSale:
-      | (Sale & { editedByUserId?: string; editedByName?: string })
-      | null = null;
+    let updatedSale: (Sale & { editedByUserId?: string; editedByName?: string }) | null = null;
+    
     if (saleIndex !== -1) {
       const editNote = `\n[Edited by ${currentUser.name} at ${nowIso}${reason ? ` - Reason: ${reason}` : ''}${
         newValues.saleDate && newValues.saleDate !== getSaleAccountingDate(sale)
@@ -697,11 +705,10 @@ export class SalesService {
         amountReceived: newValues.amountReceived,
         change: newValues.change,
         notes: (sale.notes || '') + editNote,
-        // 🔑 CHANGED: apply the new accounting date if provided
         saleDate: newValues.saleDate ?? getSaleAccountingDate(sale),
         editedByUserId: currentUser.id,
         editedByName: currentUser.name,
-      } as Sale & { editedByUserId?: string; editedByName?: string };
+      };
       updatedSales[saleIndex] = updatedSale;
     }
 
@@ -718,7 +725,7 @@ export class SalesService {
       grossProfit: number;
       amountReceived: number;
       change: number;
-      saleDate?: string; // 🔑 CHANGED
+      saleDate?: string;
     },
     currentUser: User,
     reason?: string
@@ -822,8 +829,7 @@ export class SalesService {
       const sale = db.getSales().find(s => s.id === request.saleId);
       if (!sale) return { success: false, error: 'Sale not found.' };
 
-      // 🔑 CHANGED: carry newSaleDate from the request into the applied edit
-      const requestNewSaleDate = (request as any).newSaleDate as string | undefined;
+      const requestNewSaleDate = request.newSaleDate;
       saleEditMutation = this.buildSaleEditMutation(
         sale,
         {
@@ -905,11 +911,6 @@ export class SalesService {
 
   /**
    * Query sales.
-   *
-   * 🔑 CHANGED: Date filtering now uses the ACCOUNTING date
-   * (sale.saleDate ?? sale.createdAt.slice(0, 10)) instead of createdAt.
-   * This makes backdated sales count in their correct reporting period,
-   * matching the mobile app behaviour and AdminSales expectations.
    */
   public static getSales(
     options: {
@@ -988,7 +989,6 @@ export class SalesService {
       });
     }
 
-    // 🔑 CHANGED: Filter by accounting date, NOT createdAt
     if (options.startDate) {
       const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(options.startDate.trim());
       const startYMD = m ? options.startDate.trim() : null;
