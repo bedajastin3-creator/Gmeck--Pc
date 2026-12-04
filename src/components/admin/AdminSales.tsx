@@ -67,7 +67,7 @@ const getLocalTodayYMD = (): string => {
 
 /** Returns the accounting date a sale belongs to. Falls back to createdAt if saleDate is missing. */
 const getSaleAccountingDate = (sale: Sale): string => {
-  const sd = (sale as any).saleDate as string | undefined;
+  const sd = sale.saleDate;
   if (sd && /^\d{4}-\d{2}-\d{2}$/.test(sd)) return sd;
   if (sale.createdAt) {
     const d = new Date(sale.createdAt);
@@ -134,7 +134,6 @@ export const AdminSales: React.FC = () => {
   const [startDate, setStartDate] = useState<string>(() => initialTodayRange.start);
   const [endDate, setEndDate] = useState<string>(() => initialTodayRange.end);
   const [isPrinting, setIsPrinting] = useState(false);
-  const [isDirectPrinting, setIsDirectPrinting] = useState(false);
   const [isDownloadingSoldProductsPdf, setIsDownloadingSoldProductsPdf] = useState(false);
   const [isPrintingSoldProductsPdf, setIsPrintingSoldProductsPdf] = useState(false);
   const [isPrintingEdits, setIsPrintingEdits] = useState(false);
@@ -516,8 +515,10 @@ export const AdminSales: React.FC = () => {
 
   const openEditSale = (sale: Sale) => {
     setEditingSale(sale);
+    // Safely fallback to empty array to prevent crashing if sync missed items
+    const items = sale.items || [];
     setEditItems(
-      sale.items.map(item => ({
+      items.map(item => ({
         productId: item.productId,
         quantity: item.quantity,
         unitPrice: item.unitPrice,
@@ -1143,8 +1144,8 @@ export const AdminSales: React.FC = () => {
                   const isApproved = req.status === 'APPROVED';
                   const originalDate = sale ? getSaleAccountingDate(sale) : '';
                   const dateChange =
-                    (req as any).newSaleDate && (req as any).newSaleDate !== (req as any).originalSaleDate
-                      ? { from: (req as any).originalSaleDate, to: (req as any).newSaleDate }
+                    req.newSaleDate && req.newSaleDate !== req.originalSaleDate
+                      ? { from: req.originalSaleDate, to: req.newSaleDate }
                       : null;
 
                   return (
@@ -1249,8 +1250,8 @@ export const AdminSales: React.FC = () => {
                       const isApproved = req.status === 'APPROVED';
                       const originalDate = sale ? getSaleAccountingDate(sale) : '';
                       const dateChange =
-                        (req as any).newSaleDate && (req as any).newSaleDate !== (req as any).originalSaleDate
-                          ? { from: (req as any).originalSaleDate, to: (req as any).newSaleDate }
+                        req.newSaleDate && req.newSaleDate !== req.originalSaleDate
+                          ? { from: req.originalSaleDate, to: req.newSaleDate }
                           : null;
 
                       return (
@@ -1513,12 +1514,12 @@ export const AdminSales: React.FC = () => {
                     <strong>Original:</strong> {formatCurrency(request.originalValues.total, settings.currencySymbol)} →{' '}
                     <strong>New:</strong> {formatCurrency(request.newValues.total, settings.currencySymbol)}
                   </div>
-                  {(request as any).newSaleDate && (request as any).originalSaleDate && (request as any).newSaleDate !== (request as any).originalSaleDate && (
+                  {request.newSaleDate && request.originalSaleDate && request.newSaleDate !== request.originalSaleDate && (
                     <div className="text-[11px] text-amber-300 flex items-center gap-1">
                       <Calendar className="w-3 h-3" />
-                      Date: <span className="line-through text-rose-300">{formatYMDHuman((request as any).originalSaleDate)}</span>
+                      Date: <span className="line-through text-rose-300">{formatYMDHuman(request.originalSaleDate)}</span>
                       <span>→</span>
-                      <strong>{formatYMDHuman((request as any).newSaleDate)}</strong>
+                      <strong>{formatYMDHuman(request.newSaleDate)}</strong>
                     </div>
                   )}
 
@@ -1735,7 +1736,7 @@ export const AdminSales: React.FC = () => {
                   {visibleSales.map(sale => {
                     const isVoided = sale.status === 'VOIDED';
                     const saleDate = getSaleAccountingDate(sale);
-                    const isBackdated = saleDate !== sale.createdAt.slice(0, 10);
+                    const isBackdated = saleDate !== (sale.createdAt ? sale.createdAt.slice(0, 10) : '');
 
                     return (
                       <div key={sale.id} className={`p-3.5 space-y-2.5 ${isVoided ? 'opacity-65' : ''}`}>
@@ -1859,7 +1860,7 @@ export const AdminSales: React.FC = () => {
                       {visibleSales.map(sale => {
                         const isVoided = sale.status === 'VOIDED';
                         const saleDate = getSaleAccountingDate(sale);
-                        const isBackdated = saleDate !== sale.createdAt.slice(0, 10);
+                        const isBackdated = saleDate !== (sale.createdAt ? sale.createdAt.slice(0, 10) : '');
 
                         return (
                           <tr key={sale.id} className={`hover:bg-slate-850/60 transition ${isVoided ? 'opacity-65' : ''}`}>
@@ -2090,6 +2091,11 @@ export const AdminSales: React.FC = () => {
               </div>
 
               <div className="space-y-2.5 max-h-72 overflow-y-auto">
+                {editItems.length === 0 && (
+                  <div className="p-4 text-center text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs">
+                    No items found for this sale. Please refresh your data and try again.
+                  </div>
+                )}
                 {editItems.map((item, idx) => {
                   const product = products.find(p => p.id === item.productId);
                   return (
