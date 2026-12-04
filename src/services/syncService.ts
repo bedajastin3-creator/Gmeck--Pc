@@ -720,6 +720,14 @@ export class SyncService {
           status: cloudSale.status,
           notes: cloudSale.notes,
           createdAt: cloudSale.created_at,
+          // 🔑 Accounting date — used by reporting layer for period filtering.
+          // Falls back to createdAt's YMD for legacy rows so nothing regresses.
+          saleDate:
+            cloudSale.sale_date ??
+            cloudSale.saleDate ??
+            (typeof cloudSale.created_at === 'string'
+              ? cloudSale.created_at.slice(0, 10)
+              : undefined),
           items: saleItems,
         };
 
