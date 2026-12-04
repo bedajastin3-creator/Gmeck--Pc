@@ -259,13 +259,6 @@ export async function onRequestPost(context: any) {
     const rawImei = String(body.imei ?? '').trim().slice(0, 240);
     const imei = rawImei || Array.from(new Set(itemImeis)).join(', ').slice(0, 240) || null;
 
-    if (imageUrls.length === 0 && !imei) {
-      return jsonResponse(
-        { success: false, error: 'At least 1 product photo or IMEI number is required' },
-        400
-      );
-    }
-
     const rawId = typeof body.id === 'string' ? body.id.trim() : '';
     const id = rawId && rawId.length <= 120 ? rawId : crypto.randomUUID();
     const now = new Date().toISOString();
