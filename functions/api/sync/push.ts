@@ -1562,26 +1562,30 @@ async function updateSale(db: any, sale: any) {
 
   await db
     .prepare(
-      `
-    UPDATE sales SET
-      subtotal = ?, discount = ?, total = ?, cost_of_goods = ?, gross_profit = ?,
-      amount_received = ?, change = ?, notes = ?, updated_at = ?
-    WHERE id = ?
-  `
-    )
-    .bind(
-      sale.subtotal || 0,
-      sale.discount || 0,
-      sale.total || 0,
-      sale.costOfGoods || 0,
-      sale.grossProfit || 0,
-      sale.amountReceived || 0,
-      sale.change || 0,
-      sale.notes || null,
-      now,
-      sale.id
-    )
-    .run();
+    `
+  UPDATE sales SET
+    subtotal = ?, discount = ?, total = ?, cost_of_goods = ?, gross_profit = ?,
+    amount_received = ?, change = ?, notes = ?,
+    sale_date = ?,                 -- 🔑 ADD THIS
+    updated_at = ?
+  WHERE id = ?
+`)
+.bind(
+  sale.subtotal || 0,
+  sale.discount || 0,
+  sale.total || 0,
+  sale.costOfGoods || 0,
+  sale.grossProfit || 0,
+  sale.amountReceived || 0,
+  sale.change || 0,
+  sale.notes || null,
+  sale.saleDate || (sale.createdAt ? sale.createdAt.slice(0, 10) : null), // 🔑 ADD THIS (matches the ? above)
+  now,
+  sale.id
+);
+await stmt.run();
+    
+  
 
   for (const item of newItems) {
     await db
