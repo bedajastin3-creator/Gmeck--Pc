@@ -700,6 +700,13 @@ export class SyncService {
             referenceType: item.reference_type ?? undefined,
           }));
 
+        const existingSale = index !== -1 ? mergedSales[index] : undefined;
+        
+        // 🚨 FIX: Don't wipe existing items if the cloud pull didn't return any sale_items
+        const finalItems = (saleItems && saleItems.length > 0) 
+          ? saleItems 
+          : (existingSale?.items || []);
+
         const saleData = {
           id: cloudSale.id,
           receiptNumber: cloudSale.receipt_number,
@@ -728,7 +735,7 @@ export class SyncService {
             (typeof cloudSale.created_at === 'string'
               ? cloudSale.created_at.slice(0, 10)
               : undefined),
-          items: saleItems,
+          items: finalItems,
         };
 
         if (index === -1) {
@@ -1021,6 +1028,8 @@ export class SyncService {
           reviewNote: cloudRequest.review_note,
           createdAt: cloudRequest.created_at,
           reviewedAt: cloudRequest.reviewed_at,
+          originalSaleDate: cloudRequest.original_sale_date ?? undefined,
+          newSaleDate: cloudRequest.new_sale_date ?? undefined,
         };
 
         if (index === -1) {
