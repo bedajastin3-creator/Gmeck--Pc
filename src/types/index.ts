@@ -237,6 +237,12 @@ export interface Sale {
   voidedBy?: string;
   notes?: string;
   createdAt: string;
+
+  // 🔑 Accounting date (YYYY-MM-DD). Used for reporting period filters so
+  // backdated sales land in the correct period. Optional for backward
+  // compatibility; when missing, consumers fall back to createdAt.slice(0,10).
+  saleDate?: string;
+
   items: SaleItem[];
 }
 
@@ -273,6 +279,13 @@ export interface SaleEditRequest {
   reviewedByUserId?: string;
   reviewedByName?: string;
   reviewNote?: string;
+
+  // 🔑 Date-change audit for seller-initiated edits.
+  // Populated by SalesService.requestSaleEdit when a seller requests a date
+  // change. Not used by the admin direct-edit path (admins bypass approval).
+  originalSaleDate?: string;
+  newSaleDate?: string;
+
   createdAt: string;
   reviewedAt?: string;
 }
