@@ -54,6 +54,41 @@ type EditListPreset = 'ALL' | DatePreset;
 
 const SALES_PAGE_SIZE = 15;
 
+// ─────────────────────────────────────────────────────────────
+// Date helpers — used for accounting-date (saleDate) based filtering
+// ─────────────────────────────────────────────────────────────
+const getLocalTodayYMD = (): string => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+/** Returns the accounting date a sale belongs to. Falls back to createdAt if saleDate is missing. */
+const getSaleAccountingDate = (sale: Sale): string => {
+  const sd = (sale as any).saleDate as string | undefined;
+  if (sd && /^\d{4}-\d{2}-\d{2}$/.test(sd)) return sd;
+  if (sale.createdAt) {
+    const d = new Date(sale.createdAt);
+    if (!Number.isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+  }
+  return getLocalTodayYMD();
+};
+
+const formatYMDHuman = (ymd?: string): string => {
+  if (!ymd) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!m) return ymd;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return d.toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' });
+};
+
 export const AdminSales: React.FC = () => {
   const { currentUser, showReceipt, dbState, addToast } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
@@ -63,7 +98,6 @@ export const AdminSales: React.FC = () => {
   const [shopFilter, setShopFilter] = useState('ALL');
   const [datePreset, setDatePreset] = useState<DatePreset>('TODAY');
 
-  // ---------- Date helpers ----------
   const toYMD = (d: Date): string => {
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -80,41 +114,36 @@ export const AdminSales: React.FC = () => {
     if (preset === 'TODAY') {
       return { start: toYMD(today), end: toYMD(today) };
     }
-
     if (preset === 'WEEK') {
       const start = new Date(today);
-      start.setDate(start.getDate() - 6); // last 7 days rolling
+      start.setDate(start.getDate() - 6);
       return { start: toYMD(start), end: toYMD(today) };
     }
-
     if (preset === 'MONTH') {
       const start = new Date(today.getFullYear(), today.getMonth(), 1);
       return { start: toYMD(start), end: toYMD(today) };
     }
-
     if (preset === 'YEAR') {
       const start = new Date(today.getFullYear(), 0, 1);
       return { start: toYMD(start), end: toYMD(today) };
     }
-
-    return null; // CUSTOM
+    return null;
   };
 
   const initialTodayRange = computePresetRange('TODAY')!;
   const [startDate, setStartDate] = useState<string>(() => initialTodayRange.start);
   const [endDate, setEndDate] = useState<string>(() => initialTodayRange.end);
   const [isPrinting, setIsPrinting] = useState(false);
-  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [isDirectPrinting, setIsDirectPrinting] = useState(false);
   const [isDownloadingSoldProductsPdf, setIsDownloadingSoldProductsPdf] = useState(false);
   const [isPrintingSoldProductsPdf, setIsPrintingSoldProductsPdf] = useState(false);
-  const [isPrintingEditList, setIsPrintingEditList] = useState(false);
+  const [isPrintingEdits, setIsPrintingEdits] = useState(false);
   const [isDownloadingEditList, setIsDownloadingEditList] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Per-group pagination (default 15 per group, expand +15)
   const [groupVisibleCounts, setGroupVisibleCounts] = useState<Record<string, number>>({});
 
-  // Full-page Edit List (Approved & Rejected edits)
+  // Full-page Edit List
   const [showEditListPage, setShowEditListPage] = useState(false);
   const [editListSearch, setEditListSearch] = useState('');
   const [editListStatus, setEditListStatus] = useState<'ALL' | 'APPROVED' | 'REJECTED'>('ALL');
@@ -131,16 +160,15 @@ export const AdminSales: React.FC = () => {
   const [voidReason, setVoidReason] = useState('');
   const [isVoiding, setIsVoiding] = useState(false);
 
-  // Edit Dialog
+  // Edit Dialog — now includes editable sale date
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [editItems, setEditItems] = useState<CartItemInput[]>([]);
   const [editReason, setEditReason] = useState('');
+  const [editSaleDate, setEditSaleDate] = useState<string>('');
   const [isEditing, setIsEditing] = useState(false);
 
-  // Pending edit requests toggle
   const [showEditRequests, setShowEditRequests] = useState(false);
 
-  // Apply preset → compute start/end (except CUSTOM)
   useEffect(() => {
     if (datePreset === 'CUSTOM') return;
     const range = computePresetRange(datePreset);
@@ -151,7 +179,6 @@ export const AdminSales: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [datePreset]);
 
-  // Apply Edit List preset → compute start/end
   useEffect(() => {
     if (editListPreset === 'ALL') {
       setEditListStartDate('');
@@ -167,17 +194,14 @@ export const AdminSales: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editListPreset]);
 
-  // Reset per-group pagination when filters change
   useEffect(() => {
     setGroupVisibleCounts({});
   }, [searchQuery, searchCurrentPeriodOnly, sellerFilter, paymentFilter, shopFilter, datePreset, startDate, endDate]);
 
-  // Reset Edit List pagination when its filters change
   useEffect(() => {
     setEditListVisibleCount(SALES_PAGE_SIZE);
   }, [editListSearch, editListStatus, editListShopFilter, editListPreset, editListStartDate, editListEndDate]);
 
-  // Force pull on mount (always registered cleanly before early permission guard)
   useEffect(() => {
     if (!currentUser) return;
     const forcePull = async () => {
@@ -204,7 +228,6 @@ export const AdminSales: React.FC = () => {
     forcePull();
   }, [currentUser]);
 
-  // Permission check (after all hooks)
   if (!currentUser) return null;
   if (
     !hasAdminAccess(currentUser) &&
@@ -285,12 +308,17 @@ export const AdminSales: React.FC = () => {
       return tB - tA;
     });
 
-  // Always derive the active date range deterministically from the selected preset
   const activePresetRange = datePreset === 'CUSTOM' ? null : computePresetRange(datePreset);
   const effectiveStartDate = datePreset === 'CUSTOM' ? startDate : activePresetRange?.start || startDate;
   const effectiveEndDate = datePreset === 'CUSTOM' ? endDate : activePresetRange?.end || endDate;
   const isSearchingAllDates = searchQuery.trim().length > 0 && !searchCurrentPeriodOnly;
 
+  // ─────────────────────────────────────────────────────────────
+  // Fetch sales (no date filter at the service level) and then
+  // filter locally by ACCOUNTING DATE (sale.saleDate) so that
+  // backdated sales correctly land in their accounting period.
+  // This matches the mobile app behaviour.
+  // ─────────────────────────────────────────────────────────────
   const sales = SalesService.getSales(
     {
       search: searchQuery,
@@ -298,11 +326,24 @@ export const AdminSales: React.FC = () => {
       paymentMethod: paymentFilter === 'ALL' ? undefined : (paymentFilter as any),
       status: 'COMPLETED',
       shopId: shopFilter === 'ALL' ? undefined : shopFilter,
-      startDate: isSearchingAllDates ? undefined : effectiveStartDate || undefined,
-      endDate: isSearchingAllDates ? undefined : effectiveEndDate || undefined,
+      // Intentionally omit startDate/endDate — we filter by accounting date below.
     },
     currentUser
-  ).filter(s => s.status !== 'VOIDED');
+  )
+    .filter(s => s.status !== 'VOIDED')
+    .filter(s => {
+      if (isSearchingAllDates) return true;
+      const acctDate = getSaleAccountingDate(s);
+      if (effectiveStartDate && acctDate < effectiveStartDate) return false;
+      if (effectiveEndDate && acctDate > effectiveEndDate) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const da = getSaleAccountingDate(a);
+      const db_ = getSaleAccountingDate(b);
+      if (da !== db_) return db_.localeCompare(da);
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
 
   const totalVolume = sales.reduce(
     (sum, s) => (s.status === 'COMPLETED' ? sum + s.total : sum),
@@ -313,7 +354,6 @@ export const AdminSales: React.FC = () => {
     0
   );
 
-  // Organize sales by Shop (Platform Admin + All Shops) or by Seller (Shop Admin + All Sellers)
   const groupByMode: 'SHOP' | 'SELLER' | 'NONE' =
     platformAdmin && shopFilter === 'ALL'
       ? 'SHOP'
@@ -341,11 +381,8 @@ export const AdminSales: React.FC = () => {
         const shopObj = shops.find(s => s.id === sale.shopId);
         const label = shopObj?.name || sale.shopName || 'Unassigned Shop';
         const bucket = grouped.get(key);
-        if (bucket) {
-          bucket.items.push(sale);
-        } else {
-          grouped.set(key, { label, items: [sale] });
-        }
+        if (bucket) bucket.items.push(sale);
+        else grouped.set(key, { label, items: [sale] });
       }
 
       const shopOrderIndex = new Map<string, number>(shops.map((s, idx) => [s.id, idx]));
@@ -357,9 +394,7 @@ export const AdminSales: React.FC = () => {
           return a.label.localeCompare(b.label);
         })
         .map(([key, bucket]) => {
-          let rev = 0;
-          let prof = 0;
-          let completedCount = 0;
+          let rev = 0, prof = 0, completedCount = 0;
           for (const s of bucket.items) {
             if (s.status === 'COMPLETED') {
               rev += s.total;
@@ -386,11 +421,8 @@ export const AdminSales: React.FC = () => {
         const sellerObj = sellers.find(u => u.id === sale.sellerId);
         const label = sellerObj?.name || sale.sellerName || 'Unknown Seller';
         const bucket = grouped.get(key);
-        if (bucket) {
-          bucket.items.push(sale);
-        } else {
-          grouped.set(key, { label, items: [sale] });
-        }
+        if (bucket) bucket.items.push(sale);
+        else grouped.set(key, { label, items: [sale] });
       }
 
       const sellerOrderIndex = new Map<string, number>(sellers.map((u, idx) => [u.id, idx]));
@@ -402,9 +434,7 @@ export const AdminSales: React.FC = () => {
           return a.label.localeCompare(b.label);
         })
         .map(([key, bucket]) => {
-          let rev = 0;
-          let prof = 0;
-          let completedCount = 0;
+          let rev = 0, prof = 0, completedCount = 0;
           for (const s of bucket.items) {
             if (s.status === 'COMPLETED') {
               rev += s.total;
@@ -424,7 +454,6 @@ export const AdminSales: React.FC = () => {
         });
     }
 
-    // Single scope (specific shop picked by platform admin, or specific seller picked by shop admin)
     const label =
       shopFilter !== 'ALL'
         ? shops.find(s => s.id === shopFilter)?.name || 'Selected Shop'
@@ -496,18 +525,43 @@ export const AdminSales: React.FC = () => {
       }))
     );
     setEditReason('');
+    setEditSaleDate(getSaleAccountingDate(sale));
   };
 
   const handleSaveEdit = async () => {
     if (!editingSale || !currentUser) return;
 
+    // Validate date
+    if (!editSaleDate || !/^\d{4}-\d{2}-\d{2}$/.test(editSaleDate)) {
+      addToast({
+        type: 'warning',
+        title: 'Invalid Sale Date',
+        description: 'Please select a valid sale date.',
+      });
+      return;
+    }
+    if (editSaleDate > getLocalTodayYMD()) {
+      addToast({
+        type: 'warning',
+        title: 'Future Date Not Allowed',
+        description: 'Sale date cannot be in the future.',
+      });
+      return;
+    }
+
     setIsEditing(true);
-    const result = await SalesService.requestSaleEdit(
+    const originalDate = getSaleAccountingDate(editingSale);
+    const dateChanged = originalDate !== editSaleDate;
+
+    // SalesService.requestSaleEdit must accept newSaleDate and apply it on approval
+    const result = await (SalesService.requestSaleEdit as any)(
       editingSale.id,
       editItems,
       editReason || 'Admin correction',
-      currentUser
+      currentUser,
+      dateChanged ? editSaleDate : undefined
     );
+
     setIsEditing(false);
 
     if (result.success) {
@@ -515,12 +569,13 @@ export const AdminSales: React.FC = () => {
         type: 'success',
         title: result.requiresApproval ? 'Edit Request Sent' : 'Sale Edited Successfully',
         description: result.requiresApproval
-          ? 'Your edit request has been sent for admin approval.'
-          : `Receipt #${editingSale.receiptNumber} updated. Stock recalculated.`,
+          ? `Your edit request has been sent for admin approval${dateChanged ? ' (including date change)' : ''}.`
+          : `Receipt #${editingSale.receiptNumber} updated${dateChanged ? ` — date now ${formatYMDHuman(editSaleDate)}` : ''}. Stock recalculated.`,
       });
       setEditingSale(null);
       setEditItems([]);
       setEditReason('');
+      setEditSaleDate('');
     } else {
       addToast({
         type: 'error',
@@ -542,7 +597,7 @@ export const AdminSales: React.FC = () => {
         title: action === 'APPROVE' ? 'Edit Approved' : 'Edit Rejected',
         description:
           action === 'APPROVE'
-            ? 'Sale edit approved. Stock recalculated.'
+            ? 'Sale edit approved. Stock and date recalculated.'
             : 'Sale edit request rejected.',
       });
     } else {
@@ -574,46 +629,16 @@ export const AdminSales: React.FC = () => {
 
     switch (datePreset) {
       case 'TODAY':
-        return {
-          periodKey: 'day' as const,
-          shortLabel: 'Day',
-          periodTitle: 'Daily Sales Report',
-          periodLabel: 'Day (Today)',
-          dateRangeText,
-        };
+        return { periodKey: 'day' as const, shortLabel: 'Day', periodTitle: 'Daily Sales Report', periodLabel: 'Day (Today)', dateRangeText };
       case 'WEEK':
-        return {
-          periodKey: 'week' as const,
-          shortLabel: 'Week',
-          periodTitle: 'Weekly Sales Report',
-          periodLabel: 'Week (Last 7 Days)',
-          dateRangeText,
-        };
+        return { periodKey: 'week' as const, shortLabel: 'Week', periodTitle: 'Weekly Sales Report', periodLabel: 'Week (Last 7 Days)', dateRangeText };
       case 'MONTH':
-        return {
-          periodKey: 'month' as const,
-          shortLabel: 'Month',
-          periodTitle: 'Monthly Sales Report',
-          periodLabel: 'Month (This Month)',
-          dateRangeText,
-        };
+        return { periodKey: 'month' as const, shortLabel: 'Month', periodTitle: 'Monthly Sales Report', periodLabel: 'Month (This Month)', dateRangeText };
       case 'YEAR':
-        return {
-          periodKey: 'year' as const,
-          shortLabel: 'Year',
-          periodTitle: 'Yearly Sales Report',
-          periodLabel: 'Year (This Year)',
-          dateRangeText,
-        };
+        return { periodKey: 'year' as const, shortLabel: 'Year', periodTitle: 'Yearly Sales Report', periodLabel: 'Year (This Year)', dateRangeText };
       case 'CUSTOM':
       default:
-        return {
-          periodKey: 'custom' as const,
-          shortLabel: 'Custom',
-          periodTitle: 'Custom Period Sales Report',
-          periodLabel: 'Custom Range',
-          dateRangeText,
-        };
+        return { periodKey: 'custom' as const, shortLabel: 'Custom', periodTitle: 'Custom Period Sales Report', periodLabel: 'Custom Range', dateRangeText };
     }
   })();
 
@@ -647,8 +672,8 @@ export const AdminSales: React.FC = () => {
   });
 
   const handleDownloadPdf = async () => {
-    if (isDownloadingPdf) return;
-    setIsDownloadingPdf(true);
+    if (isDownloadingSoldProductsPdf) return;
+    setIsDownloadingSoldProductsPdf(true);
     try {
       const ok = await downloadSalesReportPdf(sales, settings, buildSalesPdfMeta());
       if (ok) {
@@ -658,14 +683,10 @@ export const AdminSales: React.FC = () => {
           description: `Saved ${sales.length} transaction(s) for ${isSearchingAllDates ? 'All Dates (Search)' : `${activePeriodMeta.periodLabel} (${activePeriodMeta.dateRangeText})`}.`,
         });
       } else {
-        addToast({
-          type: 'error',
-          title: 'PDF Export Failed',
-          description: 'Could not save sales PDF document on this device.',
-        });
+        addToast({ type: 'error', title: 'PDF Export Failed', description: 'Could not save sales PDF document on this device.' });
       }
     } finally {
-      setIsDownloadingPdf(false);
+      setIsDownloadingSoldProductsPdf(false);
     }
   };
 
@@ -684,25 +705,19 @@ export const AdminSales: React.FC = () => {
               : `Ready to print ${sales.length} transaction(s).`,
         });
       } else {
-        addToast({
-          type: 'error',
-          title: 'Print Failed',
-          description: res.error || 'Could not open print dialog on this device.',
-        });
+        addToast({ type: 'error', title: 'Print Failed', description: res.error || 'Could not open print dialog on this device.' });
       }
     } finally {
       setIsPrinting(false);
     }
   };
 
-  // Unique Sold Products Summary (strictly shop-floor products sold in the currently selected period)
   const soldProductsSummaryRows: SoldProductSummaryRow[] = (() => {
     const productById = new Map<string, Product>(products.map(p => [p.id, p]));
     const getRemainingShopQty = (productId?: string): number => {
       if (!productId) return 0;
       const p = productById.get(productId);
       if (!p) return 0;
-      // Only count shop-floor remaining quantity (never include store/warehouse stock)
       return Math.max(0, Number(p.currentStock) || 0);
     };
 
@@ -713,9 +728,7 @@ export const AdminSales: React.FC = () => {
         const qty = Number(item.quantity) || 0;
         if (qty <= 0) continue;
         const matchedProd = item.productId ? productById.get(item.productId) : undefined;
-        const key =
-          item.productId ||
-          `${sale.shopId || ''}::${(item.productName || '').trim().toLowerCase()}`;
+        const key = item.productId || `${sale.shopId || ''}::${(item.productName || '').trim().toLowerCase()}`;
         if (!agg.has(key)) {
           const baseName = (matchedProd?.name || item.productName || 'Unnamed Product').trim();
           const fullName =
@@ -752,23 +765,15 @@ export const AdminSales: React.FC = () => {
     if (isDownloadingSoldProductsPdf) return;
     setIsDownloadingSoldProductsPdf(true);
     try {
-      const ok = await downloadSoldProductsSummaryPdf(
-        soldProductsSummaryRows,
-        settings,
-        buildSoldProductsPdfMeta()
-      );
+      const ok = await downloadSoldProductsSummaryPdf(soldProductsSummaryRows, settings, buildSoldProductsPdfMeta());
       if (ok) {
         addToast({
           type: 'success',
           title: `Sold Products PDF Downloaded (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`,
-          description: `Exported ${soldProductsSummaryRows.length} unique sold product(s) with remaining shop quantities.`,
+          description: `Exported ${soldProductsSummaryRows.length} unique sold product(s).`,
         });
       } else {
-        addToast({
-          type: 'error',
-          title: 'PDF Export Failed',
-          description: 'Could not save Sold Products Summary PDF on this device.',
-        });
+        addToast({ type: 'error', title: 'PDF Export Failed', description: 'Could not save Sold Products Summary PDF.' });
       }
     } finally {
       setIsDownloadingSoldProductsPdf(false);
@@ -779,29 +784,18 @@ export const AdminSales: React.FC = () => {
     if (isPrintingSoldProductsPdf) return;
     setIsPrintingSoldProductsPdf(true);
     try {
-      const res = await printSoldProductsSummaryPdf(
-        soldProductsSummaryRows,
-        settings,
-        buildSoldProductsPdfMeta()
-      );
+      const res = await printSoldProductsSummaryPdf(soldProductsSummaryRows, settings, buildSoldProductsPdfMeta());
       if (res.ok) {
         addToast({
           type: 'success',
-          title:
-            res.mode === 'fallback_download'
-              ? 'Opened Sold Products PDF'
-              : 'Print Dialog Opened',
+          title: res.mode === 'fallback_download' ? 'Opened Sold Products PDF' : 'Print Dialog Opened',
           description:
             res.mode === 'fallback_download'
               ? 'Use the printer icon in your PDF viewer to print.'
-              : `Ready to print ${soldProductsSummaryRows.length} unique sold product(s) (${isSearchingAllDates ? 'Search' : activePeriodMeta.periodLabel}).`,
+              : `Ready to print ${soldProductsSummaryRows.length} unique sold product(s).`,
         });
       } else {
-        addToast({
-          type: 'error',
-          title: 'Print Failed',
-          description: res.error || 'Could not print Sold Products Summary on this device.',
-        });
+        addToast({ type: 'error', title: 'Print Failed', description: res.error || 'Could not print Sold Products Summary.' });
       }
     } finally {
       setIsPrintingSoldProductsPdf(false);
@@ -812,13 +806,11 @@ export const AdminSales: React.FC = () => {
     let csv = `${activePeriodMeta.periodTitle} - ${selectedShopName}\n`;
     csv += `Period: ${activePeriodMeta.periodLabel} (${activePeriodMeta.dateRangeText})\n`;
     csv += `Generated: ${new Date().toLocaleString()}\n\n`;
-    csv += `Receipt #,Date,Shop,Seller,Products,Payment,Status,Total,Profit\n`;
+    csv += `Receipt #,Sale Date,Created At,Shop,Seller,Products,Payment,Status,Total,Profit\n`;
 
     sales.forEach(sale => {
-      const prodList = (sale.items || [])
-        .map(i => `${i.quantity}x ${i.productName}`)
-        .join('; ');
-      csv += `"${sale.receiptNumber}","${formatDateTime(sale.createdAt)}","${sale.shopName || ''}","${sale.sellerName}","${prodList}","${sale.paymentMethod}","${sale.status}",${sale.total},${sale.status === 'COMPLETED' ? sale.grossProfit : 0}\n`;
+      const prodList = (sale.items || []).map(i => `${i.quantity}x ${i.productName}`).join('; ');
+      csv += `"${sale.receiptNumber}","${getSaleAccountingDate(sale)}","${formatDateTime(sale.createdAt)}","${sale.shopName || ''}","${sale.sellerName}","${prodList}","${sale.paymentMethod}","${sale.status}",${sale.total},${sale.status === 'COMPLETED' ? sale.grossProfit : 0}\n`;
     });
 
     const dateTag =
@@ -832,17 +824,9 @@ export const AdminSales: React.FC = () => {
       .replace(/\s+/g, '_')}_${dateTag}.csv`;
     const res = await saveTextFileCrossPlatform(csv, fileName, 'text/csv;charset=utf-8');
     if (res.ok) {
-      addToast({
-        type: 'success',
-        title: 'CSV Downloaded',
-        description: `Saved ${res.location || fileName}.`,
-      });
+      addToast({ type: 'success', title: 'CSV Downloaded', description: `Saved ${res.location || fileName}.` });
     } else {
-      addToast({
-        type: 'error',
-        title: 'CSV Export Failed',
-        description: res.error || 'Could not save CSV file.',
-      });
+      addToast({ type: 'error', title: 'CSV Export Failed', description: res.error || 'Could not save CSV file.' });
     }
   };
 
@@ -854,41 +838,14 @@ export const AdminSales: React.FC = () => {
     datePreset !== 'TODAY' ||
     (datePreset === 'CUSTOM' && (startDate || endDate));
 
-  // Colored presets config
   const presets: { id: DatePreset; label: string; activeClass: string; idleClass: string }[] = [
-    {
-      id: 'TODAY',
-      label: 'Day',
-      activeClass: 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30',
-      idleClass: 'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20',
-    },
-    {
-      id: 'WEEK',
-      label: 'Week',
-      activeClass: 'bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-500/30',
-      idleClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20',
-    },
-    {
-      id: 'MONTH',
-      label: 'Month',
-      activeClass: 'bg-violet-600 border-violet-500 text-white shadow-md shadow-violet-500/30',
-      idleClass: 'bg-violet-500/10 border-violet-500/30 text-violet-300 hover:bg-violet-500/20',
-    },
-    {
-      id: 'YEAR',
-      label: 'Year',
-      activeClass: 'bg-cyan-600 border-cyan-500 text-white shadow-md shadow-cyan-500/30',
-      idleClass: 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20',
-    },
-    {
-      id: 'CUSTOM',
-      label: 'Custom',
-      activeClass: 'bg-amber-500 border-amber-400 text-white shadow-md shadow-amber-500/30',
-      idleClass: 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20',
-    },
+    { id: 'TODAY', label: 'Day', activeClass: 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30', idleClass: 'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20' },
+    { id: 'WEEK', label: 'Week', activeClass: 'bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-500/30', idleClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20' },
+    { id: 'MONTH', label: 'Month', activeClass: 'bg-violet-600 border-violet-500 text-white shadow-md shadow-violet-500/30', idleClass: 'bg-violet-500/10 border-violet-500/30 text-violet-300 hover:bg-violet-500/20' },
+    { id: 'YEAR', label: 'Year', activeClass: 'bg-cyan-600 border-cyan-500 text-white shadow-md shadow-cyan-500/30', idleClass: 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20' },
+    { id: 'CUSTOM', label: 'Custom', activeClass: 'bg-amber-500 border-amber-400 text-white shadow-md shadow-amber-500/30', idleClass: 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20' },
   ];
 
-  // Filtered handled edit requests (Approved & Rejected) for Edit List Full Page
   const filteredHandledEdits = handledEditRequests.filter(req => {
     if (editListStatus !== 'ALL' && req.status !== editListStatus) return false;
 
@@ -901,15 +858,10 @@ export const AdminSales: React.FC = () => {
 
     if (editListShopFilter !== 'ALL' && reqShopId !== editListShopFilter) return false;
 
-    const targetTime = new Date(req.reviewedAt || req.createdAt).getTime();
-    if (editListStartDate) {
-      const startMs = new Date(`${editListStartDate}T00:00:00`).getTime();
-      if (targetTime < startMs) return false;
-    }
-    if (editListEndDate) {
-      const endMs = new Date(`${editListEndDate}T23:59:59.999`).getTime();
-      if (targetTime > endMs) return false;
-    }
+    // Filter edit-list by sale accounting date (saleDate, or fallback to createdAt)
+    const targetDate = sale ? getSaleAccountingDate(sale) : (req.reviewedAt || req.createdAt).slice(0, 10);
+    if (editListStartDate && targetDate < editListStartDate) return false;
+    if (editListEndDate && targetDate > editListEndDate) return false;
 
     if (editListSearch.trim()) {
       const q = editListSearch.toLowerCase().trim();
@@ -933,6 +885,9 @@ export const AdminSales: React.FC = () => {
     return true;
   });
 
+  // ─────────────────────────────────────────────────────────────
+  // Edit List Full Page
+  // ─────────────────────────────────────────────────────────────
   if (showEditListPage) {
     const approvedCount = filteredHandledEdits.filter(r => r.status === 'APPROVED').length;
     const rejectedCount = filteredHandledEdits.filter(r => r.status === 'REJECTED').length;
@@ -974,11 +929,7 @@ export const AdminSales: React.FC = () => {
             description: `Saved ${filteredHandledEdits.length} handled sale edit(s) to Downloads.`,
           });
         } else {
-          addToast({
-            type: 'error',
-            title: 'PDF Export Failed',
-            description: 'Could not save sale edits PDF on this device.',
-          });
+          addToast({ type: 'error', title: 'PDF Export Failed', description: 'Could not save sale edits PDF on this device.' });
         }
       } finally {
         setIsDownloadingEditList(false);
@@ -986,8 +937,8 @@ export const AdminSales: React.FC = () => {
     };
 
     const handlePrintEditList = async () => {
-      if (isPrintingEditList) return;
-      setIsPrintingEditList(true);
+      if (isPrintingEdits) return;
+      setIsPrintingEdits(true);
       try {
         const res = await printSaleEditsReportPdf(filteredHandledEdits, salesById, settings, {
           periodLabel: editPeriodLabel,
@@ -997,24 +948,17 @@ export const AdminSales: React.FC = () => {
         if (res.ok) {
           addToast({
             type: 'success',
-            title:
-              res.mode === 'fallback_download'
-                ? 'Opened Edit History PDF'
-                : 'Print Dialog Opened',
+            title: res.mode === 'fallback_download' ? 'Opened Edit History PDF' : 'Print Dialog Opened',
             description:
               res.mode === 'fallback_download'
                 ? 'Use the printer option in your PDF viewer to print.'
                 : `Ready to print ${filteredHandledEdits.length} handled sale edit(s).`,
           });
         } else {
-          addToast({
-            type: 'error',
-            title: 'Print Failed',
-            description: res.error || 'Could not open print dialog on this device.',
-          });
+          addToast({ type: 'error', title: 'Print Failed', description: res.error || 'Could not open print dialog on this device.' });
         }
       } finally {
-        setIsPrintingEditList(false);
+        setIsPrintingEdits(false);
       }
     };
 
@@ -1023,7 +967,6 @@ export const AdminSales: React.FC = () => {
         id="admin-sales-edit-list-page"
         className="flex-1 p-3.5 sm:p-6 bg-slate-950 text-slate-100 overflow-y-auto pb-24 sm:pb-6"
       >
-        {/* Full-Page Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 mb-5 pb-4 border-b border-slate-800">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -1058,15 +1001,11 @@ export const AdminSales: React.FC = () => {
             <button
               type="button"
               onClick={handlePrintEditList}
-              disabled={isPrintingEditList}
+              disabled={isPrintingEdits}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 text-xs font-semibold shadow transition disabled:opacity-50"
             >
-              {isPrintingEditList ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Printer className="w-3.5 h-3.5" />
-              )}
-              <span>{isPrintingEditList ? 'Printing...' : 'Print'}</span>
+              {isPrintingEdits ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
+              <span>{isPrintingEdits ? 'Printing...' : 'Print'}</span>
             </button>
             <button
               type="button"
@@ -1074,45 +1013,27 @@ export const AdminSales: React.FC = () => {
               disabled={isDownloadingEditList}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow transition disabled:opacity-50"
             >
-              {isDownloadingEditList ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
+              {isDownloadingEditList ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
               <span>{isDownloadingEditList ? 'Generating...' : 'Download PDF'}</span>
             </button>
           </div>
         </div>
 
-        {/* Summary KPI Strip */}
         <div className="grid grid-cols-3 gap-2.5 mb-4">
           <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
-            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
-              Total Handled
-            </span>
-            <span className="text-base font-bold text-violet-300 font-mono">
-              {filteredHandledEdits.length}
-            </span>
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">Total Handled</span>
+            <span className="text-base font-bold text-violet-300 font-mono">{filteredHandledEdits.length}</span>
           </div>
           <div className="p-3 bg-slate-900 border border-emerald-500/20 rounded-xl">
-            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
-              Approved
-            </span>
-            <span className="text-base font-bold text-emerald-400 font-mono">
-              {approvedCount}
-            </span>
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">Approved</span>
+            <span className="text-base font-bold text-emerald-400 font-mono">{approvedCount}</span>
           </div>
           <div className="p-3 bg-slate-900 border border-rose-500/20 rounded-xl">
-            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
-              Rejected
-            </span>
-            <span className="text-base font-bold text-rose-400 font-mono">
-              {rejectedCount}
-            </span>
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">Rejected</span>
+            <span className="text-base font-bold text-rose-400 font-mono">{rejectedCount}</span>
           </div>
         </div>
 
-        {/* Filters */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 mb-4 space-y-2.5 text-xs">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
@@ -1145,9 +1066,7 @@ export const AdminSales: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setEditListPreset(p.id);
-                    if (p.id === 'CUSTOM') {
-                      setEditListCalendarOpenTrigger(c => c + 1);
-                    }
+                    if (p.id === 'CUSTOM') setEditListCalendarOpenTrigger(c => c + 1);
                   }}
                   className={`py-2 rounded-lg border text-[11px] font-semibold transition ${
                     isActive ? p.activeClass : p.idleClass
@@ -1209,7 +1128,6 @@ export const AdminSales: React.FC = () => {
           </div>
         </div>
 
-        {/* Handled Edits List */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
           {filteredHandledEdits.length === 0 ? (
             <div className="py-12 text-center text-slate-500">
@@ -1218,29 +1136,32 @@ export const AdminSales: React.FC = () => {
             </div>
           ) : (
             <>
-              {/* Mobile Cards (< md) */}
               <div className="md:hidden divide-y divide-slate-800/80">
                 {visibleEdits.map(req => {
                   const sale = salesById.get(req.saleId);
                   const details = formatSaleEditDetails(req, sale, settings.currencySymbol);
                   const isApproved = req.status === 'APPROVED';
+                  const originalDate = sale ? getSaleAccountingDate(sale) : '';
+                  const dateChange =
+                    (req as any).newSaleDate && (req as any).newSaleDate !== (req as any).originalSaleDate
+                      ? { from: (req as any).originalSaleDate, to: (req as any).newSaleDate }
+                      : null;
 
                   return (
                     <div key={req.id} className="p-3.5 space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono font-bold text-white text-xs">
-                              #{details.receiptNumber}
-                            </span>
+                            <span className="font-mono font-bold text-white text-xs">#{details.receiptNumber}</span>
                             <span className="px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800/50 text-[10px] font-semibold">
                               🏪 {details.shopName}
                             </span>
                           </div>
-                          <p className="text-[11px] font-semibold text-slate-200 mt-1">
-                            Seller: {details.sellerName}
-                          </p>
+                          <p className="text-[11px] font-semibold text-slate-200 mt-1">Seller: {details.sellerName}</p>
                           <p className="text-[10px] font-mono text-slate-400">
+                            Sold: {originalDate ? formatYMDHuman(originalDate) : '—'}
+                          </p>
+                          <p className="text-[10px] font-mono text-slate-500">
                             {formatDateTime(req.reviewedAt || req.createdAt)}
                             {req.reviewedByName ? ` • By ${req.reviewedByName}` : ''}
                           </p>
@@ -1257,16 +1178,21 @@ export const AdminSales: React.FC = () => {
                         </span>
                       </div>
 
+                      {dateChange && (
+                        <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px]">
+                          <Calendar className="w-3 h-3 text-amber-400 shrink-0" />
+                          <span className="text-slate-400">Date:</span>
+                          <span className="font-mono text-rose-300 line-through">{formatYMDHuman(dateChange.from)}</span>
+                          <span className="text-slate-500">→</span>
+                          <span className="font-mono text-amber-300 font-bold">{formatYMDHuman(dateChange.to)}</span>
+                        </div>
+                      )}
+
                       <div>
-                        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block mb-1">
-                          Product Name(s)
-                        </span>
+                        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block mb-1">Product Name(s)</span>
                         <div className="flex flex-wrap gap-1">
                           {details.productNames.map((name, i) => (
-                            <span
-                              key={i}
-                              className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] text-slate-100 font-medium"
-                            >
+                            <span key={i} className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] text-slate-100 font-medium">
                               {name}
                             </span>
                           ))}
@@ -1274,9 +1200,7 @@ export const AdminSales: React.FC = () => {
                       </div>
 
                       <div className="bg-slate-950/70 p-2.5 rounded-lg border border-slate-800 space-y-1">
-                        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block">
-                          Changes
-                        </span>
+                        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block">Changes</span>
                         {details.changes.map((c, idx) => (
                           <div
                             key={idx}
@@ -1296,26 +1220,20 @@ export const AdminSales: React.FC = () => {
                       </div>
 
                       <div className="text-xs text-slate-300 bg-slate-950/40 p-2 rounded-lg border border-slate-800/70">
-                        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block mb-0.5">
-                          Reason
-                        </span>
+                        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block mb-0.5">Reason</span>
                         <p>{req.reason || 'No reason provided'}</p>
-                        {req.reviewNote && (
-                          <p className="text-[10px] text-slate-400 mt-1">
-                            Admin Note: {req.reviewNote}
-                          </p>
-                        )}
+                        {req.reviewNote && <p className="text-[10px] text-slate-400 mt-1">Admin Note: {req.reviewNote}</p>}
                       </div>
                     </div>
                   );
                 })}
               </div>
 
-              {/* Desktop Table (md+) */}
               <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
+                      <th className="py-3 px-4 font-semibold">Sale Date</th>
                       <th className="py-3 px-4 font-semibold">Date & Receipt</th>
                       <th className="py-3 px-4 font-semibold">Product Name</th>
                       <th className="py-3 px-4 font-semibold">Seller Name</th>
@@ -1329,16 +1247,27 @@ export const AdminSales: React.FC = () => {
                       const sale = salesById.get(req.saleId);
                       const details = formatSaleEditDetails(req, sale, settings.currencySymbol);
                       const isApproved = req.status === 'APPROVED';
+                      const originalDate = sale ? getSaleAccountingDate(sale) : '';
+                      const dateChange =
+                        (req as any).newSaleDate && (req as any).newSaleDate !== (req as any).originalSaleDate
+                          ? { from: (req as any).originalSaleDate, to: (req as any).newSaleDate }
+                          : null;
 
                       return (
                         <tr key={req.id} className="hover:bg-slate-850/60 transition align-top">
                           <td className="py-3 px-4 whitespace-nowrap">
-                            <div className="font-mono font-bold text-white">
-                              #{details.receiptNumber}
-                            </div>
-                            <div className="text-[11px] text-slate-400 mt-0.5">
-                              {formatDateTime(req.reviewedAt || req.createdAt)}
-                            </div>
+                            <div className="font-mono text-xs text-slate-200">{originalDate ? formatYMDHuman(originalDate) : '—'}</div>
+                            {dateChange && (
+                              <div className="mt-1 flex items-center gap-1 text-[10px]">
+                                <span className="text-rose-300 line-through font-mono">{formatYMDHuman(dateChange.from)}</span>
+                                <span className="text-slate-500">→</span>
+                                <span className="text-amber-300 font-mono font-bold">{formatYMDHuman(dateChange.to)}</span>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div className="font-mono font-bold text-white">#{details.receiptNumber}</div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">{formatDateTime(req.reviewedAt || req.createdAt)}</div>
                             <span className="inline-block mt-1 px-2 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/50 text-[10px] font-semibold">
                               🏪 {details.shopName}
                             </span>
@@ -1346,10 +1275,7 @@ export const AdminSales: React.FC = () => {
                           <td className="py-3 px-4 max-w-xs">
                             <div className="flex flex-wrap gap-1">
                               {details.productNames.map((name, i) => (
-                                <span
-                                  key={i}
-                                  className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700/70 text-[11px] text-slate-100 font-medium"
-                                >
+                                <span key={i} className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700/70 text-[11px] text-slate-100 font-medium">
                                   {name}
                                 </span>
                               ))}
@@ -1358,9 +1284,7 @@ export const AdminSales: React.FC = () => {
                           <td className="py-3 px-4">
                             <div className="font-semibold text-slate-200">{details.sellerName}</div>
                             {req.reviewedByName && (
-                              <div className="text-[10px] text-slate-500 mt-0.5">
-                                Handled by: {req.reviewedByName}
-                              </div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">Handled by: {req.reviewedByName}</div>
                             )}
                           </td>
                           <td className="py-3 px-4 text-center">
@@ -1396,11 +1320,7 @@ export const AdminSales: React.FC = () => {
                           </td>
                           <td className="py-3 px-4 max-w-xs text-slate-300">
                             <p>{req.reason || 'No reason provided'}</p>
-                            {req.reviewNote && (
-                              <p className="text-[10px] text-slate-500 mt-1">
-                                Note: {req.reviewNote}
-                              </p>
-                            )}
+                            {req.reviewNote && <p className="text-[10px] text-slate-500 mt-1">Note: {req.reviewNote}</p>}
                           </td>
                         </tr>
                       );
@@ -1409,8 +1329,7 @@ export const AdminSales: React.FC = () => {
                 </table>
               </div>
 
-              {(filteredHandledEdits.length > SALES_PAGE_SIZE ||
-                editListVisibleCount > SALES_PAGE_SIZE) && (
+              {(filteredHandledEdits.length > SALES_PAGE_SIZE || editListVisibleCount > SALES_PAGE_SIZE) && (
                 <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-slate-800 bg-slate-950/60 text-xs">
                   <span className="text-slate-400">
                     Showing {visibleEdits.length} of {filteredHandledEdits.length} edits
@@ -1444,18 +1363,18 @@ export const AdminSales: React.FC = () => {
     );
   }
 
+  // ─────────────────────────────────────────────────────────────
+  // Main Admin Sales page
+  // ─────────────────────────────────────────────────────────────
   return (
     <div
       id="admin-sales-view"
       className="flex-1 p-3.5 sm:p-6 bg-slate-950 text-slate-100 overflow-y-auto pb-24 sm:pb-6"
     >
-      {/* Header */}
       <div className="flex flex-col gap-3 mb-5 pb-4 border-b border-slate-800">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-              Sales & Transactions
-            </h2>
+            <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight">Sales & Transactions</h2>
             <p className="text-xs text-slate-400 mt-0.5">
               Audit store sales, filter by cashier or payment gateway, and manage voiding
             </p>
@@ -1473,20 +1392,15 @@ export const AdminSales: React.FC = () => {
           </button>
         </div>
 
-        {/* KPI cards + Print/CSV */}
         <div className="grid grid-cols-2 gap-2.5">
           <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
-            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
-              Completed Rev
-            </span>
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">Completed Rev</span>
             <span className="text-sm font-bold text-emerald-400 font-mono">
               {formatCurrency(totalVolume, settings.currencySymbol)}
             </span>
           </div>
           <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
-            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
-              Gross Profit
-            </span>
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">Gross Profit</span>
             <span className="text-sm font-bold text-blue-400 font-mono">
               {formatCurrency(totalProfit, settings.currencySymbol)}
             </span>
@@ -1499,31 +1413,19 @@ export const AdminSales: React.FC = () => {
             disabled={isPrinting}
             className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 text-xs font-semibold shadow transition disabled:opacity-50"
           >
-            {isPrinting ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            ) : (
-              <Printer className="w-3.5 h-3.5 shrink-0" />
-            )}
+            {isPrinting ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Printer className="w-3.5 h-3.5 shrink-0" />}
             <span className="truncate">
-              {isPrinting
-                ? 'Printing...'
-                : `Print (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
+              {isPrinting ? 'Printing...' : `Print (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
             </span>
           </button>
           <button
             onClick={handleDownloadPdf}
-            disabled={isDownloadingPdf}
+            disabled={isDownloadingSoldProductsPdf}
             className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold shadow transition disabled:opacity-50"
           >
-            {isDownloadingPdf ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            ) : (
-              <Download className="w-3.5 h-3.5 shrink-0" />
-            )}
+            {isDownloadingSoldProductsPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
             <span className="truncate">
-              {isDownloadingPdf
-                ? 'Generating...'
-                : `Download PDF (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
+              {isDownloadingSoldProductsPdf ? 'Generating...' : `Download PDF (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
             </span>
           </button>
           <button
@@ -1536,7 +1438,6 @@ export const AdminSales: React.FC = () => {
           </button>
         </div>
 
-        {/* Separate Sold Products Summary PDF & Print (Product Name & Remained Shop Qty) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <button
             id="sales-sold-products-pdf-btn"
@@ -1546,11 +1447,7 @@ export const AdminSales: React.FC = () => {
             className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600 active:bg-emerald-700 text-emerald-300 hover:text-white border border-emerald-500/40 text-xs font-semibold shadow transition disabled:opacity-50"
           >
             <Package className="w-3.5 h-3.5 shrink-0" />
-            {isDownloadingSoldProductsPdf ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            ) : (
-              <Download className="w-3.5 h-3.5 shrink-0" />
-            )}
+            {isDownloadingSoldProductsPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
             <span className="truncate">
               {isDownloadingSoldProductsPdf
                 ? 'Saving Sold Products PDF...'
@@ -1568,11 +1465,7 @@ export const AdminSales: React.FC = () => {
             disabled={isPrintingSoldProductsPdf}
             className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-600/20 hover:bg-teal-600 active:bg-teal-700 text-teal-300 hover:text-white border border-teal-500/40 text-xs font-semibold shadow transition disabled:opacity-50"
           >
-            {isPrintingSoldProductsPdf ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            ) : (
-              <Printer className="w-3.5 h-3.5 shrink-0" />
-            )}
+            {isPrintingSoldProductsPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Printer className="w-3.5 h-3.5 shrink-0" />}
             <span className="truncate">
               {isPrintingSoldProductsPdf
                 ? 'Printing Sold Products...'
@@ -1582,7 +1475,6 @@ export const AdminSales: React.FC = () => {
         </div>
       </div>
 
-      {/* Pending Edit Requests */}
       {canEditSale && (
         <div className="mb-4 p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl">
           <div className="flex items-center justify-between mb-2.5 gap-2 flex-wrap">
@@ -1610,32 +1502,25 @@ export const AdminSales: React.FC = () => {
 
           {showEditRequests && pendingRequests.length > 0 &&
             pendingRequests.map(request => (
-              <div
-                key={request.id}
-                className="p-3 bg-slate-950 rounded-lg border border-slate-800 mb-2"
-              >
+              <div key={request.id} className="p-3 bg-slate-950 rounded-lg border border-slate-800 mb-2">
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-semibold text-white text-xs">
-                      From: {request.requestedByName}
-                    </span>
-                    <span className="text-[10px] text-slate-500">
-                      {formatDateTime(request.createdAt)}
-                    </span>
+                    <span className="font-semibold text-white text-xs">From: {request.requestedByName}</span>
+                    <span className="text-[10px] text-slate-500">{formatDateTime(request.createdAt)}</span>
                   </div>
-                  <p className="text-xs text-slate-400">
-                    <strong>Reason:</strong> {request.reason}
-                  </p>
+                  <p className="text-xs text-slate-400"><strong>Reason:</strong> {request.reason}</p>
                   <div className="text-[11px] text-slate-500">
-                    <strong>Original:</strong>{' '}
-                    {formatCurrency(request.originalValues.total, settings.currencySymbol)} →{' '}
-                    <strong>New:</strong>{' '}
-                    {formatCurrency(request.newValues.total, settings.currencySymbol)}
+                    <strong>Original:</strong> {formatCurrency(request.originalValues.total, settings.currencySymbol)} →{' '}
+                    <strong>New:</strong> {formatCurrency(request.newValues.total, settings.currencySymbol)}
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    <strong>Items:</strong> {request.originalValues.items.length} →{' '}
-                    {request.newValues.items.length}
-                  </div>
+                  {(request as any).newSaleDate && (request as any).originalSaleDate && (request as any).newSaleDate !== (request as any).originalSaleDate && (
+                    <div className="text-[11px] text-amber-300 flex items-center gap-1">
+                      <Calendar className="w-3 h-3" />
+                      Date: <span className="line-through text-rose-300">{formatYMDHuman((request as any).originalSaleDate)}</span>
+                      <span>→</span>
+                      <strong>{formatYMDHuman((request as any).newSaleDate)}</strong>
+                    </div>
+                  )}
 
                   {isAdmin && (() => {
                     const requestSale = dbState.sales.find(s => s.id === request.saleId);
@@ -1667,14 +1552,11 @@ export const AdminSales: React.FC = () => {
             ))}
 
           {showEditRequests && pendingRequests.length === 0 && (
-            <div className="p-3 text-center text-slate-500 text-xs">
-              No pending edit requests.
-            </div>
+            <div className="p-3 text-center text-slate-500 text-xs">No pending edit requests.</div>
           )}
         </div>
       )}
 
-      {/* Filter Toolbar */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 mb-4 space-y-2.5 text-xs">
         <div className="space-y-1.5">
           <div className="relative">
@@ -1702,17 +1584,9 @@ export const AdminSales: React.FC = () => {
             <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-blue-500/10 border border-blue-500/25 text-[11px]">
               <span className="text-blue-200 truncate">
                 {isSearchingAllDates ? (
-                  <>
-                    Searching <strong className="text-white">all dates</strong> •{' '}
-                    <strong className="text-blue-300">{sales.length}</strong>{' '}
-                    {sales.length === 1 ? 'sale' : 'sales'} found
-                  </>
+                  <>Searching <strong className="text-white">all dates</strong> • <strong className="text-blue-300">{sales.length}</strong> {sales.length === 1 ? 'sale' : 'sales'} found</>
                 ) : (
-                  <>
-                    Searching <strong className="text-white">{activePeriodMeta.shortLabel}</strong> only •{' '}
-                    <strong className="text-blue-300">{sales.length}</strong>{' '}
-                    {sales.length === 1 ? 'sale' : 'sales'} found
-                  </>
+                  <>Searching <strong className="text-white">{activePeriodMeta.shortLabel}</strong> only • <strong className="text-blue-300">{sales.length}</strong> {sales.length === 1 ? 'sale' : 'sales'} found</>
                 )}
               </span>
               <button
@@ -1720,21 +1594,16 @@ export const AdminSales: React.FC = () => {
                 onClick={() => setSearchCurrentPeriodOnly(prev => !prev)}
                 className="shrink-0 px-2 py-0.5 rounded-md bg-blue-600/25 hover:bg-blue-600/40 text-blue-200 font-semibold text-[10px] transition"
               >
-                {isSearchingAllDates
-                  ? `Limit to ${activePeriodMeta.shortLabel}`
-                  : 'Search All Dates'}
+                {isSearchingAllDates ? `Limit to ${activePeriodMeta.shortLabel}` : 'Search All Dates'}
               </button>
             </div>
           )}
         </div>
 
-        {/* Date Preset Pills */}
         <div>
           <div className="flex items-center gap-1.5 mb-2">
             <Calendar className="w-3.5 h-3.5 text-slate-400" />
-            <span className="text-slate-400 text-[11px] font-semibold uppercase tracking-wider">
-              Period
-            </span>
+            <span className="text-slate-400 text-[11px] font-semibold uppercase tracking-wider">Period</span>
           </div>
           <div className="grid grid-cols-5 gap-1.5">
             {presets.map(p => {
@@ -1745,9 +1614,7 @@ export const AdminSales: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setDatePreset(p.id);
-                    if (p.id === 'CUSTOM') {
-                      setCustomCalendarOpenTrigger(c => c + 1);
-                    }
+                    if (p.id === 'CUSTOM') setCustomCalendarOpenTrigger(c => c + 1);
                   }}
                   className={`py-2 rounded-lg border text-[11px] font-semibold transition active:scale-95 ${
                     isActive ? p.activeClass : p.idleClass
@@ -1760,7 +1627,6 @@ export const AdminSales: React.FC = () => {
           </div>
         </div>
 
-        {/* Custom date range inputs + interactive calendar — shown immediately when CUSTOM is clicked */}
         {datePreset === 'CUSTOM' && (
           <CustomDateRangeCalendar
             startDate={startDate}
@@ -1833,7 +1699,6 @@ export const AdminSales: React.FC = () => {
         )}
       </div>
 
-      {/* Sales List (Grouped by Shop / Seller with 15-item See More + Group Totals before Expand) */}
       <div className="space-y-4">
         {salesGroups.length === 0 ? (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl py-12 text-center text-slate-500">
@@ -1852,7 +1717,6 @@ export const AdminSales: React.FC = () => {
                 key={group.key}
                 className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl"
               >
-                {/* Group Header */}
                 <div className="flex items-center justify-between gap-2 px-4 py-3 bg-slate-950/80 border-b border-slate-800">
                   <div className="flex items-center gap-2 min-w-0">
                     {group.kind === 'SELLER' ? (
@@ -1867,22 +1731,18 @@ export const AdminSales: React.FC = () => {
                   </span>
                 </div>
 
-                {/* Mobile Cards (< md) */}
                 <div className="md:hidden divide-y divide-slate-800/80">
                   {visibleSales.map(sale => {
                     const isVoided = sale.status === 'VOIDED';
+                    const saleDate = getSaleAccountingDate(sale);
+                    const isBackdated = saleDate !== sale.createdAt.slice(0, 10);
 
                     return (
-                      <div
-                        key={sale.id}
-                        className={`p-3.5 space-y-2.5 ${isVoided ? 'opacity-65' : ''}`}
-                      >
+                      <div key={sale.id} className={`p-3.5 space-y-2.5 ${isVoided ? 'opacity-65' : ''}`}>
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-mono font-bold text-white text-xs">
-                                #{sale.receiptNumber}
-                              </span>
+                              <span className="font-mono font-bold text-white text-xs">#{sale.receiptNumber}</span>
                               <span
                                 className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${
                                   !isVoided
@@ -1892,9 +1752,14 @@ export const AdminSales: React.FC = () => {
                               >
                                 {sale.status}
                               </span>
+                              {isBackdated && (
+                                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                  Backdated
+                                </span>
+                              )}
                             </div>
                             <p className="text-[10px] font-mono text-slate-400 mt-0.5">
-                              {formatDateTime(sale.createdAt)}
+                              Sold: {formatYMDHuman(saleDate)} • Recorded {formatDateTime(sale.createdAt)}
                             </p>
                           </div>
 
@@ -1914,12 +1779,8 @@ export const AdminSales: React.FC = () => {
                           <span className="px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800/50 font-semibold">
                             🏪 {sale.shopName || 'N/A'}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-                            {sale.sellerName}
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">
-                            {sale.paymentMethod}
-                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{sale.sellerName}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">{sale.paymentMethod}</span>
                         </div>
 
                         <div className="bg-slate-950/70 rounded-xl border border-slate-800/90 overflow-hidden">
@@ -1929,10 +1790,7 @@ export const AdminSales: React.FC = () => {
                           </div>
                           <div className="divide-y divide-slate-800/60">
                             {(sale.items || []).map((item, idx) => (
-                              <div
-                                key={idx}
-                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
-                              >
+                              <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
                                 <span className="text-slate-200 font-medium leading-snug break-words min-w-0 flex-1">
                                   {item.productName}
                                 </span>
@@ -1981,13 +1839,12 @@ export const AdminSales: React.FC = () => {
                   })}
                 </div>
 
-                {/* Tablet / Desktop Table (md+) */}
                 <div className="hidden md:block overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
                         <th className="py-3 px-4 font-semibold">Receipt</th>
-                        <th className="py-3 px-4 font-semibold">Date & Time</th>
+                        <th className="py-3 px-4 font-semibold">Sale Date</th>
                         <th className="py-3 px-4 font-semibold">Shop</th>
                         <th className="py-3 px-4 font-semibold">Seller</th>
                         <th className="py-3 px-4 font-semibold">Products</th>
@@ -2001,42 +1858,40 @@ export const AdminSales: React.FC = () => {
                     <tbody className="divide-y divide-slate-800/60">
                       {visibleSales.map(sale => {
                         const isVoided = sale.status === 'VOIDED';
+                        const saleDate = getSaleAccountingDate(sale);
+                        const isBackdated = saleDate !== sale.createdAt.slice(0, 10);
 
                         return (
-                          <tr
-                            key={sale.id}
-                            className={`hover:bg-slate-850/60 transition ${
-                              isVoided ? 'opacity-65' : ''
-                            }`}
-                          >
-                            <td className="py-3 px-4 font-mono font-bold text-white">
-                              {sale.receiptNumber}
-                            </td>
-                            <td className="py-3 px-4 text-slate-400">
-                              {formatDateTime(sale.createdAt)}
+                          <tr key={sale.id} className={`hover:bg-slate-850/60 transition ${isVoided ? 'opacity-65' : ''}`}>
+                            <td className="py-3 px-4 font-mono font-bold text-white">{sale.receiptNumber}</td>
+                            <td className="py-3 px-4">
+                              <div className="font-mono text-slate-200 text-xs flex items-center gap-1.5">
+                                {formatYMDHuman(saleDate)}
+                                {isBackdated && (
+                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                    Backdated
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                Recorded: {formatDateTime(sale.createdAt)}
+                              </div>
                             </td>
                             <td className="py-3 px-4">
                               <span className="px-2 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/50 text-[10px] font-semibold">
                                 🏪 {sale.shopName || 'N/A'}
                               </span>
                             </td>
-                            <td className="py-3 px-4 text-slate-300 font-medium">
-                              {sale.sellerName}
-                            </td>
+                            <td className="py-3 px-4 text-slate-300 font-medium">{sale.sellerName}</td>
                             <td className="py-3 px-4 min-w-[230px] max-w-sm align-top">
                               <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 divide-y divide-slate-800/60 overflow-hidden">
                                 {(sale.items || []).map((item, idx) => (
-                                  <div
-                                    key={idx}
-                                    className="px-2.5 py-1.5 flex items-center justify-between gap-3 text-[11px]"
-                                  >
+                                  <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-3 text-[11px]">
                                     <span className="text-slate-200 font-medium leading-snug break-words min-w-0 flex-1">
                                       {item.productName}
                                     </span>
                                     <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums whitespace-nowrap">
-                                      <span className="font-bold text-blue-400">
-                                        {item.quantity}x
-                                      </span>{' '}
+                                      <span className="font-bold text-blue-400">{item.quantity}x</span>{' '}
                                       {formatCurrency(item.unitPrice, settings.currencySymbol)}
                                     </span>
                                   </div>
@@ -2106,30 +1961,22 @@ export const AdminSales: React.FC = () => {
                   </table>
                 </div>
 
-                {/* Per-Group Total Sales & Profit Summary */}
                 <div className="px-3.5 py-3 bg-slate-950/75 border-t border-slate-800/90 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] text-slate-400">
-                    <span className="font-semibold uppercase tracking-wider truncate">
-                      {group.label} Summary
-                    </span>
+                    <span className="font-semibold uppercase tracking-wider truncate">{group.label} Summary</span>
                     <span className="font-mono tabular-nums text-slate-300 shrink-0">
-                      {group.completedCount.toLocaleString()} completed{' '}
-                      {group.completedCount === 1 ? 'sale' : 'sales'}
+                      {group.completedCount.toLocaleString()} completed {group.completedCount === 1 ? 'sale' : 'sales'}
                     </span>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
-                      <div className="text-[9px] text-slate-400 uppercase font-semibold">
-                        Total Sales
-                      </div>
+                      <div className="text-[9px] text-slate-400 uppercase font-semibold">Total Sales</div>
                       <div className="text-xs font-bold font-mono tabular-nums text-blue-300 mt-0.5 truncate">
                         {formatCurrency(group.totalRevenue, settings.currencySymbol)}
                       </div>
                     </div>
                     <div className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-right">
-                      <div className="text-[9px] text-slate-400 uppercase font-semibold">
-                        Total Profit
-                      </div>
+                      <div className="text-[9px] text-slate-400 uppercase font-semibold">Total Profit</div>
                       <div className="text-xs font-bold font-mono tabular-nums text-emerald-400 mt-0.5 truncate">
                         {formatCurrency(group.totalProfit, settings.currencySymbol)}
                       </div>
@@ -2137,29 +1984,18 @@ export const AdminSales: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Expand / See More Footer */}
                 {(group.sales.length > SALES_PAGE_SIZE || visibleLimit > SALES_PAGE_SIZE) && (
                   <div className="p-3 bg-slate-950/40 border-t border-slate-800/80 space-y-2">
                     <div className="text-[10px] text-slate-500 text-center">
-                      Showing{' '}
-                      <span className="text-slate-300 font-semibold">
-                        {visibleSales.length.toLocaleString()}
-                      </span>{' '}
-                      of{' '}
-                      <span className="text-slate-300 font-semibold">
-                        {group.sales.length.toLocaleString()}
-                      </span>{' '}
-                      sales
+                      Showing <span className="text-slate-300 font-semibold">{visibleSales.length.toLocaleString()}</span>{' '}
+                      of <span className="text-slate-300 font-semibold">{group.sales.length.toLocaleString()}</span> sales
                     </div>
                     <div className="flex items-center gap-2">
                       {visibleLimit > SALES_PAGE_SIZE && (
                         <button
                           type="button"
                           onClick={() =>
-                            setGroupVisibleCounts(prev => ({
-                              ...prev,
-                              [group.key]: SALES_PAGE_SIZE,
-                            }))
+                            setGroupVisibleCounts(prev => ({ ...prev, [group.key]: SALES_PAGE_SIZE }))
                           }
                           className="flex-1 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-300 text-[11px] font-semibold transition"
                         >
@@ -2190,7 +2026,7 @@ export const AdminSales: React.FC = () => {
         )}
       </div>
 
-      {/* Edit Sale Modal */}
+      {/* Edit Sale Modal — now with editable Sale Date */}
       {editingSale && canEditSale && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm sm:p-4 overflow-y-auto">
           <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-2xl w-full p-4 sm:p-6 shadow-2xl max-h-[95vh] overflow-y-auto my-auto">
@@ -2211,14 +2047,39 @@ export const AdminSales: React.FC = () => {
 
             <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-200 text-xs mb-4">
               <strong>Stock Recalculation:</strong> Editing this sale will reverse the original
-              quantities and apply the new ones automatically.
+              quantities and apply the new ones automatically. You may also correct the sale date.
+            </div>
+
+            {/* Sale Date Editor */}
+            <div className="mb-4">
+              <label className="block text-slate-300 font-medium mb-1 text-xs">
+                Sale Date (accounting date)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={editSaleDate}
+                  max={getLocalTodayYMD()}
+                  onChange={e => setEditSaleDate(e.target.value)}
+                  className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2.5 text-white text-xs font-mono focus:outline-none focus:ring-1 focus:ring-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 font-mono">
+                  Recorded: {formatDateTime(editingSale.createdAt)}
+                </span>
+              </div>
+              {editSaleDate && editSaleDate !== getSaleAccountingDate(editingSale) && (
+                <p className="mt-1 text-[11px] text-amber-300 flex items-center gap-1">
+                  <Calendar className="w-3 h-3" />
+                  Date will change from{' '}
+                  <strong>{formatYMDHuman(getSaleAccountingDate(editingSale))}</strong> to{' '}
+                  <strong>{formatYMDHuman(editSaleDate)}</strong>
+                </p>
+              )}
             </div>
 
             <div className="space-y-3 mb-4">
               <div>
-                <label className="block text-slate-300 font-medium mb-1">
-                  Edit Reason (Optional)
-                </label>
+                <label className="block text-slate-300 font-medium mb-1">Edit Reason (Optional)</label>
                 <input
                   type="text"
                   value={editReason}
@@ -2232,24 +2093,15 @@ export const AdminSales: React.FC = () => {
                 {editItems.map((item, idx) => {
                   const product = products.find(p => p.id === item.productId);
                   return (
-                    <div
-                      key={idx}
-                      className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2"
-                    >
+                    <div key={idx} className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
                       <div>
-                        <span className="text-white text-xs font-semibold">
-                          {product?.name || 'Unknown'}
-                        </span>
-                        <span className="text-slate-500 text-[10px] block font-mono">
-                          {product?.sku || ''}
-                        </span>
+                        <span className="text-white text-xs font-semibold">{product?.name || 'Unknown'}</span>
+                        <span className="text-slate-500 text-[10px] block font-mono">{product?.sku || ''}</span>
                       </div>
 
                       <div className="grid grid-cols-3 gap-2">
                         <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">
-                            Qty
-                          </label>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Qty</label>
                           <input
                             type="number"
                             inputMode="numeric"
@@ -2268,9 +2120,7 @@ export const AdminSales: React.FC = () => {
                           />
                         </div>
                         <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">
-                            Price
-                          </label>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Price</label>
                           <input
                             type="number"
                             inputMode="decimal"
@@ -2290,9 +2140,7 @@ export const AdminSales: React.FC = () => {
                           />
                         </div>
                         <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">
-                            Discount
-                          </label>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Discount</label>
                           <input
                             type="number"
                             inputMode="decimal"
@@ -2344,9 +2192,7 @@ export const AdminSales: React.FC = () => {
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <div className="flex items-center gap-2 text-rose-400">
                 <Ban className="w-5 h-5" />
-                <h3 className="text-sm sm:text-base font-bold text-white">
-                  Void Sale {voidingSale.receiptNumber}
-                </h3>
+                <h3 className="text-sm sm:text-base font-bold text-white">Void Sale {voidingSale.receiptNumber}</h3>
               </div>
               <button
                 onClick={() => setVoidingSale(null)}
@@ -2360,17 +2206,12 @@ export const AdminSales: React.FC = () => {
               <RotateCcw className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div>
                 <strong>Automatic Stock Restoration:</strong> Voiding will restock all{' '}
-                <strong>
-                  {voidingSale.items.reduce((s, i) => s + i.quantity, 0)} units
-                </strong>{' '}
-                back into inventory.
+                <strong>{voidingSale.items.reduce((s, i) => s + i.quantity, 0)} units</strong> back into inventory.
               </div>
             </div>
 
             <div className="space-y-3 text-xs mb-5">
-              <label className="block text-slate-300 font-semibold mb-1">
-                Cancellation Reason *
-              </label>
+              <label className="block text-slate-300 font-semibold mb-1">Cancellation Reason *</label>
               <textarea
                 required
                 rows={3}
