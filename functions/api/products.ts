@@ -1,3 +1,5 @@
+import { bumpSyncRevision } from '../../shared/syncWatermark';
+
 export async function onRequestOptions() {
   return new Response(null, {
     headers: {
@@ -58,6 +60,8 @@ export async function onRequestPost(context: any) {
     product.unit || 'pcs', product.status || 'ACTIVE',
     product.createdAt || now, now
   ).run();
+
+  await bumpSyncRevision(env.DB);
 
   return new Response(JSON.stringify({ success: true, id }), {
     headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },

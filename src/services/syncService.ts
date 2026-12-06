@@ -3,6 +3,7 @@ import { db } from '../db/storage';
 import { SaleEditRequest, SyncQueueItem, User } from '../types';
 import { generateUUID } from '../utils/crypto';
 import { CloudflareApi } from './cloudflareApi';
+import { PersistentCacheService } from './persistentCacheService';
 
 export type SyncState = 'OFFLINE_LOCAL' | 'PENDING_SYNC' | 'SYNCING' | 'SYNCED';
 
@@ -321,11 +322,92 @@ export class SyncService {
   }
 
   /**
-   * Pull fresh state directly from the Cloudflare D1 database.
+   * Pull cloud updates incrementally using the cached cursor & revision watermark.
+   * - If IndexedDB cache has `lastSyncedAt`, ONLY new/updated records & tombstones
+   *   since that cursor are requested (`since` + `revision`).
+   * - If server watermark `revision` matches client's `lastRevision`, returns in 1 row read.
+   * - Only falls back to a full pull when no cache exists or `forceFull` is requested.
+   */
+  public static async pullFromCloud(options?: { forceFull?: boolean }): Promise<{
+    success: boolean;
+    unchanged?: boolean;
+    isDelta?: boolean;
+    error?: string;
+    message?: string;
+  }> {
+    if (!CloudflareApi.isOnline()) {
+      return {
+        success: false,
+        error: CloudflareApi.OFFLINE_ERROR_MESSAGE,
+        message: CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      };
+    }
+
+    const forceFull = Boolean(options?.forceFull);
+    const since = forceFull ? undefined : PersistentCacheService.getIncrementalSinceCursor();
+    const revision = forceFull ? undefined : PersistentCacheService.getLastRevision();
+
+    const pullResult = await CloudflareApi.pullSync(since, undefined, revision, forceFull);
+
+    if (!pullResult?.success) {
+      return {
+        success: false,
+        error: pullResult?.error || 'Could not load cloud data.',
+        message: pullResult?.error || 'Could not load cloud data.',
+      };
+    }
+
+    if (pullResult.unchanged === true) {
+      if (!db.isCloudLoaded()) {
+        db.setCloudLoaded(true);
+      }
+      await PersistentCacheService.recordSyncSuccess({
+        serverTime: pullResult.serverTime,
+        revision: pullResult.revision,
+        isFullPull: false,
+      });
+      this.lastSyncedAt = new Date().toISOString();
+      return {
+        success: true,
+        unchanged: true,
+        isDelta: true,
+        message: 'Cache is already up to date.',
+      };
+    }
+
+    if (pullResult.data) {
+      const isFullPull = forceFull || !since || pullResult.isDelta === false;
+      this.applyCloudData(pullResult.data, isFullPull, pullResult.tombstones);
+      await PersistentCacheService.recordSyncSuccess({
+        serverTime: pullResult.serverTime,
+        revision: pullResult.revision,
+        isFullPull,
+      });
+      this.lastSyncedAt = new Date().toISOString();
+      return {
+        success: true,
+        unchanged: false,
+        isDelta: !isFullPull,
+        message: isFullPull
+          ? 'Full cloud database cached locally.'
+          : 'Incremental updates synced and cached.',
+      };
+    }
+
+    return {
+      success: false,
+      error: pullResult?.error || 'Empty sync response.',
+      message: pullResult?.error || 'Empty sync response.',
+    };
+  }
+
+  /**
+   * Pull fresh updates incrementally from the Cloudflare D1 database into local cache.
    */
   public static async processSyncQueue(
     _currentUser?: User,
-    _force: boolean = true
+    _force: boolean = true,
+    options?: { forceFull?: boolean }
   ): Promise<{ success: boolean; processedCount: number; message?: string }> {
     if (!CloudflareApi.isOnline()) {
       return {
@@ -346,24 +428,12 @@ export class SyncService {
     SyncService.isSyncing = true;
 
     try {
-      const pullResult = await CloudflareApi.pullSync();
-
-      if (pullResult.success && pullResult.data) {
-        this.applyCloudData(pullResult.data, true);
-        this.lastSyncedAt = new Date().toISOString();
-        SyncService.isSyncing = false;
-        return {
-          success: true,
-          processedCount: 0,
-          message: 'Live database refreshed successfully.',
-        };
-      }
-
+      const pullResult = await this.pullFromCloud({ forceFull: options?.forceFull });
       SyncService.isSyncing = false;
       return {
-        success: false,
+        success: pullResult.success,
         processedCount: 0,
-        message: pullResult.error || 'Could not load cloud data.',
+        message: pullResult.message || pullResult.error || 'Could not load cloud data.',
       };
     } catch (error: any) {
       SyncService.isSyncing = false;
@@ -487,7 +557,92 @@ export class SyncService {
   // ==========================================
   // APPLY CLOUD DATA TO IN-MEMORY DATABASE
   // ==========================================
-  public static applyCloudData(cloudData: any, isFullPull: boolean = true): void {
+  public static applyTombstones(
+    tombstones?: Array<{ entity_type?: string; entityType?: string; entity_id?: string; entityId?: string }>
+  ): void {
+    if (!Array.isArray(tombstones) || tombstones.length === 0) return;
+
+    const deletedByType = new Map<string, Set<string>>();
+    for (const t of tombstones) {
+      const eType = String(t.entity_type || t.entityType || '').toUpperCase();
+      const eId = String(t.entity_id || t.entityId || '').trim();
+      if (!eType || !eId) continue;
+      const set = deletedByType.get(eType) || new Set<string>();
+      set.add(eId);
+      deletedByType.set(eType, set);
+    }
+
+    if (deletedByType.size === 0) return;
+
+    const deletedShops = deletedByType.get('SHOP');
+    if (deletedShops && deletedShops.size > 0) {
+      db.saveShops(db.getShops().filter(s => !deletedShops.has(s.id)));
+      db.saveStores(db.getStores().filter(st => !deletedShops.has(st.shopId)));
+      db.saveCategories(db.getCategories().filter(c => !deletedShops.has(c.shopId)));
+      db.saveProducts(db.getProducts().filter(p => !deletedShops.has(p.shopId)));
+      db.saveSales(db.getSales().filter(sa => !deletedShops.has(sa.shopId)));
+      db.savePurchases(db.getPurchases().filter(pu => !deletedShops.has(pu.shopId)));
+      db.saveExpenses(db.getExpenses().filter(ex => !deletedShops.has(ex.shopId)));
+      db.saveDebts(db.getDebts().filter(d => !d.shopId || !deletedShops.has(d.shopId)));
+      db.saveMovements(db.getMovements().filter(m => !deletedShops.has(m.shopId)));
+    }
+
+    const deletedStores = deletedByType.get('STORE');
+    if (deletedStores && deletedStores.size > 0) {
+      db.saveStores(db.getStores().filter(st => !deletedStores.has(st.id)));
+    }
+
+    const deletedUsers = deletedByType.get('USER');
+    if (deletedUsers && deletedUsers.size > 0) {
+      db.saveUsers(db.getUsers().filter(u => !deletedUsers.has(u.id)));
+    }
+
+    const deletedProducts = deletedByType.get('PRODUCT');
+    if (deletedProducts && deletedProducts.size > 0) {
+      db.saveProducts(db.getProducts().filter(p => !deletedProducts.has(p.id)));
+      db.saveMovements(db.getMovements().filter(m => !deletedProducts.has(m.productId)));
+    }
+
+    const deletedPurchases = deletedByType.get('PURCHASE');
+    if (deletedPurchases && deletedPurchases.size > 0) {
+      db.savePurchases(db.getPurchases().filter(p => !deletedPurchases.has(p.id)));
+    }
+
+    const deletedExpenses = deletedByType.get('EXPENSE');
+    if (deletedExpenses && deletedExpenses.size > 0) {
+      db.saveExpenses(db.getExpenses().filter(e => !deletedExpenses.has(e.id)));
+    }
+
+    const deletedDebts = deletedByType.get('DEBT');
+    if (deletedDebts && deletedDebts.size > 0) {
+      db.saveDebts(db.getDebts().filter(d => !deletedDebts.has(d.id)));
+    }
+
+    const deletedCustomerRecords = deletedByType.get('CUSTOMER_RECORD');
+    if (deletedCustomerRecords && deletedCustomerRecords.size > 0) {
+      db.saveCustomerRecords(
+        db.getCustomerRecords().filter(r => !deletedCustomerRecords.has(r.id))
+      );
+    }
+
+    const deletedTransfers = deletedByType.get('STOCK_TRANSFER');
+    if (deletedTransfers && deletedTransfers.size > 0) {
+      db.saveStockTransfers(
+        db.getStockTransfers().filter(tr => !deletedTransfers.has(tr.id))
+      );
+      db.saveMovements(
+        db.getMovements().filter(
+          m => !(m.referenceId && deletedTransfers.has(m.referenceId) && m.type === 'STORE_TRANSFER')
+        )
+      );
+    }
+  }
+
+  public static applyCloudData(
+    cloudData: any,
+    isFullPull: boolean = true,
+    tombstones?: any[]
+  ): void {
     if (!cloudData) return;
 
     db.beginBatch();
@@ -707,6 +862,16 @@ export class SyncService {
           ? saleItems 
           : (existingSale?.items || []);
 
+        const resolvedCloudSaleDate =
+          typeof cloudSale.sale_date === 'string' && cloudSale.sale_date.trim()
+            ? cloudSale.sale_date.trim()
+            : typeof cloudSale.saleDate === 'string' && cloudSale.saleDate.trim()
+              ? cloudSale.saleDate.trim()
+              : existingSale?.saleDate ||
+                (typeof cloudSale.created_at === 'string'
+                  ? cloudSale.created_at.slice(0, 10)
+                  : undefined);
+
         const saleData = {
           id: cloudSale.id,
           receiptNumber: cloudSale.receipt_number,
@@ -715,26 +880,20 @@ export class SyncService {
           sellerId: cloudSale.seller_id,
           sellerName: cloudSale.seller_name,
           assistantName: cloudSale.assistant_name || undefined,
-          subtotal: cloudSale.subtotal,
-          discount: cloudSale.discount,
-          tax: cloudSale.tax,
-          total: cloudSale.total,
-          costOfGoods: cloudSale.cost_of_goods,
-          grossProfit: cloudSale.gross_profit,
+          subtotal: Number(cloudSale.subtotal ?? 0),
+          discount: Number(cloudSale.discount ?? 0),
+          tax: Number(cloudSale.tax ?? 0),
+          total: Number(cloudSale.total ?? 0),
+          costOfGoods: Number(cloudSale.cost_of_goods ?? 0),
+          grossProfit: Number(cloudSale.gross_profit ?? 0),
           paymentMethod: cloudSale.payment_method,
-          amountReceived: cloudSale.amount_received,
-          change: cloudSale.change,
+          amountReceived: Number(cloudSale.amount_received ?? 0),
+          change: Number(cloudSale.change ?? 0),
           status: cloudSale.status,
           notes: cloudSale.notes,
           createdAt: cloudSale.created_at,
-          // 🔑 Accounting date — used by reporting layer for period filtering.
-          // Falls back to createdAt's YMD for legacy rows so nothing regresses.
-          saleDate:
-            cloudSale.sale_date ??
-            cloudSale.saleDate ??
-            (typeof cloudSale.created_at === 'string'
-              ? cloudSale.created_at.slice(0, 10)
-              : undefined),
+          // Accounting date used for period filtering & totals.
+          saleDate: resolvedCloudSaleDate,
           items: finalItems,
         };
 
@@ -755,6 +914,7 @@ export class SyncService {
       cloudData.purchases.forEach((cloudPurchase: any) => {
         if (!cloudPurchase?.id) return;
         const index = mergedPurchases.findIndex(p => p.id === cloudPurchase.id);
+        const existingPurchase = index !== -1 ? mergedPurchases[index] : undefined;
 
         const purchaseItems = (cloudData.purchaseItems || [])
           .filter((item: any) => item.purchase_id === cloudPurchase.id)
@@ -771,6 +931,9 @@ export class SyncService {
                 : {}),
             total: item.total,
           }));
+
+        const finalPurchaseItems =
+          purchaseItems.length > 0 ? purchaseItems : existingPurchase?.items || [];
 
         const purchaseData = {
           id: cloudPurchase.id,
@@ -790,7 +953,7 @@ export class SyncService {
           createdByName: cloudPurchase.created_by_name,
           createdAt: cloudPurchase.created_at,
           updatedAt: cloudPurchase.updated_at || undefined,
-          items: purchaseItems,
+          items: finalPurchaseItems,
         };
 
         if (index === -1) {
@@ -902,12 +1065,26 @@ export class SyncService {
           const dId = p.debt_id || p.debtId;
           if (!dId) return;
           const list = paymentsByDebt.get(dId) || [];
+          const paymentDate =
+            p.payment_date || p.paymentDate || p.date || p.created_at || '';
+          const paidByName =
+            p.paid_by_name || p.paidByName || p.recorded_by_name || p.recordedBy || 'Staff';
           list.push({
             id: p.id,
+            debtId: dId,
             amount: Number(p.amount) || 0,
-            date: p.payment_date || p.date || p.created_at,
-            recordedBy: p.recorded_by_name || p.recordedBy || 'Staff',
+            paymentDate: String(paymentDate).slice(0, 10) || String(paymentDate),
+            paymentMethod: p.payment_method || p.paymentMethod || 'CASH',
+            paidByUserId: p.paid_by_user_id || p.paidByUserId || p.recorded_by_user_id || '',
+            paidByName,
             notes: p.notes || undefined,
+            remainingAfter:
+              p.remaining_after !== undefined && p.remaining_after !== null
+                ? Number(p.remaining_after)
+                : p.remainingAfter !== undefined && p.remainingAfter !== null
+                  ? Number(p.remainingAfter)
+                  : undefined,
+            createdAt: p.created_at || p.createdAt || String(paymentDate),
           });
           paymentsByDebt.set(dId, list);
         });
@@ -917,6 +1094,29 @@ export class SyncService {
 
       cloudData.debts.forEach((cloudDebt: any) => {
         const index = mergedDebts.findIndex(d => d.id === cloudDebt.id);
+        const existingLocal = index !== -1 ? mergedDebts[index] : undefined;
+        const cloudPayments = paymentsByDebt.get(cloudDebt.id) || [];
+        let mergedPayments = existingLocal?.payments || [];
+        if (cloudPayments.length > 0) {
+          const paymentMap = new Map<string, any>();
+          if (!isFullPull) {
+            for (const ep of mergedPayments) {
+              if (ep?.id) paymentMap.set(ep.id, ep);
+            }
+          }
+          for (const cp of cloudPayments) {
+            if (cp?.id) paymentMap.set(cp.id, cp);
+          }
+          mergedPayments = Array.from(paymentMap.values()).sort((a, b) =>
+            String(b.createdAt || b.paymentDate || '').localeCompare(
+              String(a.createdAt || a.paymentDate || '')
+            )
+          );
+        }
+        const derivedPurchaseId =
+          typeof cloudDebt.id === 'string' && cloudDebt.id.startsWith('debt-pur-')
+            ? cloudDebt.id.slice('debt-pur-'.length)
+            : existingLocal?.purchaseId;
         const debtData = {
           id: cloudDebt.id,
           type: cloudDebt.type,
@@ -925,7 +1125,7 @@ export class SyncService {
           amount: cloudDebt.amount,
           paidAmount: cloudDebt.paid_amount,
           remainingAmount: cloudDebt.remaining_amount,
-          payments: paymentsByDebt.get(cloudDebt.id) || [],
+          payments: mergedPayments,
           dueDate: cloudDebt.due_date,
           contact: cloudDebt.contact,
           notes: cloudDebt.notes,
@@ -937,6 +1137,7 @@ export class SyncService {
           createdByUserId: cloudDebt.created_by_user_id,
           createdByName: cloudDebt.created_by_name,
           shopId: cloudDebt.shop_id,
+          purchaseId: derivedPurchaseId,
           createdAt: cloudDebt.created_at,
           updatedAt: cloudDebt.updated_at,
         };
@@ -983,6 +1184,9 @@ export class SyncService {
         }
       });
 
+      mergedMovements.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
       db.saveMovements(mergedMovements);
     }
 
@@ -1134,6 +1338,7 @@ export class SyncService {
           customerName: cr.customer_name || cr.customerName || '',
           phoneNumber: cr.phone_number || cr.phoneNumber || '',
           imageUrls: parsedUrls.filter((u): u is string => typeof u === 'string').slice(0, 24),
+          imei: cr.imei || undefined,
           saleId: cr.sale_id || cr.saleId || undefined,
           receiptNumber: cr.receipt_number || cr.receiptNumber || undefined,
           shopId: cr.shop_id || cr.shopId || undefined,
@@ -1260,6 +1465,10 @@ export class SyncService {
       );
       db.saveProductAuditLogs(mergedAuditList);
     }
+
+      if (Array.isArray(tombstones) && tombstones.length > 0) {
+        this.applyTombstones(tombstones);
+      }
 
       // Reconstruct per-store stock breakdown from movements/purchases when missing after cloud pull
       this.reconcileStoreStocksFromMovements();

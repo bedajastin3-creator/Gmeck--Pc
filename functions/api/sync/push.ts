@@ -1,4 +1,5 @@
 // functions/api/sync/push.ts
+import { bumpSyncRevision, recordSyncTombstones } from '../../../shared/syncWatermark';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -6,6 +7,18 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers':
     'Content-Type, Authorization, X-Device-ID',
   'Access-Control-Max-Age': '86400',
+};
+
+const DELETE_OP_ENTITY_TYPE: Record<string, string> = {
+  DELETE_SHOP: 'SHOP',
+  DELETE_STORE: 'STORE',
+  DELETE_PRODUCT: 'PRODUCT',
+  DELETE_SELLER: 'USER',
+  DELETE_PURCHASE: 'PURCHASE',
+  DELETE_EXPENSE: 'EXPENSE',
+  DELETE_DEBT: 'DEBT',
+  DELETE_CUSTOMER_RECORD: 'CUSTOMER_RECORD',
+  DELETE_STOCK_TRANSFER: 'STOCK_TRANSFER',
 };
 
 export async function onRequestOptions() {
@@ -48,6 +61,7 @@ export async function onRequestPost(context: any) {
 
     const results: any[] = [];
     const errors: any[] = [];
+    const tombstonesToRecord: Array<{ entityType: string; entityId: string }> = [];
 
     for (const op of operations) {
       console.log('[Push] Processing:', op.operation, 'ID:', op.entityId);
@@ -55,6 +69,13 @@ export async function onRequestPost(context: any) {
       try {
         const result = await processOperation(env.DB, op);
         results.push({ id: op.id, success: true, ...result });
+        const deleteEntityType = DELETE_OP_ENTITY_TYPE[op.operation];
+        if (deleteEntityType) {
+          const deletedId = op.payload?.id || op.entityId;
+          if (deletedId) {
+            tombstonesToRecord.push({ entityType: deleteEntityType, entityId: String(deletedId) });
+          }
+        }
         console.log('[Push] Success:', op.operation);
       } catch (error: any) {
         console.error('[Push] Error:', op.operation, error.message);
@@ -64,6 +85,15 @@ export async function onRequestPost(context: any) {
           entityId: op.entityId,
           error: error.message,
         });
+      }
+    }
+
+    let watermarkMeta: { previousRevision?: number; revision?: number; serverTime?: string } = {};
+    if (results.length > 0) {
+      const bumped = await bumpSyncRevision(env.DB);
+      watermarkMeta = bumped;
+      if (tombstonesToRecord.length > 0) {
+        await recordSyncTombstones(env.DB, tombstonesToRecord, bumped.revision, bumped.serverTime);
       }
     }
 
@@ -82,6 +112,7 @@ export async function onRequestPost(context: any) {
         failedCount: errors.length,
         results,
         errors,
+        ...watermarkMeta,
       },
       status
     );
@@ -906,25 +937,72 @@ async function upsertCategory(db: any, category: any) {
 // SALES
 // ──────────────────────────────────────────────────────────
 
-let salesAssistantColChecked = false;
+let salesColsChecked = false;
 let hasSalesAssistantCol = false;
+let hasSalesSaleDateCol = false;
 
-async function ensureSalesAssistantColumn(db: any): Promise<boolean> {
-  if (salesAssistantColChecked) return hasSalesAssistantCol;
-  salesAssistantColChecked = true;
+async function ensureSalesExtendedColumns(
+  db: any
+): Promise<{ hasAssistantName: boolean; hasSaleDate: boolean }> {
+  if (salesColsChecked) {
+    return { hasAssistantName: hasSalesAssistantCol, hasSaleDate: hasSalesSaleDateCol };
+  }
+  salesColsChecked = true;
   try {
     const info = await db.prepare('PRAGMA table_info(sales)').all();
     const cols = new Set(
       (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
     );
     if (!cols.has('assistant_name')) {
-      await db.prepare('ALTER TABLE sales ADD COLUMN assistant_name TEXT').run();
+      try {
+        await db.prepare('ALTER TABLE sales ADD COLUMN assistant_name TEXT').run();
+        hasSalesAssistantCol = true;
+      } catch {
+        hasSalesAssistantCol = false;
+      }
+    } else {
+      hasSalesAssistantCol = true;
     }
-    hasSalesAssistantCol = true;
+
+    if (!cols.has('sale_date')) {
+      try {
+        await db.prepare('ALTER TABLE sales ADD COLUMN sale_date TEXT').run();
+        hasSalesSaleDateCol = true;
+      } catch {
+        hasSalesSaleDateCol = false;
+      }
+    } else {
+      hasSalesSaleDateCol = true;
+    }
   } catch {
     hasSalesAssistantCol = false;
+    hasSalesSaleDateCol = false;
   }
-  return hasSalesAssistantCol;
+  return { hasAssistantName: hasSalesAssistantCol, hasSaleDate: hasSalesSaleDateCol };
+}
+
+let saleEditReqColsChecked = false;
+let hasSaleEditReqDateCols = false;
+
+async function ensureSaleEditRequestsExtendedColumns(db: any): Promise<boolean> {
+  if (saleEditReqColsChecked) return hasSaleEditReqDateCols;
+  saleEditReqColsChecked = true;
+  try {
+    const info = await db.prepare('PRAGMA table_info(sale_edit_requests)').all();
+    const cols = new Set(
+      (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+    );
+    if (!cols.has('original_sale_date')) {
+      await db.prepare('ALTER TABLE sale_edit_requests ADD COLUMN original_sale_date TEXT').run();
+    }
+    if (!cols.has('new_sale_date')) {
+      await db.prepare('ALTER TABLE sale_edit_requests ADD COLUMN new_sale_date TEXT').run();
+    }
+    hasSaleEditReqDateCols = true;
+  } catch {
+    hasSaleEditReqDateCols = false;
+  }
+  return hasSaleEditReqDateCols;
 }
 
 async function insertMovementOnly(db: any, movement: any) {
@@ -1379,8 +1457,49 @@ async function createSale(db: any, sale: any) {
     await validateSaleItemsStockAvailability(db, sale.shopName, items);
   }
 
-  const assistantColOk = await ensureSalesAssistantColumn(db);
-  if (assistantColOk) {
+  const { hasAssistantName, hasSaleDate } = await ensureSalesExtendedColumns(db);
+  const resolvedSaleDate =
+    sale.saleDate ||
+    (sale.createdAt ? String(sale.createdAt).slice(0, 10) : now.slice(0, 10));
+
+  if (hasAssistantName && hasSaleDate) {
+    await db
+      .prepare(
+        `
+      INSERT INTO sales (
+        id, receipt_number, shop_id, shop_name, seller_id, seller_name, assistant_name,
+        subtotal, discount, tax, total, cost_of_goods, gross_profit,
+        payment_method, amount_received, change, status, notes, sale_date, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `
+      )
+      .bind(
+        sale.id,
+        sale.receiptNumber,
+        sale.shopId,
+        sale.shopName || null,
+        sale.sellerId,
+        sale.sellerName,
+        sale.assistantName || null,
+        sale.subtotal || 0,
+        sale.discount || 0,
+        sale.tax || 0,
+        sale.total || 0,
+        sale.costOfGoods || 0,
+        sale.grossProfit || 0,
+        sale.paymentMethod,
+        sale.amountReceived || 0,
+        sale.change || 0,
+        sale.status || 'COMPLETED',
+        sale.notes || null,
+        resolvedSaleDate,
+        sale.createdAt || now,
+        now
+      )
+      .run();
+  } else if (hasAssistantName) {
     await db
       .prepare(
         `
@@ -1412,6 +1531,42 @@ async function createSale(db: any, sale: any) {
         sale.change || 0,
         sale.status || 'COMPLETED',
         sale.notes || null,
+        sale.createdAt || now,
+        now
+      )
+      .run();
+  } else if (hasSaleDate) {
+    await db
+      .prepare(
+        `
+      INSERT INTO sales (
+        id, receipt_number, shop_id, shop_name, seller_id, seller_name,
+        subtotal, discount, tax, total, cost_of_goods, gross_profit,
+        payment_method, amount_received, change, status, notes, sale_date, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `
+      )
+      .bind(
+        sale.id,
+        sale.receiptNumber,
+        sale.shopId,
+        sale.shopName || null,
+        sale.sellerId,
+        sale.sellerName,
+        sale.subtotal || 0,
+        sale.discount || 0,
+        sale.tax || 0,
+        sale.total || 0,
+        sale.costOfGoods || 0,
+        sale.grossProfit || 0,
+        sale.paymentMethod,
+        sale.amountReceived || 0,
+        sale.change || 0,
+        sale.status || 'COMPLETED',
+        sale.notes || null,
+        resolvedSaleDate,
         sale.createdAt || now,
         now
       )
@@ -1560,31 +1715,58 @@ async function updateSale(db: any, sale: any) {
 
   await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(sale.id).run();
 
-  await db
-    .prepare(
-      `
-    UPDATE sales SET
-      subtotal = ?, discount = ?, total = ?, cost_of_goods = ?, gross_profit = ?,
-      amount_received = ?, change = ?, notes = ?, 
-      sale_date = ?, 
-      updated_at = ?
-    WHERE id = ?
-  `
-    )
-    .bind(
-      sale.subtotal || 0,
-      sale.discount || 0,
-      sale.total || 0,
-      sale.costOfGoods || 0,
-      sale.grossProfit || 0,
-      sale.amountReceived || 0,
-      sale.change || 0,
-      sale.notes || null,
-      sale.saleDate || (sale.createdAt ? sale.createdAt.slice(0, 10) : null),
-      now,
-      sale.id
-    )
-    .run();
+  const { hasSaleDate } = await ensureSalesExtendedColumns(db);
+  if (hasSaleDate) {
+    await db
+      .prepare(
+        `
+      UPDATE sales SET
+        subtotal = ?, discount = ?, total = ?, cost_of_goods = ?, gross_profit = ?,
+        amount_received = ?, change = ?, notes = ?,
+        sale_date = ?,
+        updated_at = ?
+      WHERE id = ?
+    `
+      )
+      .bind(
+        sale.subtotal || 0,
+        sale.discount || 0,
+        sale.total || 0,
+        sale.costOfGoods || 0,
+        sale.grossProfit || 0,
+        sale.amountReceived || 0,
+        sale.change || 0,
+        sale.notes || null,
+        sale.saleDate || (sale.createdAt ? String(sale.createdAt).slice(0, 10) : null),
+        now,
+        sale.id
+      )
+      .run();
+  } else {
+    await db
+      .prepare(
+        `
+      UPDATE sales SET
+        subtotal = ?, discount = ?, total = ?, cost_of_goods = ?, gross_profit = ?,
+        amount_received = ?, change = ?, notes = ?,
+        updated_at = ?
+      WHERE id = ?
+    `
+      )
+      .bind(
+        sale.subtotal || 0,
+        sale.discount || 0,
+        sale.total || 0,
+        sale.costOfGoods || 0,
+        sale.grossProfit || 0,
+        sale.amountReceived || 0,
+        sale.change || 0,
+        sale.notes || null,
+        now,
+        sale.id
+      )
+      .run();
+  }
 
   for (const item of newItems) {
     await db
@@ -2844,35 +3026,70 @@ async function deletePurchase(db: any, payload: any) {
 // ──────────────────────────────────────────────────────────
 
 async function createSaleEditRequest(db: any, request: any) {
-  await db
-    .prepare(
-      `
-    INSERT INTO sale_edit_requests (
-      id, sale_id, requested_by_user_id, requested_by_name,
-      original_values, new_values, reason, status,
-      reviewed_by_user_id, reviewed_by_name, review_note,
-      created_at, reviewed_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO NOTHING
-  `
-    )
-    .bind(
-      request.id,
-      request.saleId,
-      request.requestedByUserId,
-      request.requestedByName,
-      JSON.stringify(request.originalValues),
-      JSON.stringify(request.newValues),
-      request.reason,
-      request.status || 'PENDING',
-      request.reviewedByUserId || null,
-      request.reviewedByName || null,
-      request.reviewNote || null,
-      request.createdAt || new Date().toISOString(),
-      request.reviewedAt || null
-    )
-    .run();
+  const hasDateCols = await ensureSaleEditRequestsExtendedColumns(db);
+  if (hasDateCols) {
+    await db
+      .prepare(
+        `
+      INSERT INTO sale_edit_requests (
+        id, sale_id, requested_by_user_id, requested_by_name,
+        original_values, new_values, original_sale_date, new_sale_date,
+        reason, status, reviewed_by_user_id, reviewed_by_name, review_note,
+        created_at, reviewed_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `
+      )
+      .bind(
+        request.id,
+        request.saleId,
+        request.requestedByUserId,
+        request.requestedByName,
+        JSON.stringify(request.originalValues),
+        JSON.stringify(request.newValues),
+        request.originalSaleDate || null,
+        request.newSaleDate || null,
+        request.reason,
+        request.status || 'PENDING',
+        request.reviewedByUserId || null,
+        request.reviewedByName || null,
+        request.reviewNote || null,
+        request.createdAt || new Date().toISOString(),
+        request.reviewedAt || null
+      )
+      .run();
+  } else {
+    await db
+      .prepare(
+        `
+      INSERT INTO sale_edit_requests (
+        id, sale_id, requested_by_user_id, requested_by_name,
+        original_values, new_values, reason, status,
+        reviewed_by_user_id, reviewed_by_name, review_note,
+        created_at, reviewed_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `
+      )
+      .bind(
+        request.id,
+        request.saleId,
+        request.requestedByUserId,
+        request.requestedByName,
+        JSON.stringify(request.originalValues),
+        JSON.stringify(request.newValues),
+        request.reason,
+        request.status || 'PENDING',
+        request.reviewedByUserId || null,
+        request.reviewedByName || null,
+        request.reviewNote || null,
+        request.createdAt || new Date().toISOString(),
+        request.reviewedAt || null
+      )
+      .run();
+  }
 }
 
 async function reviewSaleEditRequest(db: any, request: any) {
@@ -2996,28 +3213,58 @@ async function reviewSaleEditRequest(db: any, request: any) {
         nowIso: now,
       });
 
-      await db
-        .prepare(
-          `
-        UPDATE sales SET
-          subtotal = ?, discount = ?, total = ?,
-          cost_of_goods = ?, gross_profit = ?,
-          amount_received = ?, change = ?, updated_at = ?
-        WHERE id = ?
-      `
-        )
-        .bind(
-          newValues.subtotal || 0,
-          newValues.discount || 0,
-          newValues.total || 0,
-          newValues.costOfGoods || 0,
-          newValues.grossProfit || 0,
-          newValues.amountReceived || 0,
-          newValues.change || 0,
-          now,
-          saleId
-        )
-        .run();
+      const { hasSaleDate } = await ensureSalesExtendedColumns(db);
+      const requestedNewSaleDate =
+        editRequest.new_sale_date || newValues?.saleDate || undefined;
+
+      if (hasSaleDate && requestedNewSaleDate) {
+        await db
+          .prepare(
+            `
+          UPDATE sales SET
+            subtotal = ?, discount = ?, total = ?,
+            cost_of_goods = ?, gross_profit = ?,
+            amount_received = ?, change = ?, sale_date = ?, updated_at = ?
+          WHERE id = ?
+        `
+          )
+          .bind(
+            newValues.subtotal || 0,
+            newValues.discount || 0,
+            newValues.total || 0,
+            newValues.costOfGoods || 0,
+            newValues.grossProfit || 0,
+            newValues.amountReceived || 0,
+            newValues.change || 0,
+            requestedNewSaleDate,
+            now,
+            saleId
+          )
+          .run();
+      } else {
+        await db
+          .prepare(
+            `
+          UPDATE sales SET
+            subtotal = ?, discount = ?, total = ?,
+            cost_of_goods = ?, gross_profit = ?,
+            amount_received = ?, change = ?, updated_at = ?
+          WHERE id = ?
+        `
+          )
+          .bind(
+            newValues.subtotal || 0,
+            newValues.discount || 0,
+            newValues.total || 0,
+            newValues.costOfGoods || 0,
+            newValues.grossProfit || 0,
+            newValues.amountReceived || 0,
+            newValues.change || 0,
+            now,
+            saleId
+          )
+          .run();
+      }
 
       console.log('[reviewSaleEditRequest] ✅ Applied edit to sale:', saleId);
     }
@@ -3710,7 +3957,66 @@ async function deleteCustomerRecord(db: any, payload: any) {
   await db.prepare('DELETE FROM customer_records WHERE id = ?').bind(id).run();
 }
 
+async function syncDebtPaymentsSafe(db: any, debt: any) {
+  if (!debt?.id || !Array.isArray(debt.payments) || debt.payments.length === 0) {
+    return;
+  }
+  try {
+    const info = await db.prepare('PRAGMA table_info(debt_payments)').all();
+    const cols = new Set(
+      (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+    );
+    if (!cols.has('id') || !cols.has('debt_id') || !cols.has('amount')) {
+      return;
+    }
+
+    for (const p of debt.payments) {
+      if (!p?.id) continue;
+      const colNames: string[] = ['id', 'debt_id', 'amount'];
+      const colValues: any[] = [p.id, debt.id, Number(p.amount) || 0];
+
+      const candidateFields: Array<[string, any]> = [
+        ['payment_date', p.paymentDate || p.date || new Date().toISOString().slice(0, 10)],
+        ['date', p.paymentDate || p.date || new Date().toISOString().slice(0, 10)],
+        ['payment_method', p.paymentMethod || 'CASH'],
+        ['paid_by_user_id', p.paidByUserId || null],
+        ['paid_by_name', p.paidByName || p.recordedBy || null],
+        ['recorded_by_user_id', p.paidByUserId || null],
+        ['recorded_by_name', p.paidByName || p.recordedBy || null],
+        ['notes', p.notes || null],
+        ['remaining_after', p.remainingAfter !== undefined ? Number(p.remainingAfter) : null],
+        ['created_at', p.createdAt || new Date().toISOString()],
+      ];
+
+      for (const [col, val] of candidateFields) {
+        if (cols.has(col)) {
+          colNames.push(col);
+          colValues.push(val);
+        }
+      }
+
+      const placeholders = colNames.map(() => '?').join(', ');
+      await db
+        .prepare(
+          `INSERT INTO debt_payments (${colNames.join(', ')}) VALUES (${placeholders}) ON CONFLICT(id) DO NOTHING`
+        )
+        .bind(...colValues)
+        .run();
+    }
+  } catch {
+    // Non-fatal: preserve mobile & legacy D1 schema compatibility
+  }
+}
+
 async function createDebt(db: any, debt: any) {
+  const amountVal = Number(debt.amount ?? 0);
+  const paidVal = Number(debt.paidAmount ?? 0);
+  const remainingVal =
+    debt.remainingAmount !== undefined && debt.remainingAmount !== null
+      ? Number(debt.remainingAmount)
+      : Math.max(0, amountVal - paidVal);
+  const nowIso = new Date().toISOString();
+
   await db
     .prepare(
       `
@@ -3734,9 +4040,9 @@ async function createDebt(db: any, debt: any) {
       debt.type,
       debt.debtorName,
       debt.productDescription || null,
-      debt.amount || 0,
-      debt.paidAmount || 0,
-      debt.remainingAmount || debt.amount || 0,
+      amountVal,
+      paidVal,
+      remainingVal,
       debt.dueDate || null,
       debt.contact || null,
       debt.notes || null,
@@ -3744,13 +4050,22 @@ async function createDebt(db: any, debt: any) {
       debt.createdByUserId,
       debt.createdByName,
       debt.shopId || null,
-      debt.createdAt || new Date().toISOString(),
-      debt.updatedAt || new Date().toISOString()
+      debt.createdAt || nowIso,
+      debt.updatedAt || nowIso
     )
     .run();
+
+  await syncDebtPaymentsSafe(db, debt);
 }
 
 async function updateDebt(db: any, debt: any) {
+  const amountVal = Number(debt.amount ?? 0);
+  const paidVal = Number(debt.paidAmount ?? 0);
+  const remainingVal =
+    debt.remainingAmount !== undefined && debt.remainingAmount !== null
+      ? Number(debt.remainingAmount)
+      : Math.max(0, amountVal - paidVal);
+
   await db
     .prepare(
       `
@@ -3765,9 +4080,9 @@ async function updateDebt(db: any, debt: any) {
       debt.type,
       debt.debtorName,
       debt.productDescription || null,
-      debt.amount || 0,
-      debt.paidAmount || 0,
-      debt.remainingAmount || 0,
+      amountVal,
+      paidVal,
+      remainingVal,
       debt.dueDate || null,
       debt.contact || null,
       debt.notes || null,
@@ -3776,6 +4091,8 @@ async function updateDebt(db: any, debt: any) {
       debt.id
     )
     .run();
+
+  await syncDebtPaymentsSafe(db, debt);
 }
 
 // ──────────────────────────────────────────────────────────

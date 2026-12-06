@@ -126,6 +126,31 @@ class MemoryDatabase {
     this.notify();
   }
 
+  public hydrateFromCache(cached: Partial<DatabaseState>): void {
+    this.runBatch(() => {
+      if (!this.memoryCache) this.init();
+      const target = this.memoryCache!;
+      if (Array.isArray(cached.shops)) target.shops = cached.shops;
+      if (Array.isArray(cached.stores)) target.stores = cached.stores;
+      if (Array.isArray(cached.users)) target.users = cached.users;
+      if (Array.isArray(cached.categories)) target.categories = cached.categories;
+      if (Array.isArray(cached.products)) target.products = cached.products;
+      if (Array.isArray(cached.sales)) target.sales = cached.sales;
+      if (Array.isArray(cached.purchases)) target.purchases = cached.purchases;
+      if (Array.isArray(cached.purchaseReturns)) target.purchaseReturns = cached.purchaseReturns;
+      if (Array.isArray(cached.expenses)) target.expenses = cached.expenses;
+      if (Array.isArray(cached.movements)) target.movements = cached.movements;
+      if (cached.settings && typeof cached.settings === 'object') target.settings = cached.settings;
+      if (Array.isArray(cached.debts)) target.debts = cached.debts;
+      if (Array.isArray(cached.saleEditRequests)) target.saleEditRequests = cached.saleEditRequests;
+      if (Array.isArray(cached.stockTransfers)) target.stockTransfers = cached.stockTransfers;
+      if (Array.isArray(cached.customerRecords)) target.customerRecords = cached.customerRecords;
+      if (Array.isArray(cached.productAuditLogs)) target.productAuditLogs = cached.productAuditLogs;
+      this.cloudLoaded = true;
+      this.pendingNotify = true;
+    });
+  }
+
   public getState(): DatabaseState {
     if (!this.memoryCache) {
       return this.init();

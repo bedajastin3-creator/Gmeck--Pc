@@ -4,6 +4,7 @@ import { User, UserRole, SellerPermissions } from '../types';
 import { hashPassword, verifyPassword, generateUUID } from '../utils/crypto';
 import { CloudflareApi } from './cloudflareApi';
 import { SyncService } from './syncService';
+import { PersistentCacheService } from './persistentCacheService';
 import { getShopAdminShopIds, hasAdminAccess, isPlatformAdmin, isShopAdmin } from '../utils/permissions';
 
 const AUTH_STORAGE_KEY = 'omnibiz_active_session_v1';
@@ -39,15 +40,18 @@ export class AuthService {
     const trimmedUsername = username.trim().toLowerCase();
 
     try {
-      // Always pull fresh users and cloud state first so roles/permissions/passwords are authoritative
-      const pullResult = await CloudflareApi.pullSync();
-      if (!pullResult?.success || !pullResult?.data) {
+      if (!db.isCloudLoaded()) {
+        await PersistentCacheService.hydrateMemoryDb();
+      }
+      // Pull incremental updates (or full on first-ever login on an empty cache)
+      // so roles/permissions/passwords stay authoritative without re-downloading cached history.
+      const pullResult = await SyncService.pullFromCloud({ forceFull: false });
+      if (!pullResult?.success) {
         return {
           success: false,
           error: pullResult?.error || 'Could not reach cloud database. Wait for internet connection.',
         };
       }
-      SyncService.applyCloudData(pullResult.data, true);
     } catch (err: any) {
       return {
         success: false,

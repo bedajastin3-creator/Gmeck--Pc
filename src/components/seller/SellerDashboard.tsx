@@ -29,16 +29,9 @@ export const SellerDashboard: React.FC = () => {
 
   useEffect(() => {
     if (!currentUser) return;
-    let mounted = true;
-    pullLatestNow(true);
-    const timer = window.setInterval(() => {
-      if (!mounted || document.visibilityState === 'hidden') return;
-      pullLatestNow(true);
-    }, 30000);
-    return () => {
-      mounted = false;
-      window.clearInterval(timer);
-    };
+    if (document.visibilityState !== 'hidden') {
+      void pullLatestNow(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id]);
 

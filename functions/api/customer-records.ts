@@ -1,4 +1,5 @@
 // functions/api/customer-records.ts
+import { bumpSyncRevision } from '../../shared/syncWatermark';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -339,6 +340,8 @@ export async function onRequestPost(context: any) {
         .bind(id, customerName, phoneNumber, JSON.stringify(imageUrls), createdAt, now)
         .run();
     }
+
+    await bumpSyncRevision(env.DB);
 
     return jsonResponse(
       {

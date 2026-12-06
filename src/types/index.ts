@@ -443,9 +443,15 @@ export interface BusinessSettings {
 export interface CustomerRecordItem {
   productId?: string;
   productName: string;
+  variation?: string;
+  sku?: string;
+  unit?: string;
   quantity: number;
+  purchasePrice?: number;
   unitPrice?: number;
   total?: number;
+  imageUrls?: string[];
+  imei?: string;
 }
 
 export interface CustomerRecord {
@@ -453,6 +459,7 @@ export interface CustomerRecord {
   customerName: string;
   phoneNumber: string;
   imageUrls: string[];
+  imei?: string;
   saleId?: string;
   receiptNumber?: string;
   shopId?: string;
@@ -641,6 +648,8 @@ export interface DebtRecord {
   createdByUserId: string;
   createdByName: string;
   shopId?: string; // Optional context tag
+  purchaseId?: string; // Derived or linked Purchase ID for supplier credit purchases
+  purchaseNumber?: string; // Derived or linked PO #
   createdAt: string;
   updatedAt: string;
 }

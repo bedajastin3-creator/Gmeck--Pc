@@ -1,5 +1,5 @@
-import React, { useState, useRef } from 'react';
-import { Palette, KeyRound, Check, Lock, ShieldCheck, User, Camera, Upload } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { Palette, KeyRound, Check, Lock, ShieldCheck, User, Camera, Upload, UserCheck, Store } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SellerService } from '../../services/sellerService';
 import { AuthService } from '../../services/authService';
@@ -7,11 +7,37 @@ import { CloudflareApi } from '../../services/cloudflareApi';
 import { SyncService } from '../../services/syncService';
 import { db } from '../../db/storage';
 import { SELLER_COLORS } from '../../utils/colors';
-import { hasAdminAccess } from '../../utils/permissions';
+import {
+  getAdminManagedShops,
+  hasAdminAccess,
+  isCustomerDetailsEnabledForShop,
+} from '../../utils/permissions';
 
 export const SellerSettings: React.FC = () => {
-  const { currentUser, addToast, sellerColor, refreshUser } = useApp();
+  const {
+    currentUser,
+    dbState,
+    addToast,
+    sellerColor,
+    refreshUser,
+    updateSettings,
+    refreshSettingsFromCloud,
+  } = useApp();
   const isAdminUser = hasAdminAccess(currentUser);
+  const managedShops = isAdminUser
+    ? getAdminManagedShops(currentUser, dbState.shops || [])
+    : [];
+  const enableSalesAssistant = Boolean(dbState.settings.enableSalesAssistant);
+  const allManagedCustomerDetailsOn =
+    managedShops.length > 0 &&
+    managedShops.every(sh => isCustomerDetailsEnabledForShop(dbState.settings, sh.id));
+  const [isTogglingAssistant, setIsTogglingAssistant] = useState(false);
+  const [isTogglingCustomer, setIsTogglingCustomer] = useState(false);
+
+  useEffect(() => {
+    void refreshSettingsFromCloud();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Password state
   const [currentPassword, setCurrentPassword] = useState('');
@@ -133,6 +159,82 @@ export const SellerSettings: React.FC = () => {
     }
   };
 
+  const handleToggleSalesAssistant = async () => {
+    if (isTogglingAssistant) return;
+    setIsTogglingAssistant(true);
+    const nextValue = !enableSalesAssistant;
+    const res = await updateSettings({ enableSalesAssistant: nextValue });
+    setIsTogglingAssistant(false);
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+    addToast({
+      type: nextValue ? 'success' : 'info',
+      title: nextValue ? 'Jina la Muuzaji Imewashwa' : 'Jina la Muuzaji Imezimwa',
+      description: nextValue
+        ? 'Sehemu ya Jina la Muuzaji sasa inaonekana kwenye New Sale.'
+        : 'Sehemu ya Jina la Muuzaji imezimwa kwenye New Sale.',
+    });
+  };
+
+  const handleToggleCustomerDetailsManaged = async () => {
+    if (isTogglingCustomer || managedShops.length === 0) return;
+    setIsTogglingCustomer(true);
+    const nextValue = !allManagedCustomerDetailsOn;
+    const patch: Record<string, boolean> = {};
+    for (const sh of managedShops) {
+      patch[sh.id] = nextValue;
+    }
+    const res = await updateSettings({ customerDetailsByShopPatch: patch });
+    setIsTogglingCustomer(false);
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+    addToast({
+      type: nextValue ? 'success' : 'info',
+      title: nextValue ? 'Taarifa za Mteja Imewashwa' : 'Taarifa za Mteja Imezimwa',
+      description: nextValue
+        ? 'Wauzaji kwenye maduka unayosimamia sasa watajaza Taarifa za Mteja na kupiga picha za bidhaa.'
+        : 'Sehemu ya Taarifa za Mteja imezimwa kwa maduka unayosimamia.',
+    });
+  };
+
+  const handleToggleCustomerDetailsForShop = async (shopId: string, shopName: string) => {
+    if (isTogglingCustomer) return;
+    setIsTogglingCustomer(true);
+    const currentVal = isCustomerDetailsEnabledForShop(dbState.settings, shopId);
+    const nextVal = !currentVal;
+    const res = await updateSettings({
+      customerDetailsByShopPatch: { [shopId]: nextVal },
+    });
+    setIsTogglingCustomer(false);
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+    addToast({
+      type: nextVal ? 'success' : 'info',
+      title: `${shopName}: ${nextVal ? 'ON' : 'OFF'}`,
+      description: nextVal
+        ? `Wauzaji wote chini ya ${shopName} sasa watatumia Taarifa za Mteja.`
+        : `Taarifa za Mteja imezimwa kwa wauzaji wa ${shopName}.`,
+    });
+  };
+
   const handleColorChange = async (colorId: string) => {
     const res = await SellerService.updateSellerColor(currentUser.id, colorId, currentUser);
     if (res.success) {
@@ -201,8 +303,8 @@ export const SellerSettings: React.FC = () => {
         <h2 className="text-xl font-bold text-white tracking-tight">Account Preferences</h2>
         <p className="text-xs text-slate-400 mt-0.5">
           {isAdminUser
-            ? 'Customize your profile appearance and manage account authentication'
-            : 'Choose your personal theme color for the POS terminal'}
+            ? 'Customize your profile appearance, manage authentication, and configure Sales Assistant'
+            : 'Choose your personal theme color and toggle Sales Assistant (Jina la Muuzaji)'}
         </p>
       </div>
 
@@ -277,6 +379,154 @@ export const SellerSettings: React.FC = () => {
               </button>
             </div>
           </>
+        )}
+
+        {/* Sales Assistant (Jina la Muuzaji) Toggle — Visible to Sellers */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                  enableSalesAssistant
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                    : 'bg-slate-800 border-slate-700 text-slate-400'
+                }`}
+              >
+                <UserCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-xs sm:text-sm font-bold text-white uppercase tracking-wider">
+                    Sales Assistant (Jina la Muuzaji)
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                      enableSalesAssistant
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {enableSalesAssistant ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  When enabled, the <span className="text-slate-200 font-medium">Jina la Muuzaji</span> field appears above payment methods in New Sale so you can record who assisted with each sale.
+                </p>
+              </div>
+            </div>
+
+            <button
+              id="seller-toggle-sales-assistant-btn"
+              type="button"
+              role="switch"
+              aria-checked={enableSalesAssistant}
+              disabled={isTogglingAssistant}
+              onClick={handleToggleSalesAssistant}
+              className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 self-end sm:self-center disabled:opacity-60 ${
+                enableSalesAssistant
+                  ? 'bg-emerald-600 border-emerald-500'
+                  : 'bg-slate-800 border-slate-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform ${
+                  enableSalesAssistant ? 'translate-x-7' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        {/* Taarifa za Mteja (Customer Details & Photos) — Shop Admins only (hidden for regular sellers) */}
+        {isAdminUser && managedShops.length > 0 && (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xl">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                    allManagedCustomerDetailsOn
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                      : 'bg-slate-800 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <Camera className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-xs sm:text-sm font-bold text-white uppercase tracking-wider">
+                      Taarifa za Mteja (Customer Details &amp; Photos)
+                    </h3>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                        allManagedCustomerDetailsOn
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {allManagedCustomerDetailsOn ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                    When enabled for your shops, sellers must fill <span className="text-slate-200 font-medium">Jina la Mteja</span>, <span className="text-slate-200 font-medium">Namba ya Simu</span>, and capture up to <span className="text-slate-200 font-medium">3 product photos</span> before completing an order.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                id="shop-admin-toggle-customer-details-btn"
+                type="button"
+                role="switch"
+                aria-checked={allManagedCustomerDetailsOn}
+                disabled={isTogglingCustomer}
+                onClick={handleToggleCustomerDetailsManaged}
+                className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 self-end sm:self-center disabled:opacity-60 ${
+                  allManagedCustomerDetailsOn
+                    ? 'bg-emerald-600 border-emerald-500'
+                    : 'bg-slate-800 border-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform ${
+                    allManagedCustomerDetailsOn ? 'translate-x-7' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="mt-4 pt-3.5 border-t border-slate-800/80">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                Hali kwa Kila Duka (Maduka Unayosimamia)
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {managedShops.map(shop => {
+                  const shopOn = isCustomerDetailsEnabledForShop(dbState.settings, shop.id);
+                  return (
+                    <button
+                      key={shop.id}
+                      type="button"
+                      disabled={isTogglingCustomer}
+                      onClick={() => handleToggleCustomerDetailsForShop(shop.id, shop.name)}
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-semibold transition active:scale-95 disabled:opacity-60 ${
+                        shopOn
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      <Store className="w-3.5 h-3.5 shrink-0" />
+                      <span>{shop.name}</span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                          shopOn ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {shopOn ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         )}
 
         {/* Account Color Palette Picker (Requirement #7) */}

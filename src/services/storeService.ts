@@ -1005,6 +1005,69 @@ export class StoreService {
     }
 
     const now = new Date().toISOString();
+
+    const sameItems =
+      existing.items.length === payload.items.length &&
+      existing.items.every((oldItem, idx) => {
+        const nextItem = payload.items[idx];
+        return (
+          nextItem &&
+          oldItem.productId === nextItem.productId &&
+          Number(oldItem.quantity) === Number(nextItem.quantity) &&
+          Number(oldItem.unitPrice) === Number(nextItem.unitPrice)
+        );
+      });
+
+    const isDateOnlyChange =
+      existing.sourceType === payload.sourceType &&
+      existing.sourceId === payload.sourceId &&
+      existing.destType === payload.destType &&
+      existing.destId === payload.destId &&
+      existing.status === (payload.status || existing.status) &&
+      Number(existing.shippingCharges || 0) ===
+        Math.max(0, Number(payload.shippingCharges || 0) || 0) &&
+      (existing.notice || '') === (payload.notice?.trim() || '') &&
+      sameItems;
+
+    if (isDateOnlyChange) {
+      const updatedTransfer: StockTransfer = {
+        ...existing,
+        transferDate: payload.transferDate || existing.transferDate,
+        updatedAt: now,
+      };
+
+      const commitDateOnly = await SyncService.commitOperation({
+        operation: 'UPSERT_STOCK_TRANSFER',
+        entityType: 'STOCK_TRANSFER',
+        entityId: updatedTransfer.id,
+        payload: updatedTransfer,
+      });
+      if (!commitDateOnly.success) {
+        return {
+          success: false,
+          error: commitDateOnly.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+        };
+      }
+
+      const nextTransfers = [...transfers];
+      nextTransfers[existingIdx] = updatedTransfer;
+      db.saveStockTransfers(nextTransfers);
+
+      db.addAuditLog({
+        id: generateUUID(),
+        userId: currentUser.id,
+        userName: currentUser.name,
+        action: 'UPDATE_STOCK_TRANSFER',
+        details: `Updated transfer date for ${updatedTransfer.transferNumber} to ${updatedTransfer.transferDate}`,
+        entityType: 'STOCK_TRANSFER',
+        entityId: updatedTransfer.id,
+        shopId: updatedTransfer.sourceShopId,
+        timestamp: now,
+      });
+
+      return { success: true, transfer: updatedTransfer };
+    }
+
     const workingProducts = db.getProducts().map(p => ({ ...p }));
 
     // 1. Reverse previous COMPLETED stock balances on workingProducts first

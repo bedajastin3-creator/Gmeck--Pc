@@ -1004,45 +1004,100 @@ function buildSalesReportDoc(
     totalProfit: number;
   }
 
-  const saleItemRows: SoldItemEntryRow[] = [];
-  let computedSalesSum = 0;
-  let computedProfitSum = 0;
-
-  for (const sale of sales) {
-    if (sale.status !== 'COMPLETED') continue;
-    const rawItemsTotal = (sale.items || []).reduce((s, it) => s + (Number(it.total) || 0), 0);
-    const scale =
-      rawItemsTotal > 0 && Number.isFinite(sale.total)
-        ? Math.max(0, Number(sale.total) || 0) / rawItemsTotal
-        : 1;
-
-    for (const item of sale.items || []) {
-      const qty = Number(item.quantity) || 0;
-      if (qty <= 0) continue;
-
-      const matchedProd = item.productId ? productById.get(item.productId) : undefined;
-      const baseName = (matchedProd?.name || item.productName || 'Unnamed Product').trim();
-      const fullName =
-        matchedProd?.variation && !baseName.toLowerCase().includes(matchedProd.variation.toLowerCase())
-          ? `${baseName} (${matchedProd.variation})`
-          : baseName;
-
-      const itemRev = (Number(item.total) || 0) * scale;
-      const itemCost = (Number(item.purchasePrice ?? matchedProd?.purchasePrice) || 0) * qty;
-      const itemProfit = itemRev - itemCost;
-
-      computedSalesSum += itemRev;
-      computedProfitSum += itemProfit;
-
-      saleItemRows.push({
-        productName: fullName,
-        qtySold: qty,
-        unit: matchedProd?.unit,
-        totalSales: itemRev,
-        totalProfit: itemProfit,
-      });
+  const getAccountingYMD = (sale: Sale): string => {
+    const sd = typeof sale.saleDate === 'string' ? sale.saleDate.trim() : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(sd)) return sd;
+    if (sale.createdAt) {
+      const parsed = new Date(sale.createdAt);
+      if (!Number.isNaN(parsed.getTime())) {
+        const y = parsed.getFullYear();
+        const m = String(parsed.getMonth() + 1).padStart(2, '0');
+        const d = String(parsed.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+      return String(sale.createdAt).slice(0, 10);
     }
-  }
+    return new Date().toISOString().slice(0, 10);
+  };
+
+  const parseYMD = (ymd: string): Date | null => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+    if (!m) return null;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  };
+
+  const formatDayHeader = (ymd: string): string => {
+    const d = parseYMD(ymd);
+    if (!d) return ymd;
+    const weekday = d.toLocaleDateString('en-US', { weekday: 'long' });
+    const human = d.toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' });
+    return `${weekday} — ${human}`;
+  };
+
+  const getWeekMeta = (ymd: string) => {
+    const d = parseYMD(ymd);
+    if (!d) return { weekKey: ymd, weekIndex: 1, label: 'Week 1' };
+    const year = d.getFullYear();
+    const month = d.getMonth();
+    const dayOfMonth = d.getDate();
+    const first = new Date(year, month, 1);
+    const firstOffset = (first.getDay() + 6) % 7;
+    const weekIndex = Math.floor((dayOfMonth - 1 + firstOffset) / 7) + 1;
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const rawStart = 1 + (weekIndex - 1) * 7 - firstOffset;
+    const sDay = Math.max(1, rawStart);
+    const eDay = Math.min(daysInMonth, rawStart + 6);
+    const fmt = (dn: number) =>
+      new Date(year, month, dn).toLocaleDateString(undefined, { day: '2-digit', month: 'short' });
+    const span = sDay === eDay ? fmt(sDay) : `${fmt(sDay)} – ${fmt(eDay)}`;
+    return {
+      weekKey: `${year}-${String(month + 1).padStart(2, '0')}:W${String(weekIndex).padStart(2, '0')}`,
+      weekIndex,
+      label: `Week ${weekIndex} (${span})`,
+    };
+  };
+
+  const buildRowsForSales = (list: Sale[]): SoldItemEntryRow[] => {
+    const rows: SoldItemEntryRow[] = [];
+    for (const sale of list) {
+      if (sale.status !== 'COMPLETED') continue;
+      const rawItemsTotal = (sale.items || []).reduce((s, it) => s + (Number(it.total) || 0), 0);
+      const scale =
+        rawItemsTotal > 0 && Number.isFinite(Number(sale.total))
+          ? Math.max(0, Number(sale.total) || 0) / rawItemsTotal
+          : 1;
+
+      for (const item of sale.items || []) {
+        const qty = Number(item.quantity) || 0;
+        if (qty <= 0) continue;
+
+        const matchedProd = item.productId ? productById.get(item.productId) : undefined;
+        const baseName = (matchedProd?.name || item.productName || 'Unnamed Product').trim();
+        const fullName =
+          matchedProd?.variation && !baseName.toLowerCase().includes(matchedProd.variation.toLowerCase())
+            ? `${baseName} (${matchedProd.variation})`
+            : baseName;
+
+        const itemRev = (Number(item.total) || 0) * scale;
+        const itemCost = (Number(item.purchasePrice ?? matchedProd?.purchasePrice) || 0) * qty;
+        const itemProfit = itemRev - itemCost;
+
+        rows.push({
+          productName: fullName,
+          qtySold: qty,
+          unit: matchedProd?.unit,
+          totalSales: itemRev,
+          totalProfit: itemProfit,
+        });
+      }
+    }
+    return rows;
+  };
+
+  const completedSales = sales.filter(s => s.status === 'COMPLETED');
+  const saleItemRows = buildRowsForSales(completedSales);
+  const computedSalesSum = saleItemRows.reduce((s, r) => s + r.totalSales, 0);
+  const computedProfitSum = saleItemRows.reduce((s, r) => s + r.totalProfit, 0);
 
   const totalUnitsSold = saleItemRows.reduce((s, r) => s + r.qtySold, 0);
   const displayTotalRevenue =
@@ -1054,7 +1109,6 @@ function buildSalesReportDoc(
       ? meta.totalProfit
       : computedProfitSum;
 
-  // Summary strip matching Remained Products design
   const y0 = doc.getY();
   doc.drawRect(doc.marginLeft, y0 - 40, doc.contentWidth, 44, [0.95, 0.97, 0.99]);
   doc.drawText(
@@ -1122,19 +1176,26 @@ function buildSalesReportDoc(
     doc.advanceY(22);
   };
 
-  drawHeader();
+  const drawGroupBar = (
+    leftText: string,
+    rightText: string,
+    fillColor: [number, number, number],
+    textColor: [number, number, number]
+  ) => {
+    doc.ensureSpace(26, drawHeader);
+    const top = doc.getY() + 2;
+    const bottom = doc.getY() - 15;
+    doc.drawRect(tableLeftX, bottom, doc.contentWidth, 17, fillColor);
+    doc.drawLine(tableLeftX, bottom, tableRightX, bottom, 0.5, [0.75, 0.8, 0.88]);
+    doc.drawLine(tableLeftX, top, tableRightX, top, 0.5, [0.75, 0.8, 0.88]);
+    const yB = doc.getY() - 9;
+    doc.drawText(truncate(leftText, 48), tableLeftX + 6, yB, 8, true, textColor);
+    doc.drawRightText(rightText, tableRightX - 6, yB, 7.6, true, textColor);
+    doc.advanceY(20);
+  };
 
-  if (saleItemRows.length === 0) {
-    doc.drawText(
-      'No sold products recorded for the selected period/filters.',
-      doc.marginLeft + 10,
-      doc.getY(),
-      9,
-      false,
-      [0.45, 0.5, 0.6]
-    );
-  } else {
-    saleItemRows.forEach((row, idx) => {
+  const renderItemRows = (rows: SoldItemEntryRow[]) => {
+    rows.forEach((row, idx) => {
       doc.ensureSpace(24, drawHeader);
       const y = doc.getY();
       const rowTop = y + 9;
@@ -1174,6 +1235,83 @@ function buildSalesReportDoc(
       doc.drawLine(tableLeftX, rowBottom, tableRightX, rowBottom, 0.5, [0.86, 0.89, 0.93]);
       doc.advanceY(5);
     });
+  };
+
+  drawHeader();
+
+  if (saleItemRows.length === 0) {
+    doc.drawText(
+      'No sold products recorded for the selected period/filters.',
+      doc.marginLeft + 10,
+      doc.getY(),
+      9,
+      false,
+      [0.45, 0.5, 0.6]
+    );
+  } else if (meta.periodKey === 'week') {
+    const byDay = new Map<string, Sale[]>();
+    for (const s of completedSales) {
+      const ymd = getAccountingYMD(s);
+      const bucket = byDay.get(ymd);
+      if (bucket) bucket.push(s);
+      else byDay.set(ymd, [s]);
+    }
+    const dayEntries = Array.from(byDay.entries()).sort(([a], [b]) => a.localeCompare(b));
+    for (const [ymd, daySales] of dayEntries) {
+      const dayRows = buildRowsForSales(daySales);
+      if (dayRows.length === 0) continue;
+      const dayRev = daySales.reduce((sum, s) => sum + Number(s.total || 0), 0);
+      const dayProf = daySales.reduce((sum, s) => sum + Number(s.grossProfit || 0), 0);
+      drawGroupBar(
+        formatDayHeader(ymd),
+        `Sales: ${formatCurrency(dayRev, cur)}  |  Profit: ${dayProf >= 0 ? '+' : ''}${formatCurrency(dayProf, cur)}`,
+        [0.9, 0.94, 0.99],
+        [0.1, 0.25, 0.52]
+      );
+      renderItemRows(dayRows);
+    }
+  } else if (meta.periodKey === 'month') {
+    const byWeek = new Map<string, { label: string; sales: Sale[]; byDay: Map<string, Sale[]> }>();
+    for (const s of completedSales) {
+      const ymd = getAccountingYMD(s);
+      const wMeta = getWeekMeta(ymd);
+      let wb = byWeek.get(wMeta.weekKey);
+      if (!wb) {
+        wb = { label: wMeta.label, sales: [], byDay: new Map<string, Sale[]>() };
+        byWeek.set(wMeta.weekKey, wb);
+      }
+      wb.sales.push(s);
+      const dl = wb.byDay.get(ymd);
+      if (dl) dl.push(s);
+      else wb.byDay.set(ymd, [s]);
+    }
+    const weekEntries = Array.from(byWeek.entries()).sort(([a], [b]) => a.localeCompare(b));
+    for (const [, wb] of weekEntries) {
+      const weekRev = wb.sales.reduce((sum, s) => sum + Number(s.total || 0), 0);
+      const weekProf = wb.sales.reduce((sum, s) => sum + Number(s.grossProfit || 0), 0);
+      drawGroupBar(
+        wb.label.toUpperCase(),
+        `Week Sales: ${formatCurrency(weekRev, cur)}  |  Profit: ${weekProf >= 0 ? '+' : ''}${formatCurrency(weekProf, cur)}`,
+        [0.86, 0.9, 0.98],
+        [0.12, 0.18, 0.45]
+      );
+      const dayEntries = Array.from(wb.byDay.entries()).sort(([a], [b]) => a.localeCompare(b));
+      for (const [ymd, daySales] of dayEntries) {
+        const dayRows = buildRowsForSales(daySales);
+        if (dayRows.length === 0) continue;
+        const dayRev = daySales.reduce((sum, s) => sum + Number(s.total || 0), 0);
+        const dayProf = daySales.reduce((sum, s) => sum + Number(s.grossProfit || 0), 0);
+        drawGroupBar(
+          `  ${formatDayHeader(ymd)}`,
+          `${formatCurrency(dayRev, cur)}  |  ${dayProf >= 0 ? '+' : ''}${formatCurrency(dayProf, cur)}`,
+          [0.95, 0.97, 0.99],
+          [0.25, 0.32, 0.45]
+        );
+        renderItemRows(dayRows);
+      }
+    }
+  } else {
+    renderItemRows(saleItemRows);
   }
 
   const dateTag =

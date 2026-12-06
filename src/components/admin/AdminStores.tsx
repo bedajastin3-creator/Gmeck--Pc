@@ -2246,26 +2246,28 @@ export const AdminStores: React.FC = () => {
       return;
     }
 
-    const firstBad = selectedTransferEntries.find(
-      entry => entry.isInvalidQty || entry.isExceeding || entry.isInvalidPrice
-    );
-    if (firstBad) {
-      if (firstBad.isInvalidPrice) {
-        setTransferError(`Enter a valid price (0 or greater) for "${firstBad.product.name}".`);
-      } else if (firstBad.isExceeding) {
-        const srcLabel = selectedSourceLocation?.name || 'Selected source';
-        const unit = firstBad.product.unit || 'pcs';
-        setTransferError(
-          firstBad.available <= 0
-            ? `${srcLabel} has 0 ${unit} of "${firstBad.product.name}", you cannot transfer ${firstBad.parsedQty}. Enter 0 to copy it to the destination with 0 quantity.`
-            : `${srcLabel} has ${firstBad.available} ${unit} of "${firstBad.product.name}", you cannot transfer ${firstBad.parsedQty}.`
-        );
-      } else {
-        setTransferError(
-          `Enter a valid quantity (0 or greater) for "${firstBad.product.name}".`
-        );
+    if (!editingTransferId) {
+      const firstBad = selectedTransferEntries.find(
+        entry => entry.isInvalidQty || entry.isExceeding || entry.isInvalidPrice
+      );
+      if (firstBad) {
+        if (firstBad.isInvalidPrice) {
+          setTransferError(`Enter a valid price (0 or greater) for "${firstBad.product.name}".`);
+        } else if (firstBad.isExceeding) {
+          const srcLabel = selectedSourceLocation?.name || 'Selected source';
+          const unit = firstBad.product.unit || 'pcs';
+          setTransferError(
+            firstBad.available <= 0
+              ? `${srcLabel} has 0 ${unit} of "${firstBad.product.name}", you cannot transfer ${firstBad.parsedQty}. Enter 0 to copy it to the destination with 0 quantity.`
+              : `${srcLabel} has ${firstBad.available} ${unit} of "${firstBad.product.name}", you cannot transfer ${firstBad.parsedQty}.`
+          );
+        } else {
+          setTransferError(
+            `Enter a valid quantity (0 or greater) for "${firstBad.product.name}".`
+          );
+        }
+        return;
       }
-      return;
     }
 
     const parsedShipping = Number(shippingCharges || 0);
@@ -2279,21 +2281,41 @@ export const AdminStores: React.FC = () => {
     setTransferProgressPct(68);
     await new Promise(resolve => window.setTimeout(resolve, 160));
 
-    const payload = {
-      transferDate,
-      sourceType: srcLoc.type,
-      sourceId: srcLoc.id,
-      destType: dstLoc.type,
-      destId: dstLoc.id,
-      items: selectedTransferEntries.map(entry => ({
-        productId: entry.product.id,
-        quantity: entry.parsedQty,
-        unitPrice: entry.parsedPrice,
-      })),
-      shippingCharges: parsedShipping,
-      notice: transferNotes.trim() || undefined,
-      status: transferStatus,
-    };
+    const existingTransferBeingEdited = editingTransferId
+      ? (dbState.stockTransfers || []).find(t => t.id === editingTransferId)
+      : undefined;
+
+    const payload = existingTransferBeingEdited
+      ? {
+          transferDate,
+          sourceType: existingTransferBeingEdited.sourceType,
+          sourceId: existingTransferBeingEdited.sourceId,
+          destType: existingTransferBeingEdited.destType,
+          destId: existingTransferBeingEdited.destId,
+          items: (existingTransferBeingEdited.items || []).map(it => ({
+            productId: it.productId,
+            quantity: Number(it.quantity),
+            unitPrice: Number(it.unitPrice),
+          })),
+          shippingCharges: Number(existingTransferBeingEdited.shippingCharges || 0),
+          notice: existingTransferBeingEdited.notice?.trim() || undefined,
+          status: existingTransferBeingEdited.status,
+        }
+      : {
+          transferDate,
+          sourceType: srcLoc.type,
+          sourceId: srcLoc.id,
+          destType: dstLoc.type,
+          destId: dstLoc.id,
+          items: selectedTransferEntries.map(entry => ({
+            productId: entry.product.id,
+            quantity: entry.parsedQty,
+            unitPrice: entry.parsedPrice,
+          })),
+          shippingCharges: parsedShipping,
+          notice: transferNotes.trim() || undefined,
+          status: transferStatus,
+        };
 
     const res = editingTransferId
       ? await StoreService.updateStockTransfer(editingTransferId, payload, currentUser)
@@ -3724,11 +3746,18 @@ export const AdminStores: React.FC = () => {
                       Local Draft
                     </span>
                   )}
+                  {editingTransferId && (
+                    <span className="px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/35 text-blue-300 text-[10px] font-bold uppercase tracking-wider">
+                      Date Edit Only
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-400 truncate">
-                  {editingTransferDraftId
-                    ? 'Modify products or quantities locally on this device, then Save Draft or Transfer'
-                    : 'Supports Store → Shop, Store → Store (same shop), and Shop → Store transfers'}
+                  {editingTransferId
+                    ? 'Only Transfer Date can be changed here. Quantities, prices, locations, and status remain locked.'
+                    : editingTransferDraftId
+                      ? 'Modify products or quantities locally on this device, then Save Draft or Transfer'
+                      : 'Supports Store → Shop, Store → Store (same shop), and Shop → Store transfers'}
                 </p>
               </div>
             </div>
@@ -3825,8 +3854,9 @@ export const AdminStores: React.FC = () => {
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
+                        disabled={Boolean(editingTransferId)}
                         onClick={() => setTransferStatus('COMPLETED')}
-                        className={`py-2.5 px-3 rounded-xl border text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
+                        className={`py-2.5 px-3 rounded-xl border text-xs font-semibold transition flex items-center justify-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed ${
                           transferStatus === 'COMPLETED'
                             ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
                             : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
@@ -3837,8 +3867,9 @@ export const AdminStores: React.FC = () => {
                       </button>
                       <button
                         type="button"
+                        disabled={Boolean(editingTransferId)}
                         onClick={() => setTransferStatus('NOT_COMPLETED')}
-                        className={`py-2.5 px-3 rounded-xl border text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
+                        className={`py-2.5 px-3 rounded-xl border text-xs font-semibold transition flex items-center justify-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed ${
                           transferStatus === 'NOT_COMPLETED'
                             ? 'bg-amber-500/20 border-amber-500 text-amber-200'
                             : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
@@ -3859,8 +3890,9 @@ export const AdminStores: React.FC = () => {
                     <select
                       value={effectiveSourceLocationKey}
                       onChange={e => handleSourceLocationChange(e.target.value)}
+                      disabled={Boolean(editingTransferId)}
                       required
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       <option value="">-- Select Location From --</option>
                       {sourceLocationOptions.map(opt => (
@@ -3881,9 +3913,9 @@ export const AdminStores: React.FC = () => {
                         setDestLocationKey(e.target.value);
                         setTransferError('');
                       }}
-                      disabled={!selectedSourceLocation}
+                      disabled={Boolean(editingTransferId) || !selectedSourceLocation}
                       required
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       {!selectedSourceLocation ? (
                         <option value="">-- Select Location From first --</option>
@@ -3923,6 +3955,7 @@ export const AdminStores: React.FC = () => {
                   </div>
                 )}
 
+                {!editingTransferId && (
                 <div className="px-3.5 sm:px-6 space-y-2.5">
                   <div className="flex items-center gap-2">
                     <div className="relative flex-1 min-w-0">
@@ -4222,6 +4255,7 @@ export const AdminStores: React.FC = () => {
                     </div>
                   ) : null}
                 </div>
+                )}
 
                 {selectedTransferEntries.length > 0 && (() => {
                   const qSel = selectedQueueFilter.trim().toLowerCase();
@@ -4301,37 +4335,42 @@ export const AdminStores: React.FC = () => {
                                   min="0"
                                   step="any"
                                   max={
-                                    transferStatus === 'COMPLETED'
+                                    transferStatus === 'COMPLETED' && !editingTransferId
                                       ? entry.available
                                       : undefined
                                   }
                                   inputMode="decimal"
                                   value={entry.qtyStr}
-                                  onChange={e =>
+                                  readOnly={Boolean(editingTransferId)}
+                                  disabled={Boolean(editingTransferId)}
+                                  onChange={e => {
+                                    if (editingTransferId) return;
                                     handleChangeSelectedTransferQty(
                                       entry.product.id,
                                       e.target.value
-                                    )
-                                  }
+                                    );
+                                  }}
                                   aria-label={`Quantity for ${entry.product.name}`}
-                                  className={`w-16 bg-slate-900 border rounded-lg px-2 py-1 text-right text-xs font-mono text-white focus:outline-none focus:ring-1 ${
-                                    entry.isExceeding || entry.isInvalidQty
+                                  className={`w-16 bg-slate-900 border rounded-lg px-2 py-1 text-right text-xs font-mono text-white focus:outline-none focus:ring-1 disabled:opacity-65 disabled:cursor-not-allowed ${
+                                    !editingTransferId && (entry.isExceeding || entry.isInvalidQty)
                                       ? 'border-rose-500 focus:ring-rose-500'
                                       : 'border-slate-700 focus:ring-blue-500'
                                   }`}
                                 />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleChangeSelectedTransferQty(
-                                      entry.product.id,
-                                      String(Math.max(0, entry.available))
-                                    )
-                                  }
-                                  className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-semibold text-blue-300 shrink-0"
-                                >
-                                  Max
-                                </button>
+                                {!editingTransferId && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleChangeSelectedTransferQty(
+                                        entry.product.id,
+                                        String(Math.max(0, entry.available))
+                                      )
+                                    }
+                                    className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-semibold text-blue-300 shrink-0"
+                                  >
+                                    Max
+                                  </button>
+                                )}
                               </div>
 
                               <div className="w-[96px] shrink-0">
@@ -4341,15 +4380,18 @@ export const AdminStores: React.FC = () => {
                                   step="any"
                                   inputMode="decimal"
                                   value={entry.priceStr}
-                                  onChange={e =>
+                                  readOnly={Boolean(editingTransferId)}
+                                  disabled={Boolean(editingTransferId)}
+                                  onChange={e => {
+                                    if (editingTransferId) return;
                                     handleChangeSelectedTransferPrice(
                                       entry.product.id,
                                       e.target.value
-                                    )
-                                  }
+                                    );
+                                  }}
                                   aria-label={`Price for ${entry.product.name}`}
-                                  className={`w-full bg-slate-900 border rounded-lg px-2 py-1 text-right text-xs font-mono text-white focus:outline-none focus:ring-1 ${
-                                    entry.isInvalidPrice
+                                  className={`w-full bg-slate-900 border rounded-lg px-2 py-1 text-right text-xs font-mono text-white focus:outline-none focus:ring-1 disabled:opacity-65 disabled:cursor-not-allowed ${
+                                    !editingTransferId && entry.isInvalidPrice
                                       ? 'border-rose-500 focus:ring-rose-500'
                                       : 'border-slate-700 focus:ring-blue-500'
                                   }`}
@@ -4361,28 +4403,30 @@ export const AdminStores: React.FC = () => {
                               </div>
 
                               <div className="w-7 shrink-0 flex justify-end">
-                                <button
-                                  type="button"
-                                  aria-label={`Remove ${entry.product.name}`}
-                                  onClick={() => {
-                                    setSelectedTransferMap(prev => {
-                                      const next = { ...prev };
-                                      delete next[entry.product.id];
-                                      return next;
-                                    });
-                                    setSelectedTransferOrder(prev =>
-                                      prev.filter(id => id !== entry.product.id)
-                                    );
-                                    setSelectedPriceMap(prev => {
-                                      const next = { ...prev };
-                                      delete next[entry.product.id];
-                                      return next;
-                                    });
-                                  }}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
+                                {!editingTransferId && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove ${entry.product.name}`}
+                                    onClick={() => {
+                                      setSelectedTransferMap(prev => {
+                                        const next = { ...prev };
+                                        delete next[entry.product.id];
+                                        return next;
+                                      });
+                                      setSelectedTransferOrder(prev =>
+                                        prev.filter(id => id !== entry.product.id)
+                                      );
+                                      setSelectedPriceMap(prev => {
+                                        const next = { ...prev };
+                                        delete next[entry.product.id];
+                                        return next;
+                                      });
+                                    }}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           ))}
@@ -4452,9 +4496,11 @@ export const AdminStores: React.FC = () => {
                         step="any"
                         inputMode="decimal"
                         value={shippingCharges}
+                        readOnly={Boolean(editingTransferId)}
+                        disabled={Boolean(editingTransferId)}
                         onChange={e => setShippingCharges(e.target.value)}
                         placeholder="0"
-                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2.5 text-white font-mono placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2.5 text-white font-mono placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                       />
                     </div>
                   </div>
@@ -4468,9 +4514,11 @@ export const AdminStores: React.FC = () => {
                       <input
                         type="text"
                         value={transferNotes}
+                        readOnly={Boolean(editingTransferId)}
+                        disabled={Boolean(editingTransferId)}
                         onChange={e => setTransferNotes(e.target.value)}
                         placeholder="e.g. Driver Ali · Urgent branch refill"
-                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-60 disabled:cursor-not-allowed"
                       />
                     </div>
                   </div>
@@ -5131,9 +5179,9 @@ export const AdminStores: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              title="Edit"
+                              title="Edit Transfer Date"
                               onClick={() => openEditTransferForm(t)}
-                              className="hidden p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 transition"
+                              className="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 transition"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
@@ -5200,7 +5248,7 @@ export const AdminStores: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-4 gap-1.5 pt-1">
+                    <div className="grid grid-cols-5 gap-1.5 pt-1">
                       <button
                         type="button"
                         onClick={() => {
@@ -5241,7 +5289,7 @@ export const AdminStores: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openEditTransferForm(t)}
-                        className="hidden items-center justify-center gap-1 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold"
+                        className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold"
                       >
                         <Edit3 className="w-3 h-3" />
                         <span>Edit</span>
@@ -5374,7 +5422,7 @@ export const AdminStores: React.FC = () => {
               <button
                 type="button"
                 onClick={() => openEditTransferForm(viewingTransfer)}
-                className="hidden items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold transition"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold transition"
               >
                 <Edit3 className="w-4 h-4" />
                 <span>Edit</span>

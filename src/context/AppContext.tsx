@@ -7,6 +7,7 @@ import { User, Sale, ToastMessage, Shop } from '../types';
 import { getColorOption } from '../utils/colors';
 import { hasAdminAccess } from '../utils/permissions';
 import { CachedHomeSnapshot, HomeCacheService } from '../services/homeCacheService';
+import { PersistentCacheService } from '../services/persistentCacheService';
 
 export type StoresSubTab = 'stores' | 'inventory' | 'transfer' | 'list' | 'transfer_view';
 export type ShopsSubTab = 'list' | 'add';
@@ -94,10 +95,16 @@ interface AppContextType {
   // Sync status
   syncStatus: { state: SyncState; pendingCount: number };
   triggerSync: () => Promise<void>;
-  pullLatestNow: (force?: boolean) => Promise<boolean>;
+  pullLatestNow: (
+    force?: boolean,
+    skipHealthCheck?: boolean,
+    forceSupersede?: boolean,
+    options?: { forceFull?: boolean }
+  ) => Promise<boolean>;
   refreshStoresFromCloud: (force?: boolean) => Promise<{ success: boolean; error?: string }>;
   // Settings
   updateSettings: (settings: any) => Promise<{ success: boolean; error?: string }>;
+  refreshSettingsFromCloud: () => Promise<boolean>;
   // Seller color theme
   sellerColor: ReturnType<typeof getColorOption>;
 }
@@ -150,8 +157,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeTabRef = useRef<string>(activeTab);
   const purchasesSubTabRef = useRef<PurchasesSubTab>(purchasesSubTab);
   const storesSubTabRef = useRef<StoresSubTab>(storesSubTab);
-  const PULL_INTERVAL = 60000; // 60 seconds between background pulls so desktop/mobile App stays live
-  const FOCUS_PULL_COOLDOWN = 10000; // 10 seconds cooldown on window focus
+  const PULL_INTERVAL = 120000; // 120 seconds between lightweight incremental delta checks
+  const FOCUS_PULL_COOLDOWN = 45000; // 45 seconds cooldown on window focus
+  const TAB_SWITCH_COOLDOWN = 45000; // 45 seconds cooldown when navigating tabs
 
   const isUserComposingWork = () =>
     (activeTabRef.current === 'purchases' && purchasesSubTabRef.current === 'add') ||
@@ -290,13 +298,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   /**
-   * PULL LATEST CLOUD DATA
-   * Pulls on startup, login, reconnect, focus, and periodically every 60s.
+   * PULL CLOUD UPDATES (INCREMENTAL DELTA BY DEFAULT)
+   * Reads `since` + `revision` from PersistentCacheService so previously seen data
+   * is served from IndexedDB forever and only new/updated rows are fetched.
    */
   const pullCloudData = async (
     force: boolean = false,
     _skipHealthCheck: boolean = false,
-    forceSupersede: boolean = false
+    forceSupersede: boolean = false,
+    options?: { forceFull?: boolean }
   ): Promise<boolean> => {
     if (isPullingRef.current && !forceSupersede) return false;
 
@@ -314,18 +324,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const now = Date.now();
     const timeSinceLastPull = now - lastPullTimeRef.current;
 
-    if (!force && timeSinceLastPull < PULL_INTERVAL) return false;
+    if (!force && !options?.forceFull && timeSinceLastPull < PULL_INTERVAL) return false;
 
     const gen = ++pullGenerationRef.current;
     isPullingRef.current = true;
 
     try {
-      const pullResult = await CloudflareApi.pullSync();
+      const pullResult = await SyncService.pullFromCloud({
+        forceFull: Boolean(options?.forceFull),
+      });
       if (gen !== pullGenerationRef.current) return db.isCloudLoaded();
 
-      if (pullResult.success && pullResult.data) {
-        SyncService.applyCloudData(pullResult.data, true);
-
+      if (pullResult.success) {
         const state = db.getState();
         setDbState({ ...state });
         isOnlineRef.current = true;
@@ -398,15 +408,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // 1. INITIAL CLOUD LOAD ON STARTUP (single round-trip direct pullSync, no redundant pre-probe)
+  // 1. INSTANT CACHE HYDRATION + INITIAL DELTA SYNC ON STARTUP
   useEffect(() => {
     let active = true;
+    PersistentCacheService.attachToDatabase();
+
     (async () => {
+      const hydrated = await PersistentCacheService.hydrateMemoryDb();
+      if (active && hydrated) {
+        setDbState({ ...db.getState() });
+        setIsCloudLoaded(true);
+        setIsInitialLoading(false);
+        setCloudError(null);
+        setSyncStatus(SyncService.getSyncStatus());
+      }
+
       await pullCloudData(true, true, true);
       if (active) {
         setIsInitialLoading(false);
       }
     })();
+
     return () => {
       active = false;
     };
@@ -444,13 +466,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => unsubscribe();
   }, []);
 
-  // 4. Pull cloud data on login, periodically, when viewing dashboard, and when app regains focus
+  // 4. Lightweight delta checks on login, visibility-gated interval, and focus
   useEffect(() => {
-    if (currentUser?.id && Date.now() - lastPullTimeRef.current >= 2500) {
+    if (currentUser?.id && Date.now() - lastPullTimeRef.current >= FOCUS_PULL_COOLDOWN) {
       void pullCloudData(true, true);
     }
 
     const interval = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       if (db.isCloudLoaded() && isOnlineRef.current && isUserComposingWork()) {
         return;
       }
@@ -481,11 +504,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [currentUser?.id]);
 
-  // 4b. Pull fresh data whenever user switches to Home dashboard or Purchases list
+  // 4b. Check delta updates on dashboard/purchases navigation only after cooldown
   useEffect(() => {
     if (!currentUser?.id) return;
     if (activeTab === 'dashboard' || (activeTab === 'purchases' && purchasesSubTab !== 'add')) {
-      if (Date.now() - lastPullTimeRef.current >= 4000) {
+      if (Date.now() - lastPullTimeRef.current >= TAB_SWITCH_COOLDOWN) {
         void pullCloudData(true, true);
       }
     }
@@ -614,9 +637,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       description: `Logged in as ${freshUser.role}`,
     });
 
-    setTimeout(() => {
-      pullCloudData(true);
-    }, 200);
+    if (Date.now() - lastPullTimeRef.current >= FOCUS_PULL_COOLDOWN) {
+      setTimeout(() => {
+        void pullCloudData(true);
+      }, 200);
+    }
   };
 
   const logout = () => {
@@ -733,13 +758,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, error: CloudflareApi.OFFLINE_ERROR_MESSAGE };
       }
 
-      const cloudStores = await CloudflareApi.getStores();
-      if (Array.isArray(cloudStores)) {
-        SyncService.applyCloudStores(cloudStores, { reconcileDeleted: true });
+      if (!force && db.isCloudLoaded() && db.getStores().length > 0) {
+        // Serve cached stores immediately; check incremental delta only if cooldown elapsed
+        if (Date.now() - lastPullTimeRef.current >= TAB_SWITCH_COOLDOWN) {
+          await pullCloudData(true, true);
+        }
+        return { success: true };
       }
 
-      if (force) {
-        await pullCloudData(true, true);
+      const ok = await pullCloudData(force, true);
+      if (!ok && db.getStores().length === 0) {
+        const cloudStores = await CloudflareApi.getStores();
+        if (Array.isArray(cloudStores)) {
+          SyncService.applyCloudStores(cloudStores, { reconcileDeleted: true });
+        }
       }
 
       setDbState({ ...db.getState() });
@@ -780,17 +812,119 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const refreshSettingsFromCloud = async (): Promise<boolean> => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return false;
+      }
+      const res = await CloudflareApi.getSettings();
+      const cloudSettings = res?.settings;
+      if (!cloudSettings || typeof cloudSettings !== 'object') {
+        return false;
+      }
+
+      const localSettings = db.getSettings();
+      const mergedSettings = { ...localSettings };
+
+      if (cloudSettings.business_name) mergedSettings.businessName = cloudSettings.business_name;
+      if (cloudSettings.tagline !== undefined && cloudSettings.tagline !== null) {
+        mergedSettings.tagline = cloudSettings.tagline;
+      }
+      if (cloudSettings.address !== undefined && cloudSettings.address !== null) {
+        mergedSettings.address = cloudSettings.address;
+      }
+      if (cloudSettings.phone !== undefined && cloudSettings.phone !== null) {
+        mergedSettings.phone = cloudSettings.phone;
+      }
+      if (cloudSettings.email !== undefined && cloudSettings.email !== null) {
+        mergedSettings.email = cloudSettings.email;
+      }
+      if (cloudSettings.currency_symbol) {
+        mergedSettings.currencySymbol = cloudSettings.currency_symbol;
+      }
+      if (cloudSettings.currency_code) {
+        mergedSettings.currencyCode = cloudSettings.currency_code;
+      }
+      if (cloudSettings.tax_rate_percent !== undefined) {
+        mergedSettings.taxRatePercent = Number(cloudSettings.tax_rate_percent) || 0;
+      }
+      if (cloudSettings.enable_tax !== undefined) {
+        mergedSettings.enableTax = Boolean(cloudSettings.enable_tax);
+      }
+      if (cloudSettings.enable_sales_assistant !== undefined) {
+        mergedSettings.enableSalesAssistant = Boolean(cloudSettings.enable_sales_assistant);
+      }
+      if (cloudSettings.enable_customer_details !== undefined) {
+        mergedSettings.enableCustomerDetails = Boolean(cloudSettings.enable_customer_details);
+      }
+      if (cloudSettings.customer_details_by_shop !== undefined) {
+        try {
+          const rawMap =
+            typeof cloudSettings.customer_details_by_shop === 'string'
+              ? JSON.parse(cloudSettings.customer_details_by_shop)
+              : cloudSettings.customer_details_by_shop;
+          if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+            const cleanMap: Record<string, boolean> = {};
+            for (const [k, v] of Object.entries(rawMap)) {
+              if (k && typeof v === 'boolean') cleanMap[k] = v;
+              else if (k && (v === 1 || v === 0)) cleanMap[k] = v === 1;
+            }
+            mergedSettings.customerDetailsByShop = cleanMap;
+          }
+        } catch {
+          // keep local map if malformed
+        }
+      }
+      if (cloudSettings.receipt_header_note !== undefined && cloudSettings.receipt_header_note !== null) {
+        mergedSettings.receiptHeaderNote = cloudSettings.receipt_header_note;
+      }
+      if (cloudSettings.receipt_footer_note !== undefined && cloudSettings.receipt_footer_note !== null) {
+        mergedSettings.receiptFooterNote = cloudSettings.receipt_footer_note;
+      }
+      if (cloudSettings.receipt_paper_width) {
+        mergedSettings.receiptPaperWidth = cloudSettings.receipt_paper_width;
+      }
+      if (cloudSettings.low_stock_threshold_default !== undefined) {
+        mergedSettings.lowStockThresholdDefault =
+          Number(cloudSettings.low_stock_threshold_default) || localSettings.lowStockThresholdDefault;
+      }
+
+      db.saveSettings(mergedSettings);
+      setDbState(db.getState());
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const updateSettings = async (
     newSettings: any
   ): Promise<{ success: boolean; error?: string }> => {
     const currentSettings = db.getSettings();
-    const updatedSettings = { ...currentSettings, ...newSettings };
+    const { customerDetailsByShopPatch, ...restSettings } = newSettings || {};
+    const mergedShopMap =
+      customerDetailsByShopPatch && typeof customerDetailsByShopPatch === 'object'
+        ? { ...(currentSettings.customerDetailsByShop || {}), ...customerDetailsByShopPatch }
+        : restSettings.customerDetailsByShop !== undefined
+          ? restSettings.customerDetailsByShop
+          : currentSettings.customerDetailsByShop;
+
+    const updatedSettings = {
+      ...currentSettings,
+      ...restSettings,
+      ...(mergedShopMap !== undefined ? { customerDetailsByShop: mergedShopMap } : {}),
+    };
+
+    const payloadToSync = {
+      ...updatedSettings,
+      ...(customerDetailsByShopPatch !== undefined ? { customerDetailsByShopPatch } : {}),
+    };
 
     const commitRes = await SyncService.commitOperation({
       operation: 'UPDATE_SETTINGS',
       entityType: 'SETTINGS',
       entityId: 'global',
-      payload: updatedSettings,
+      payload: payloadToSync,
     });
 
     if (!commitRes.success) {
@@ -874,6 +1008,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         pullLatestNow: pullCloudData,
         refreshStoresFromCloud,
         updateSettings,
+        refreshSettingsFromCloud,
         sellerColor,
       }}
     >

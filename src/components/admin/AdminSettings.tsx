@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Sliders,
   Store,
@@ -21,9 +21,22 @@ import { StorageService } from '../../db/storage';
 import { CloudflareApi } from '../../services/cloudflareApi';
 import { SyncService } from '../../services/syncService';
 import { formatDateTime } from '../../utils/formatters';
+import { isCustomerDetailsEnabledForShop } from '../../utils/permissions';
 
 export const AdminSettings: React.FC = () => {
-  const { currentUser, dbState, addToast, updateSettings, refreshUser } = useApp();
+  const {
+    currentUser,
+    dbState,
+    addToast,
+    updateSettings,
+    refreshSettingsFromCloud,
+    refreshUser,
+  } = useApp();
+
+  useEffect(() => {
+    void refreshSettingsFromCloud();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Settings Form
   const [businessName, setBusinessName] = useState(dbState.settings.businessName);
@@ -38,6 +51,23 @@ export const AdminSettings: React.FC = () => {
   const [receiptHeaderNote, setReceiptHeaderNote] = useState(dbState.settings.receiptHeaderNote);
   const [receiptFooterNote, setReceiptFooterNote] = useState(dbState.settings.receiptFooterNote);
   const enableSalesAssistant = Boolean(dbState.settings.enableSalesAssistant);
+  const enableCustomerDetails = Boolean(dbState.settings.enableCustomerDetails);
+  const [isTogglingAssistant, setIsTogglingAssistant] = useState(false);
+  const [isTogglingCustomer, setIsTogglingCustomer] = useState(false);
+
+  useEffect(() => {
+    setBusinessName(dbState.settings.businessName);
+    setTagline(dbState.settings.tagline);
+    setAddress(dbState.settings.address);
+    setPhone(dbState.settings.phone);
+    setEmail(dbState.settings.email);
+    setCurrencySymbol(dbState.settings.currencySymbol);
+    setCurrencyCode(dbState.settings.currencyCode);
+    setEnableTax(dbState.settings.enableTax);
+    setTaxRatePercent(dbState.settings.taxRatePercent.toString());
+    setReceiptHeaderNote(dbState.settings.receiptHeaderNote);
+    setReceiptFooterNote(dbState.settings.receiptFooterNote);
+  }, [dbState.settings]);
 
   // Admin username state
   const [adminUsername, setAdminUsername] = useState(currentUser?.username || 'Admin');
@@ -214,6 +244,7 @@ export const AdminSettings: React.FC = () => {
       receiptHeaderNote,
       receiptFooterNote,
       enableSalesAssistant,
+      enableCustomerDetails,
     });
 
     if (res.success) {
@@ -232,8 +263,11 @@ export const AdminSettings: React.FC = () => {
   };
 
   const handleToggleSalesAssistant = async () => {
+    if (isTogglingAssistant) return;
+    setIsTogglingAssistant(true);
     const nextValue = !enableSalesAssistant;
     const res = await updateSettings({ enableSalesAssistant: nextValue });
+    setIsTogglingAssistant(false);
     if (!res.success) {
       addToast({
         type: 'error',
@@ -248,6 +282,62 @@ export const AdminSettings: React.FC = () => {
       description: nextValue
         ? 'Sellers can now enter Jina la Muuzaji at checkout, and Assistant Performance is active in Reports.'
         : 'Sales Assistant feature is turned off across POS and Reports.',
+    });
+  };
+
+  const handleToggleCustomerDetails = async () => {
+    if (isTogglingCustomer) return;
+    setIsTogglingCustomer(true);
+    const nextValue = !enableCustomerDetails;
+    const allShopPatch: Record<string, boolean> = {};
+    for (const sh of dbState.shops || []) {
+      allShopPatch[sh.id] = nextValue;
+    }
+    const res = await updateSettings({
+      enableCustomerDetails: nextValue,
+      customerDetailsByShopPatch: allShopPatch,
+    });
+    setIsTogglingCustomer(false);
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+    addToast({
+      type: nextValue ? 'success' : 'info',
+      title: nextValue ? 'Taarifa za Mteja Imewashwa' : 'Taarifa za Mteja Imezimwa',
+      description: nextValue
+        ? 'Wauzaji wote kwenye maduka yote lazima wajaze Jina la Mteja, Namba ya Simu, na kupiga picha za bidhaa kabla ya kukamilisha mauzo.'
+        : 'Sehemu ya Taarifa za Mteja na picha imezimwa kwenye maduka yote.',
+    });
+  };
+
+  const handleToggleCustomerDetailsForShop = async (shopId: string, shopName: string) => {
+    if (isTogglingCustomer) return;
+    setIsTogglingCustomer(true);
+    const currentVal = isCustomerDetailsEnabledForShop(dbState.settings, shopId);
+    const nextVal = !currentVal;
+    const res = await updateSettings({
+      customerDetailsByShopPatch: { [shopId]: nextVal },
+    });
+    setIsTogglingCustomer(false);
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+    addToast({
+      type: nextVal ? 'success' : 'info',
+      title: `${shopName}: ${nextVal ? 'ON' : 'OFF'}`,
+      description: nextVal
+        ? `Wauzaji wote chini ya ${shopName} sasa watatumia Taarifa za Mteja.`
+        : `Taarifa za Mteja imezimwa kwa wauzaji wa ${shopName}.`,
     });
   };
 
@@ -449,8 +539,9 @@ export const AdminSettings: React.FC = () => {
               type="button"
               role="switch"
               aria-checked={enableSalesAssistant}
+              disabled={isTogglingAssistant}
               onClick={handleToggleSalesAssistant}
-              className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 self-end sm:self-center ${
+              className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 self-end sm:self-center disabled:opacity-60 ${
                 enableSalesAssistant
                   ? 'bg-emerald-600 border-emerald-500'
                   : 'bg-slate-800 border-slate-700'
@@ -463,6 +554,94 @@ export const AdminSettings: React.FC = () => {
               />
             </button>
           </div>
+        </div>
+
+        {/* Taarifa za Mteja (Customer Details & Product Photos) Toggle — Admin Only */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                enableCustomerDetails
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                  : 'bg-slate-800 border-slate-700 text-slate-400'
+              }`}>
+                <Camera className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-xs sm:text-sm font-bold text-white uppercase tracking-wider">
+                    Taarifa za Mteja (Customer Details &amp; Photos)
+                  </h3>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                    enableCustomerDetails
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                  }`}>
+                    {enableCustomerDetails ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  When enabled, sellers must fill <span className="text-slate-200 font-medium">Jina la Mteja</span>, <span className="text-slate-200 font-medium">Namba ya Simu</span>, and capture up to <span className="text-slate-200 font-medium">3 product photos</span> using the camera after Njia ya Malipo before completing an order.
+                </p>
+              </div>
+            </div>
+
+            <button
+              id="toggle-customer-details-btn"
+              type="button"
+              role="switch"
+              aria-checked={enableCustomerDetails}
+              disabled={isTogglingCustomer}
+              onClick={handleToggleCustomerDetails}
+              className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 self-end sm:self-center disabled:opacity-60 ${
+                enableCustomerDetails
+                  ? 'bg-emerald-600 border-emerald-500'
+                  : 'bg-slate-800 border-slate-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform ${
+                  enableCustomerDetails ? 'translate-x-7' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          {(dbState.shops || []).length > 0 && (
+            <div className="mt-4 pt-3.5 border-t border-slate-800/80">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                Hali kwa Kila Duka (Wauzaji wote wa duka husika)
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {(dbState.shops || []).map(shop => {
+                  const shopOn = isCustomerDetailsEnabledForShop(dbState.settings, shop.id);
+                  return (
+                    <button
+                      key={shop.id}
+                      type="button"
+                      disabled={isTogglingCustomer}
+                      onClick={() => handleToggleCustomerDetailsForShop(shop.id, shop.name)}
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-semibold transition active:scale-95 disabled:opacity-60 ${
+                        shopOn
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      <Store className="w-3.5 h-3.5 shrink-0" />
+                      <span>{shop.name}</span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                          shopOn ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {shopOn ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Business & POS Configuration */}

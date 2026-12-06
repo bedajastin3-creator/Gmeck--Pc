@@ -28,11 +28,19 @@ import {
   Save,
   FileText,
   Send,
+  DollarSign,
+  History,
+  Clock,
+  AlertTriangle,
+  CheckCircle2,
+  Wallet,
+  ArrowUpRight,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PurchaseIcon } from '../common/PurchaseIcon';
 import { PurchaseService } from '../../services/purchaseService';
 import { ProductService } from '../../services/productService';
+import { DebtService, SupplierPayableItem } from '../../services/debtService';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import {
   downloadPurchasesReportPdf,
@@ -40,7 +48,7 @@ import {
   printPurchasesReportPdf,
   printSinglePurchasePdf,
 } from '../../utils/pdfExport';
-import type { Purchase } from '../../types';
+import type { DebtPayment, PaymentMethod, Purchase } from '../../types';
 import {
   getAdminManagedShops,
   hasAdminAccess,
@@ -78,6 +86,17 @@ interface SupplierDirectoryItem {
   totalSpent: number;
   lastPurchaseDate?: string;
   isSaved: boolean;
+  // Credit & Debt Management ("Wanatudai") payment progress metrics
+  totalObligation: number;
+  totalPaid: number;
+  creditRemaining: number;
+  creditTotal: number;
+  creditPaid: number;
+  progressPct: number;
+  openDebtCount: number;
+  overdueDebtCount: number;
+  hasPaymentHistory: boolean;
+  payables: SupplierPayableItem[];
 }
 
 function makeScopedSupplierKey(shopId: string, nameKey: string): string {
@@ -203,6 +222,8 @@ interface PurchaseDraft {
   supplierPhone?: string;
   invoiceNumber?: string;
   paymentStatus: 'PAID' | 'PARTIAL' | 'UNPAID';
+  creditDueDate?: string;
+  initialPaidAmount?: string;
   notes?: string;
   items: PurchaseItemInput[];
   totalAmount: number;
@@ -242,6 +263,9 @@ function loadPurchaseDrafts(): PurchaseDraft[] {
         invoiceNumber: typeof d.invoiceNumber === 'string' ? d.invoiceNumber : undefined,
         paymentStatus:
           d.paymentStatus === 'PARTIAL' || d.paymentStatus === 'UNPAID' ? d.paymentStatus : 'PAID',
+        creditDueDate: typeof d.creditDueDate === 'string' ? d.creditDueDate : undefined,
+        initialPaidAmount:
+          typeof d.initialPaidAmount === 'string' ? d.initialPaidAmount : undefined,
         notes: typeof d.notes === 'string' ? d.notes : undefined,
         items: Array.isArray(d.items)
           ? d.items
@@ -290,6 +314,8 @@ interface PurchaseWipState {
   supplierPhone: string;
   invoiceNumber: string;
   paymentStatus: 'PAID' | 'PARTIAL' | 'UNPAID';
+  creditDueDate?: string;
+  initialPaidAmount?: string;
   notes: string;
   items: PurchaseItemInput[];
   updatedAt: string;
@@ -313,6 +339,8 @@ function loadPurchaseWip(): PurchaseWipState | null {
       invoiceNumber: typeof d.invoiceNumber === 'string' ? d.invoiceNumber : '',
       paymentStatus:
         d.paymentStatus === 'PARTIAL' || d.paymentStatus === 'UNPAID' ? d.paymentStatus : 'PAID',
+      creditDueDate: typeof d.creditDueDate === 'string' ? d.creditDueDate : '',
+      initialPaidAmount: typeof d.initialPaidAmount === 'string' ? d.initialPaidAmount : '',
       notes: typeof d.notes === 'string' ? d.notes : '',
       items: Array.isArray(d.items)
         ? d.items.filter((it: any) => it && typeof it.productId === 'string' && it.productId)
@@ -410,6 +438,10 @@ export const AdminPurchases: React.FC = () => {
   const [paymentStatus, setPaymentStatus] = useState<'PAID' | 'PARTIAL' | 'UNPAID'>(
     () => initialWip?.paymentStatus || 'PAID'
   );
+  const [creditDueDate, setCreditDueDate] = useState(() => initialWip?.creditDueDate || '');
+  const [initialPaidAmount, setInitialPaidAmount] = useState(
+    () => initialWip?.initialPaidAmount || ''
+  );
   const [notes, setNotes] = useState(() => initialWip?.notes || '');
   const [items, setItems] = useState<PurchaseItemInput[]>(() => initialWip?.items || []);
   const [formError, setFormError] = useState('');
@@ -464,6 +496,16 @@ export const AdminPurchases: React.FC = () => {
   const vendorSearchBoxRef = useRef<HTMLDivElement>(null);
   const [supplierListSearch, setSupplierListSearch] = useState('');
   const [supplierListShopFilter, setSupplierListShopFilter] = useState('ALL');
+
+  // Pay Supplier from Supplier List Modal state
+  const [payingSupplierId, setPayingSupplierId] = useState<string | null>(null);
+  const [payTargetItemId, setPayTargetItemId] = useState<string>('AUTO');
+  const [payAmountInput, setPayAmountInput] = useState('');
+  const [payDate, setPayDate] = useState(() => toLocalYMD(new Date()));
+  const [payMethod, setPayMethod] = useState<PaymentMethod>('CASH');
+  const [payNotes, setPayNotes] = useState('');
+  const [payError, setPayError] = useState('');
+  const [isSubmittingSupplierPay, setIsSubmittingSupplierPay] = useState(false);
 
   const canRecordPurchase = true;
   const settings = dbState.settings;
@@ -816,6 +858,8 @@ export const AdminPurchases: React.FC = () => {
     setSupplierPhone('');
     setInvoiceNumber('');
     setPaymentStatus('PAID');
+    setCreditDueDate('');
+    setInitialPaidAmount('');
     setNotes('');
     setIsEditMode(false);
     setEditingPurchase(null);
@@ -853,6 +897,8 @@ export const AdminPurchases: React.FC = () => {
       Boolean(supplierName.trim()) ||
       Boolean(supplierPhone.trim()) ||
       Boolean(invoiceNumber.trim()) ||
+      Boolean(creditDueDate.trim()) ||
+      Boolean(initialPaidAmount.trim()) ||
       Boolean(notes.trim()) ||
       Boolean(editingDraftId);
     if (!hasWork) {
@@ -870,6 +916,8 @@ export const AdminPurchases: React.FC = () => {
       supplierPhone,
       invoiceNumber,
       paymentStatus,
+      creditDueDate,
+      initialPaidAmount,
       notes,
       items,
       updatedAt: new Date().toISOString(),
@@ -887,6 +935,8 @@ export const AdminPurchases: React.FC = () => {
     supplierPhone,
     invoiceNumber,
     paymentStatus,
+    creditDueDate,
+    initialPaidAmount,
     notes,
     items,
   ]);
@@ -1000,6 +1050,16 @@ export const AdminPurchases: React.FC = () => {
         totalSpent: 0,
         lastPurchaseDate: undefined,
         isSaved: true,
+        totalObligation: 0,
+        totalPaid: 0,
+        creditRemaining: 0,
+        creditTotal: 0,
+        creditPaid: 0,
+        progressPct: 0,
+        openDebtCount: 0,
+        overdueDebtCount: 0,
+        hasPaymentHistory: false,
+        payables: [],
       });
       for (const alias of sourceKeys) {
         aliasToPrimaryKey.set(makeScopedSupplierKey(resolvedShopId, alias), scopedKey);
@@ -1036,6 +1096,16 @@ export const AdminPurchases: React.FC = () => {
           totalSpent: 0,
           lastPurchaseDate: undefined,
           isSaved: false,
+          totalObligation: 0,
+          totalPaid: 0,
+          creditRemaining: 0,
+          creditTotal: 0,
+          creditPaid: 0,
+          progressPct: 0,
+          openDebtCount: 0,
+          overdueDebtCount: 0,
+          hasPaymentHistory: false,
+          payables: [],
         };
         entries.set(targetKey, item);
         aliasToPrimaryKey.set(rawScopedKey, targetKey);
@@ -1053,18 +1123,86 @@ export const AdminPurchases: React.FC = () => {
       }
     }
 
+    // 3. Enrich every supplier with live Debt Management ("Wanatudai") & credit purchase paying progress
+    for (const item of entries.values()) {
+      const payables = DebtService.getSupplierPayables(
+        {
+          shopId: item.shopId,
+          supplierName: item.name,
+          sourceKeys: item.sourceKeys,
+        },
+        currentUser
+      );
+      item.payables = payables;
+      const openPayables = payables.filter(p => p.remainingAmount > 0);
+      const creditTotal = Number(payables.reduce((sum, p) => sum + p.totalAmount, 0).toFixed(2));
+      const creditRemaining = Number(
+        openPayables.reduce((sum, p) => sum + p.remainingAmount, 0).toFixed(2)
+      );
+      const openCreditTotal = Number(
+        openPayables.reduce((sum, p) => sum + p.totalAmount, 0).toFixed(2)
+      );
+      const openCreditPaid = Math.max(0, Number((openCreditTotal - creditRemaining).toFixed(2)));
+      const allCreditPaid = Math.max(0, Number((creditTotal - creditRemaining).toFixed(2)));
+
+      // Progress strictly tracks active/open credit purchases (0% until payments begin on them).
+      // Only when all credit purchases are settled (openPayables.length === 0 && creditTotal > 0) does it show 100% Paid in Full.
+      const basisTotal = openPayables.length > 0 ? openCreditTotal : creditTotal;
+      const basisPaid = openPayables.length > 0 ? openCreditPaid : allCreditPaid;
+
+      item.creditTotal = creditTotal;
+      item.creditRemaining = creditRemaining;
+      item.creditPaid = basisPaid;
+      item.totalObligation = basisTotal;
+      item.totalPaid = basisPaid;
+      item.openDebtCount = openPayables.length;
+      item.overdueDebtCount = openPayables.filter(p => p.status === 'OVERDUE').length;
+      item.hasPaymentHistory = payables.some(
+        p => p.paidAmount > 0 || (p.debt?.payments && p.debt.payments.length > 0)
+      );
+      if (basisTotal <= 0) {
+        item.progressPct = 0;
+      } else if (creditRemaining <= 0) {
+        item.progressPct = 100;
+      } else if (basisPaid <= 0) {
+        item.progressPct = 0;
+      } else {
+        item.progressPct = Math.min(99, Math.max(0, Math.round((basisPaid / basisTotal) * 100)));
+      }
+    }
+
     return Array.from(entries.values()).sort(
-      (a, b) => a.name.localeCompare(b.name) || a.shopName.localeCompare(b.shopName)
+      (a, b) =>
+        (b.creditRemaining > 0 ? 1 : 0) - (a.creditRemaining > 0 ? 1 : 0) ||
+        a.name.localeCompare(b.name) ||
+        a.shopName.localeCompare(b.shopName)
     );
   }, [
     currentUser,
     dbState.purchases,
+    dbState.debts,
     savedSuppliers,
     deletedSupplierKeys,
     platformAdmin,
     visibleShopIdSet,
     shopNameById,
   ]);
+
+  const payingSupplier = useMemo(
+    () => (payingSupplierId ? supplierDirectory.find(s => s.id === payingSupplierId) || null : null),
+    [supplierDirectory, payingSupplierId]
+  );
+
+  // Quick lookup of linked DebtRecord by purchaseId for Purchase List credit status pills
+  const debtByPurchaseId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof DebtService.getAllDebts>[number]>();
+    for (const d of DebtService.getAllDebts(currentUser || undefined)) {
+      if (d.type !== 'THEY_DEMAND') continue;
+      const pid = DebtService.extractPurchaseIdFromDebt(d);
+      if (pid) map.set(pid, d);
+    }
+    return map;
+  }, [dbState.debts, currentUser]);
 
   // Supplier list used by Create Purchase dropdown & vendor search bar — strictly scoped to the selected Purchase Shop
   const existingSuppliers = useMemo(() => {
@@ -1090,6 +1228,16 @@ export const AdminPurchases: React.FC = () => {
         purchaseCount: 0,
         totalSpent: 0,
         isSaved: false,
+        totalObligation: 0,
+        totalPaid: 0,
+        creditRemaining: 0,
+        creditTotal: 0,
+        creditPaid: 0,
+        progressPct: 0,
+        openDebtCount: 0,
+        overdueDebtCount: 0,
+        hasPaymentHistory: false,
+        payables: [],
       });
       list.sort((a, b) => a.name.localeCompare(b.name));
     }
@@ -1581,8 +1729,17 @@ export const AdminPurchases: React.FC = () => {
         : ''
     );
     setSupplierPhone(purchase.supplierPhone || '');
+    const linkedDebt = (dbState.debts || []).find(
+      d => d.id === DebtService.getPurchaseLinkedDebtId(purchase.id)
+    );
     setInvoiceNumber(purchase.invoiceNumber || '');
     setPaymentStatus(purchase.paymentStatus);
+    setCreditDueDate(linkedDebt?.dueDate || '');
+    setInitialPaidAmount(
+      linkedDebt?.paidAmount !== undefined && linkedDebt.paidAmount > 0
+        ? String(linkedDebt.paidAmount)
+        : ''
+    );
     setNotes(purchase.notes || '');
 
     setItems(
@@ -1634,6 +1791,8 @@ export const AdminPurchases: React.FC = () => {
     setSupplierPhone(draft.supplierPhone || '');
     setInvoiceNumber(draft.invoiceNumber || '');
     setPaymentStatus(draft.paymentStatus || 'PAID');
+    setCreditDueDate(draft.creditDueDate || '');
+    setInitialPaidAmount(draft.initialPaidAmount || '');
     setNotes(draft.notes || '');
 
     setItems(
@@ -2121,6 +2280,8 @@ export const AdminPurchases: React.FC = () => {
       supplierPhone: supplierPhone.trim() || undefined,
       invoiceNumber: invoiceNumber.trim() || undefined,
       paymentStatus,
+      creditDueDate: creditDueDate.trim() || undefined,
+      initialPaidAmount: initialPaidAmount.trim() || undefined,
       notes: notes.trim() || undefined,
       items: items.map((item, idx) => {
         const matchedProd = visibleProducts.find(p => p.id === item.productId);
@@ -2156,6 +2317,8 @@ export const AdminPurchases: React.FC = () => {
     setSupplierName('');
     setSupplierPhone('');
     setInvoiceNumber('');
+    setCreditDueDate('');
+    setInitialPaidAmount('');
     setNotes('');
     setEditingDraftId(null);
     setEditingPurchase(null);
@@ -2183,6 +2346,18 @@ export const AdminPurchases: React.FC = () => {
     }
     if (!draft.items || draft.items.length === 0) {
       openEditDraft(draft, 'Please add at least one product before submitting to database.');
+      return;
+    }
+
+    const isCreditDraft = draft.paymentStatus === 'UNPAID' || draft.paymentStatus === 'PARTIAL';
+    if (
+      isCreditDraft &&
+      (!draft.supplierName?.trim() || draft.supplierName.trim().toLowerCase() === 'walk-in supplier')
+    ) {
+      openEditDraft(
+        draft,
+        'Please select or enter a Supplier Name when submitting a Pending / On Credit or Partial purchase so it syncs to Debt Management (Wanatudai).'
+      );
       return;
     }
 
@@ -2228,6 +2403,10 @@ export const AdminPurchases: React.FC = () => {
         ? draft.date
         : toLocalYMD(new Date());
     const finalSupplierName = draft.supplierName?.trim() || 'Walk-in Supplier';
+    const parsedDraftPaid =
+      draft.paymentStatus === 'PARTIAL' && draft.initialPaidAmount
+        ? parseFloat(draft.initialPaidAmount)
+        : 0;
 
     setSubmittingDraftId(draft.id);
     try {
@@ -2241,6 +2420,8 @@ export const AdminPurchases: React.FC = () => {
           invoiceNumber: draft.invoiceNumber?.trim() || undefined,
           items: validatedItems,
           paymentStatus: draft.paymentStatus,
+          dueDate: isCreditDraft ? draft.creditDueDate?.trim() || undefined : undefined,
+          initialPaidAmount: Number.isFinite(parsedDraftPaid) ? parsedDraftPaid : 0,
           notes: draft.notes,
         },
         currentUser
@@ -2251,8 +2432,15 @@ export const AdminPurchases: React.FC = () => {
         setPurchaseListMode('submitted');
         addToast({
           type: 'success',
-          title: 'Draft Submitted to Database',
-          description: `${draft.draftNumber} was recorded to the live database and inventory was updated.`,
+          title: res.createdDebt
+            ? 'Draft Submitted & Added to Wanatudai'
+            : 'Draft Submitted to Database',
+          description: res.createdDebt
+            ? `${draft.draftNumber} recorded and ${finalSupplierName} (${formatCurrency(
+                res.createdDebt.remainingAmount || res.createdDebt.amount,
+                settings.currencySymbol
+              )}) added to Debt Management (Wanatudai).`
+            : `${draft.draftNumber} was recorded to the live database and inventory was updated.`,
         });
       } else {
         addToast({
@@ -2394,16 +2582,39 @@ export const AdminPurchases: React.FC = () => {
 
     const finalSupplierName = supplierName.trim() || 'Walk-in Supplier';
     const finalSupplierPhone = supplierPhone.trim() || undefined;
+    const isCreditStatus = paymentStatus === 'UNPAID' || paymentStatus === 'PARTIAL';
+
+    if (isCreditStatus && (!supplierName.trim() || finalSupplierName.toLowerCase() === 'walk-in supplier')) {
+      setFormError(
+        'Please select or enter a Supplier Name when Payment Status is Pending / On Credit or Partially Paid so it syncs with Debt Management (Wanatudai) and Supplier List.'
+      );
+      return;
+    }
+
+    const parsedTotalEstimate = finalItems.reduce((sum, it) => sum + it.quantity * it.unitCost, 0);
+    let parsedInitialPaid = 0;
+    if (!editingPurchase && paymentStatus === 'PARTIAL' && initialPaidAmount.trim()) {
+      parsedInitialPaid = parseFloat(initialPaidAmount.trim());
+      if (!Number.isFinite(parsedInitialPaid) || parsedInitialPaid < 0) {
+        setFormError('Initial paid amount must be a valid non-negative number.');
+        return;
+      }
+      if (parsedInitialPaid > parsedTotalEstimate + 0.01) {
+        setFormError('Initial paid amount cannot exceed the total purchase cost.');
+        return;
+      }
+    }
+
     const targetPurchaseShopId = editingPurchase
       ? editingPurchase.shopId
       : purchaseShopId || availableShops[0]?.id || '';
     const targetPurchaseShopName =
       (targetPurchaseShopId && shopNameById[targetPurchaseShopId]) || undefined;
 
-    // Remember supplier phone update in shop-scoped local directory for future purchases
+    // Remember supplier details in shop-scoped local directory for future purchases & credit tracking
     if (
       finalSupplierName.toLowerCase() !== 'walk-in supplier' &&
-      finalSupplierPhone &&
+      (finalSupplierPhone || isCreditStatus) &&
       targetPurchaseShopId
     ) {
       const nameKey = finalSupplierName.toLowerCase();
@@ -2418,7 +2629,7 @@ export const AdminPurchases: React.FC = () => {
           shopId: targetPurchaseShopId,
           shopName: targetPurchaseShopName || existingEntry?.shopName,
           name: existingEntry?.name || finalSupplierName,
-          phone: finalSupplierPhone,
+          phone: finalSupplierPhone || existingEntry?.phone,
           notes: existingEntry?.notes,
           sourceKeys: Array.from(new Set([nameKey, ...(existingEntry?.sourceKeys || [])])),
           updatedAt: new Date().toISOString(),
@@ -2447,6 +2658,7 @@ export const AdminPurchases: React.FC = () => {
             date: effectiveDate,
             invoiceNumber: invoiceNumber.trim() || undefined,
             paymentStatus,
+            dueDate: isCreditStatus ? creditDueDate.trim() || undefined : undefined,
             notes,
             items: finalItems,
           },
@@ -2464,6 +2676,8 @@ export const AdminPurchases: React.FC = () => {
           setEditingPurchase(null);
           setIsEditMode(false);
           setEditingDraftId(null);
+          setCreditDueDate('');
+          setInitialPaidAmount('');
           setPurchaseListMode('submitted');
           setPurchasesSubTab('list');
         } else {
@@ -2480,6 +2694,8 @@ export const AdminPurchases: React.FC = () => {
             invoiceNumber: invoiceNumber.trim() || undefined,
             items: finalItems,
             paymentStatus,
+            dueDate: isCreditStatus ? creditDueDate.trim() || undefined : undefined,
+            initialPaidAmount: parsedInitialPaid,
             notes,
           },
           currentUser
@@ -2499,17 +2715,26 @@ export const AdminPurchases: React.FC = () => {
           setSupplierName('');
           setSupplierPhone('');
           setInvoiceNumber('');
+          setPaymentStatus('PAID');
+          setCreditDueDate('');
+          setInitialPaidAmount('');
           setNotes('');
           const isPast = effectiveDate < toLocalYMD(new Date());
           addToast({
             type: 'success',
-            title: submittedFromDraftId
-              ? 'Draft Submitted & Stock Ingested'
-              : isPast
-                ? `Past Purchase Recorded (${effectiveDate})`
-                : 'Purchase Recorded & Stock Ingested',
-            description:
-              destinationType === 'STORE'
+            title: res.createdDebt
+              ? 'Purchase Recorded & Added to Wanatudai'
+              : submittedFromDraftId
+                ? 'Draft Submitted & Stock Ingested'
+                : isPast
+                  ? `Past Purchase Recorded (${effectiveDate})`
+                  : 'Purchase Recorded & Stock Ingested',
+            description: res.createdDebt
+              ? `${finalSupplierName} debt (${formatCurrency(
+                  res.createdDebt.remainingAmount ?? res.createdDebt.amount,
+                  settings.currencySymbol
+                )}) was added to Debt Management (Wanatudai). Paying it will mark this purchase Paid in Full.`
+              : destinationType === 'STORE'
                 ? `Order from ${finalSupplierName} recorded for ${effectiveDate} and added to Store warehouse stock.`
                 : `Order from ${finalSupplierName} recorded for ${effectiveDate}. Shop floor inventories were restocked.`,
           });
@@ -2546,11 +2771,86 @@ export const AdminPurchases: React.FC = () => {
       setSupplierPhone(savedWip?.supplierPhone || '');
       setInvoiceNumber(savedWip?.invoiceNumber || '');
       setPaymentStatus(savedWip?.paymentStatus || 'PAID');
+      setCreditDueDate(savedWip?.creditDueDate || '');
+      setInitialPaidAmount(savedWip?.initialPaidAmount || '');
       setNotes(savedWip?.notes || '');
       setItems(savedWip?.items || []);
     }
     setFormError('');
     setPurchasesSubTab('list');
+  };
+
+  // Pay Supplier from Supplier List (and Purchase List) handlers
+  const openPaySupplierModal = (sup: SupplierDirectoryItem, targetItemId: string = 'AUTO') => {
+    const openPayables = sup.payables.filter(p => p.remainingAmount > 0);
+    const targeted =
+      targetItemId !== 'AUTO'
+        ? openPayables.find(p => p.id === targetItemId || p.debtId === targetItemId || p.purchaseId === targetItemId)
+        : undefined;
+    const defaultAmt = targeted ? targeted.remainingAmount : sup.creditRemaining;
+    setPayingSupplierId(sup.id);
+    setPayTargetItemId(targeted ? targeted.id : 'AUTO');
+    setPayAmountInput(defaultAmt > 0 ? String(Number(defaultAmt.toFixed(2))) : '');
+    setPayDate(toLocalYMD(new Date()));
+    setPayMethod('CASH');
+    setPayNotes('');
+    setPayError('');
+  };
+
+  const closePaySupplierModal = () => {
+    if (isSubmittingSupplierPay) return;
+    setPayingSupplierId(null);
+    setPayError('');
+  };
+
+  const handleConfirmPaySupplier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payingSupplier || !currentUser || isSubmittingSupplierPay) return;
+    setPayError('');
+
+    const amt = parseFloat(payAmountInput.replace(/,/g, '').trim());
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setPayError('Enter a valid payment amount greater than 0.');
+      return;
+    }
+
+    setIsSubmittingSupplierPay(true);
+    try {
+      const res = await DebtService.paySupplierDebts(
+        {
+          shopId: payingSupplier.shopId,
+          supplierName: payingSupplier.name,
+          supplierPhone: payingSupplier.phone,
+          sourceKeys: payingSupplier.sourceKeys,
+          amount: amt,
+          paymentDate: payDate || toLocalYMD(new Date()),
+          paymentMethod: payMethod,
+          notes: payNotes.trim() || undefined,
+          targetItemId: payTargetItemId !== 'AUTO' ? payTargetItemId : undefined,
+        },
+        currentUser
+      );
+
+      if (!res.success) {
+        setPayError(res.error || 'Could not save supplier payment.');
+        return;
+      }
+
+      const settledCount = res.settledPurchaseCount || 0;
+      addToast({
+        type: 'success',
+        title: settledCount > 0 ? 'Supplier Paid & Purchase Settled' : 'Supplier Payment Recorded',
+        description:
+          settledCount > 0
+            ? `Paid ${formatCurrency(res.appliedAmount || amt, settings.currencySymbol)} to ${payingSupplier.name}. ${settledCount} purchase order(s) updated to Paid in Full.`
+            : `Paid ${formatCurrency(res.appliedAmount || amt, settings.currencySymbol)} to ${payingSupplier.name}. Debt ledger & supplier progress updated.`,
+      });
+      setPayingSupplierId(null);
+      setPayAmountInput('');
+      setPayNotes('');
+    } finally {
+      setIsSubmittingSupplierPay(false);
+    }
   };
 
   // Purchase Return handlers
@@ -2666,6 +2966,498 @@ export const AdminPurchases: React.FC = () => {
         description: res.error || 'Could not void this purchase.',
       });
     }
+  };
+
+  const renderPaySupplierModal = () => {
+    if (!payingSupplier) return null;
+
+    const openPayables = payingSupplier.payables.filter(p => p.remainingAmount > 0);
+    const selectedTarget =
+      payTargetItemId !== 'AUTO'
+        ? payingSupplier.payables.find(p => p.id === payTargetItemId) || null
+        : null;
+    const maxPayableAmount = selectedTarget
+      ? selectedTarget.remainingAmount
+      : payingSupplier.creditRemaining;
+    const parsedPayAmt = parseFloat(payAmountInput.replace(/,/g, '').trim()) || 0;
+    const previewRemainingAfter = Math.max(0, maxPayableAmount - Math.max(0, parsedPayAmt));
+
+    // Preview how many POs would be settled with this payment
+    let estimatedSettledOrders = 0;
+    if (parsedPayAmt > 0) {
+      if (selectedTarget) {
+        if (selectedTarget.purchaseId && parsedPayAmt >= selectedTarget.remainingAmount - 0.01) {
+          estimatedSettledOrders = 1;
+        }
+      } else {
+        let pool = parsedPayAmt;
+        for (const item of openPayables) {
+          if (pool <= 0.005) break;
+          const applied = Math.min(pool, item.remainingAmount);
+          if (item.purchaseId && applied >= item.remainingAmount - 0.01) {
+            estimatedSettledOrders += 1;
+          }
+          pool -= applied;
+        }
+      }
+    }
+
+    // Aggregate payment history across all supplier payables
+    const allInstallments: Array<{
+      id: string;
+      paymentDate: string;
+      amount: number;
+      paymentMethod: string;
+      paidByName?: string;
+      notes?: string;
+      refLabel: string;
+      createdAt: string;
+    }> = [];
+
+    for (const item of payingSupplier.payables) {
+      const refLabel = item.purchaseNumber || item.description;
+      const paymentsList: DebtPayment[] = item.debt?.payments || [];
+      if (paymentsList.length > 0) {
+        for (const pm of paymentsList) {
+          allInstallments.push({
+            id: pm.id,
+            paymentDate: pm.paymentDate,
+            amount: pm.amount,
+            paymentMethod: pm.paymentMethod || 'CASH',
+            paidByName: pm.paidByName,
+            notes: pm.notes,
+            refLabel,
+            createdAt: pm.createdAt || pm.paymentDate,
+          });
+        }
+      } else if (item.paidAmount > 0) {
+        allInstallments.push({
+          id: `legacy_${item.id}`,
+          paymentDate: item.date,
+          amount: item.paidAmount,
+          paymentMethod: 'CASH',
+          paidByName: undefined,
+          notes: 'Recorded payment',
+          refLabel,
+          createdAt: item.date,
+        });
+      }
+    }
+    allInstallments.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+    return (
+      <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm sm:p-4 overflow-y-auto">
+        <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-2xl w-full p-4 sm:p-6 shadow-2xl max-h-[92vh] overflow-y-auto my-auto">
+          {/* Header */}
+          <div className="flex items-start justify-between gap-3 pb-3.5 border-b border-slate-800 mb-4">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 shrink-0">
+                <Wallet className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                    {payingSupplier.name}
+                  </h3>
+                  <span className="px-2 py-0.5 rounded bg-blue-950/80 border border-blue-800/60 text-blue-300 text-[10px] font-semibold">
+                    {payingSupplier.shopName}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {payingSupplier.phone ? `${payingSupplier.phone} · ` : ''}
+                  Synced with Debt Management (Wanaotudai) &amp; Purchase Orders
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={closePaySupplierModal}
+              disabled={isSubmittingSupplierPay}
+              className="text-slate-400 hover:text-white p-1 shrink-0 disabled:opacity-50"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Active Credit / Selected Purchase Paying Progress */}
+          {(() => {
+            const modalBasisTotal = selectedTarget
+              ? selectedTarget.totalAmount
+              : payingSupplier.totalObligation;
+            const modalBasisPaid = selectedTarget
+              ? selectedTarget.paidAmount
+              : payingSupplier.totalPaid;
+            const modalBasisRemaining = selectedTarget
+              ? selectedTarget.remainingAmount
+              : payingSupplier.creditRemaining;
+            const modalPct =
+              modalBasisTotal <= 0
+                ? 0
+                : modalBasisRemaining <= 0
+                  ? 100
+                  : modalBasisPaid <= 0
+                    ? 0
+                    : Math.min(99, Math.round((modalBasisPaid / modalBasisTotal) * 100));
+
+            return (
+              <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 mb-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs gap-2">
+                  <span className="text-slate-400 font-semibold truncate">
+                    {selectedTarget
+                      ? `${selectedTarget.purchaseNumber || selectedTarget.description} Progress`
+                      : openPayables.length === 1
+                        ? `${openPayables[0].purchaseNumber || openPayables[0].description} Progress`
+                        : 'Open Credit Paying Progress'}
+                  </span>
+                  <span
+                    className={`font-mono font-bold shrink-0 ${
+                      modalBasisRemaining <= 0 && modalBasisTotal > 0
+                        ? 'text-emerald-400'
+                        : payingSupplier.overdueDebtCount > 0
+                          ? 'text-rose-400'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {modalPct}% Paid
+                  </span>
+                </div>
+                <div className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      modalBasisRemaining <= 0 && modalBasisTotal > 0
+                        ? 'bg-emerald-500'
+                        : payingSupplier.overdueDebtCount > 0
+                          ? 'bg-rose-500'
+                          : 'bg-amber-400'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, modalPct))}%` }}
+                  />
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                  <div>
+                    <span className="text-slate-500 block text-[10px]">Purchase / Credit Total</span>
+                    <span className="font-mono font-bold text-slate-200">
+                      {formatCurrency(modalBasisTotal, settings.currencySymbol)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block text-[10px]">Amount Paid</span>
+                    <span className="font-mono font-bold text-emerald-400">
+                      {formatCurrency(modalBasisPaid, settings.currencySymbol)}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-slate-500 block text-[10px]">Balance Owed</span>
+                    <span
+                      className={`font-mono font-bold ${
+                        modalBasisRemaining > 0 ? 'text-amber-300' : 'text-emerald-400'
+                      }`}
+                    >
+                      {formatCurrency(modalBasisRemaining, settings.currencySymbol)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Credit Orders / Payables Breakdown */}
+          {payingSupplier.payables.length > 0 && (
+            <div className="mb-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  Credit Purchases &amp; Wanaotudai Debts ({payingSupplier.payables.length})
+                </span>
+                {openPayables.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPayTargetItemId('AUTO');
+                      setPayAmountInput(
+                        payingSupplier.creditRemaining > 0
+                          ? String(Number(payingSupplier.creditRemaining.toFixed(2)))
+                          : ''
+                      );
+                      setPayError('');
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition ${
+                      payTargetItemId === 'AUTO'
+                        ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Auto-Distribute (Oldest First)
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                {payingSupplier.payables.map(item => {
+                  const isOpen = item.remainingAmount > 0;
+                  const isSelected = payTargetItemId === item.id;
+                  const itemPct =
+                    item.totalAmount <= 0
+                      ? 100
+                      : item.remainingAmount <= 0
+                        ? 100
+                        : Math.min(99, Math.round((item.paidAmount / item.totalAmount) * 100));
+
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => {
+                        if (!isOpen) return;
+                        setPayTargetItemId(item.id);
+                        setPayAmountInput(String(Number(item.remainingAmount.toFixed(2))));
+                        setPayError('');
+                      }}
+                      className={`p-2.5 rounded-xl border text-xs transition ${
+                        isOpen ? 'cursor-pointer' : 'opacity-75'
+                      } ${
+                        isSelected
+                          ? 'bg-emerald-500/10 border-emerald-500/50'
+                          : isOpen
+                            ? 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                            : 'bg-slate-950/40 border-slate-800/70'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-white truncate">
+                              {item.purchaseNumber || item.description}
+                            </span>
+                            {isOpen ? (
+                              item.status === 'OVERDUE' ? (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/30 text-rose-300 text-[9px] font-bold">
+                                  Overdue
+                                </span>
+                              ) : item.paidAmount > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-500/20 border border-blue-500/30 text-blue-300 text-[9px] font-bold">
+                                  Paying ({itemPct}%)
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/30 text-amber-300 text-[9px] font-bold">
+                                  On Credit
+                                </span>
+                              )
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-[9px] font-bold inline-flex items-center gap-0.5">
+                                <CheckCircle2 className="w-2.5 h-2.5" /> Paid in Full
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                            {item.description}
+                            {item.dueDate ? ` · Due: ${formatReadableYMD(item.dueDate)}` : ''}
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`font-mono font-bold text-xs ${
+                              isOpen ? 'text-amber-300' : 'text-emerald-400'
+                            }`}
+                          >
+                            {isOpen
+                              ? `${formatCurrency(item.remainingAmount, settings.currencySymbol)} left`
+                              : formatCurrency(item.totalAmount, settings.currencySymbol)}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500">
+                            Paid {formatCurrency(item.paidAmount, settings.currencySymbol)} /{' '}
+                            {formatCurrency(item.totalAmount, settings.currencySymbol)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2">
+                        <div
+                          className={`h-full rounded-full ${
+                            isOpen ? 'bg-amber-400' : 'bg-emerald-500'
+                          }`}
+                          style={{ width: `${itemPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Payment Form when balance > 0 */}
+          {payingSupplier.creditRemaining > 0 ? (
+            <form onSubmit={handleConfirmPaySupplier} className="space-y-3 text-xs border-t border-slate-800 pt-4">
+              {payError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 font-medium">
+                  {payError}
+                </div>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-slate-300 font-semibold">
+                    Payment Amount ({settings.currencySymbol}) *
+                  </label>
+                  <div className="flex items-center gap-1">
+                    {[
+                      { label: '25%', mult: 0.25 },
+                      { label: '50%', mult: 0.5 },
+                      { label: 'Full Balance', mult: 1 },
+                    ].map(preset => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          const v = Number((maxPayableAmount * preset.mult).toFixed(2));
+                          setPayAmountInput(String(v));
+                          setPayError('');
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-emerald-600/30 border border-slate-700 hover:border-emerald-500/40 text-slate-300 hover:text-emerald-200 text-[10px] font-semibold transition"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.01"
+                  max={maxPayableAmount + 0.01}
+                  required
+                  value={payAmountInput}
+                  onChange={e => {
+                    setPayAmountInput(e.target.value);
+                    setPayError('');
+                  }}
+                  placeholder={`Max ${formatCurrency(maxPayableAmount, settings.currencySymbol)}`}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white font-mono font-bold text-sm focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+                <div className="flex items-center justify-between text-[11px] text-slate-400 mt-1.5">
+                  <span>
+                    Balance after payment:{' '}
+                    <strong className="font-mono text-emerald-300">
+                      {formatCurrency(previewRemainingAfter, settings.currencySymbol)}
+                    </strong>
+                  </span>
+                  {estimatedSettledOrders > 0 && (
+                    <span className="text-emerald-400 font-semibold flex items-center gap-1">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Marks {estimatedSettledOrders} PO Paid in Full
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-300 font-semibold mb-1">Payment Date</label>
+                  <input
+                    type="date"
+                    value={payDate}
+                    onChange={e => setPayDate(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-300 font-semibold mb-1">Payment Method</label>
+                  <select
+                    value={payMethod}
+                    onChange={e => setPayMethod(e.target.value as PaymentMethod)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  >
+                    <option value="CASH">Cash</option>
+                    <option value="MOBILE_MONEY">Mobile Money (M-Pesa / Tigo / Airtel)</option>
+                    <option value="BANK">Bank Transfer</option>
+                    <option value="CARD">Card</option>
+                    <option value="OTHER">Other</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1">Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={payNotes}
+                  onChange={e => setPayNotes(e.target.value)}
+                  placeholder="e.g. Receipt # / M-Pesa ref"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={closePaySupplierModal}
+                  disabled={isSubmittingSupplierPay}
+                  className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingSupplierPay}
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-bold shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {isSubmittingSupplierPay ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Saving Payment...</span>
+                    </>
+                  ) : (
+                    <>
+                      <DollarSign className="w-4 h-4" />
+                      <span>Pay Supplier &amp; Sync Purchases</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2.5">
+              <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400" />
+              <div>
+                <div className="font-bold text-white">Paid in Full</div>
+                <div className="text-[11px] text-emerald-200/80">
+                  All supplier credit purchases and Wanaotudai records for {payingSupplier.name} are settled.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Installments Payment History */}
+          {allInstallments.length > 0 && (
+            <div className="mt-4 pt-3.5 border-t border-slate-800">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                <History className="w-3.5 h-3.5 text-sky-400" />
+                <span>Payment History ({allInstallments.length})</span>
+              </div>
+              <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                {allInstallments.map(inst => (
+                  <div
+                    key={inst.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/70 border border-slate-800/80 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-slate-200 font-semibold truncate">{inst.refLabel}</div>
+                      <div className="text-[10px] text-slate-400">
+                        {formatReadableYMD(inst.paymentDate)} · {inst.paymentMethod}
+                        {inst.paidByName ? ` · by ${inst.paidByName}` : ''}
+                        {inst.notes ? ` · ${inst.notes}` : ''}
+                      </div>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-400 shrink-0">
+                      +{formatCurrency(inst.amount, settings.currencySymbol)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   // ─────────────────────────────────────────────────────────────
@@ -3581,6 +4373,74 @@ export const AdminPurchases: React.FC = () => {
               </div>
             </div>
 
+            {(paymentStatus === 'UNPAID' || paymentStatus === 'PARTIAL') && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <ArrowUpRight className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-xs font-bold text-amber-200">
+                        Auto-Sync to Debt Management (Wanaotudai)
+                      </div>
+                      <p className="text-[11px] text-amber-100/80 mt-0.5">
+                        Saving this purchase as{' '}
+                        <strong>
+                          {paymentStatus === 'UNPAID' ? 'Pending / On Credit' : 'Partially Paid'}
+                        </strong>{' '}
+                        automatically adds <strong>{supplierName.trim() || 'the supplier'}</strong>{' '}
+                        to Debt Management → Wanaotudai. Once paid there or from Supplier List, this
+                        purchase automatically becomes <strong>Paid in Full</strong>.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-amber-200 mb-1">
+                      Due Date / Day to Pay (Optional)
+                    </label>
+                    <input
+                      type="date"
+                      value={creditDueDate}
+                      onChange={e => setCreditDueDate(e.target.value)}
+                      className="w-full bg-slate-950 border border-amber-500/30 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:ring-1 focus:ring-amber-400"
+                    />
+                  </div>
+
+                  {paymentStatus === 'PARTIAL' && !isSubmittedEdit && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-amber-200 mb-1">
+                        Amount Paid Upfront ({settings.currencySymbol})
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        max={calculatedTotal > 0 ? calculatedTotal : undefined}
+                        value={initialPaidAmount}
+                        onChange={e => setInitialPaidAmount(e.target.value)}
+                        placeholder="0"
+                        className="w-full bg-slate-950 border border-amber-500/30 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:ring-1 focus:ring-amber-400"
+                      />
+                      {calculatedTotal > 0 && (
+                        <span className="block text-[10px] text-amber-200/80 mt-1 font-mono">
+                          Credit added to Wanaotudai:{' '}
+                          {formatCurrency(
+                            Math.max(
+                              0,
+                              calculatedTotal - (parseFloat(initialPaidAmount || '0') || 0)
+                            ),
+                            settings.currencySymbol
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Footer Total & Actions */}
             <div className="pt-4 border-t border-slate-800 space-y-3.5">
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950 border border-slate-800">
@@ -4400,8 +5260,13 @@ export const AdminPurchases: React.FC = () => {
   // ─────────────────────────────────────────────────────────────
   if (purchasesSubTab === 'suppliers') {
     const totalSuppliersCount = shopFilteredSuppliers.length;
-    const suppliersWithPhoneCount = shopFilteredSuppliers.filter(s => Boolean(s.phone)).length;
     const totalSupplierVolume = shopFilteredSuppliers.reduce((sum, s) => sum + s.totalSpent, 0);
+    const totalOwedToSuppliers = shopFilteredSuppliers.reduce(
+      (sum, s) => sum + s.creditRemaining,
+      0
+    );
+    const totalPaidToSuppliers = Math.max(0, totalSupplierVolume - totalOwedToSuppliers);
+    const suppliersWithDebtCount = shopFilteredSuppliers.filter(s => s.creditRemaining > 0).length;
 
     return (
       <div
@@ -4420,8 +5285,8 @@ export const AdminPurchases: React.FC = () => {
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 {platformAdmin
-                  ? 'Manage shop-scoped suppliers across all shops (visible to Platform Admin & owning Shop Admin)'
-                  : 'Manage vendors & suppliers created under your shop'}
+                  ? 'Manage suppliers, track paying progress, and pay Wanaotudai balances across shops'
+                  : 'Manage vendors, track paying progress, and pay supplier credit balances directly'}
               </p>
             </div>
           </div>
@@ -4449,7 +5314,7 @@ export const AdminPurchases: React.FC = () => {
         </div>
 
         {/* Summary KPI Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
             <div className="text-[11px] font-medium text-slate-400 flex items-center justify-between">
               <span>Total Suppliers</span>
@@ -4462,21 +5327,40 @@ export const AdminPurchases: React.FC = () => {
 
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
             <div className="text-[11px] font-medium text-slate-400 flex items-center justify-between">
-              <span>With Phone Number</span>
-              <Phone className="w-4 h-4 text-emerald-400" />
+              <span>Total Purchased</span>
+              <PurchaseIcon className="w-4 h-4 text-orange-400" />
             </div>
-            <div className="text-xl font-bold font-mono text-emerald-300 mt-1">
-              {suppliersWithPhoneCount}
+            <div className="text-xl font-bold font-mono text-orange-300 mt-1">
+              {formatCurrency(totalSupplierVolume, settings.currencySymbol)}
             </div>
           </div>
 
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
             <div className="text-[11px] font-medium text-slate-400 flex items-center justify-between">
-              <span>Total Purchased Volume</span>
-              <PurchaseIcon className="w-4 h-4 text-orange-400" />
+              <span>Paid to Suppliers</span>
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
             </div>
-            <div className="text-xl font-bold font-mono text-orange-300 mt-1">
-              {formatCurrency(totalSupplierVolume, settings.currencySymbol)}
+            <div className="text-xl font-bold font-mono text-emerald-300 mt-1">
+              {formatCurrency(totalPaidToSuppliers, settings.currencySymbol)}
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+            <div className="text-[11px] font-medium text-slate-400 flex items-center justify-between">
+              <span>Balance Owed (Wanatudai)</span>
+              <Wallet className="w-4 h-4 text-amber-400" />
+            </div>
+            <div
+              className={`text-xl font-bold font-mono mt-1 ${
+                totalOwedToSuppliers > 0 ? 'text-amber-300' : 'text-emerald-300'
+              }`}
+            >
+              {formatCurrency(totalOwedToSuppliers, settings.currencySymbol)}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              {suppliersWithDebtCount > 0
+                ? `${suppliersWithDebtCount} supplier(s) on credit`
+                : 'All suppliers settled'}
             </div>
           </div>
         </div>
@@ -4564,73 +5448,196 @@ export const AdminPurchases: React.FC = () => {
             <>
               {/* Mobile Cards (< md) */}
               <div className="md:hidden divide-y divide-slate-800/80">
-                {filteredSupplierList.map(sup => (
-                  <div key={sup.id} className="p-3.5 space-y-2.5">
-                    <div className="flex items-start justify-between gap-2.5">
-                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                        <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-500/25 text-sky-300 font-bold text-xs flex items-center justify-center shrink-0 uppercase">
-                          {sup.name.charAt(0)}
+                {filteredSupplierList.map(sup => {
+                  const hasDebt = sup.creditRemaining > 0;
+                  const isSettled = !hasDebt && sup.creditTotal > 0;
+                  const openItems = sup.payables.filter(p => p.remainingAmount > 0);
+                  return (
+                    <div key={sup.id} className="p-3.5 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2.5">
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-500/25 text-sky-300 font-bold text-xs flex items-center justify-center shrink-0 uppercase">
+                            {sup.name.charAt(0)}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <h4 className="font-bold text-xs text-white truncate">{sup.name}</h4>
+                              <span className="px-1.5 py-0.5 rounded bg-blue-950/80 border border-blue-800/50 text-blue-300 text-[10px] font-semibold">
+                                🏪 {sup.shopName}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 text-[11px] text-slate-400 font-mono mt-0.5">
+                              <Phone className="w-3 h-3 text-slate-500 shrink-0" />
+                              <span className="truncate">{sup.phone || 'No phone number'}</span>
+                            </div>
+                            {sup.notes && (
+                              <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
+                                {sup.notes}
+                              </p>
+                            )}
+                          </div>
                         </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <h4 className="font-bold text-xs text-white truncate">{sup.name}</h4>
-                            <span className="px-1.5 py-0.5 rounded bg-blue-950/80 border border-blue-800/50 text-blue-300 text-[10px] font-semibold">
-                              🏪 {sup.shopName}
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openEditSupplierModal(sup)}
+                            title="Edit supplier"
+                            className="p-2 rounded-lg bg-slate-800 hover:bg-blue-600/25 border border-slate-700 hover:border-blue-500/40 text-slate-300 hover:text-blue-300 transition"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSupplierToDelete(sup)}
+                            title="Delete supplier"
+                            className="p-2 rounded-lg bg-slate-800 hover:bg-rose-600/25 border border-slate-700 hover:border-rose-500/40 text-slate-300 hover:text-rose-300 transition"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 bg-slate-950/70 border border-slate-800/80 rounded-xl p-2.5 text-[11px]">
+                        <div>
+                          <span className="text-slate-500 block text-[10px]">Orders</span>
+                          <span className="text-slate-200 font-mono font-semibold">
+                            {sup.purchaseCount} purchase{sup.purchaseCount === 1 ? '' : 's'}
+                          </span>
+                          {sup.lastPurchaseDate && (
+                            <span className="block text-[10px] text-slate-500 mt-0.5">
+                              Last: {formatReadableYMD(sup.lastPurchaseDate)}
                             </span>
-                          </div>
-                          <div className="flex items-center gap-1.5 text-[11px] text-slate-400 font-mono mt-0.5">
-                            <Phone className="w-3 h-3 text-slate-500 shrink-0" />
-                            <span className="truncate">{sup.phone || 'No phone number'}</span>
-                          </div>
-                          {sup.notes && (
-                            <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
-                              {sup.notes}
-                            </p>
                           )}
                         </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => openEditSupplierModal(sup)}
-                          title="Edit supplier"
-                          className="p-2 rounded-lg bg-slate-800 hover:bg-blue-600/25 border border-slate-700 hover:border-blue-500/40 text-slate-300 hover:text-blue-300 transition"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSupplierToDelete(sup)}
-                          title="Delete supplier"
-                          className="p-2 rounded-lg bg-slate-800 hover:bg-rose-600/25 border border-slate-700 hover:border-rose-500/40 text-slate-300 hover:text-rose-300 transition"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 bg-slate-950/70 border border-slate-800/80 rounded-xl p-2.5 text-[11px]">
-                      <div>
-                        <span className="text-slate-500 block text-[10px]">Orders</span>
-                        <span className="text-slate-200 font-mono font-semibold">
-                          {sup.purchaseCount} purchase{sup.purchaseCount === 1 ? '' : 's'}
-                        </span>
-                        {sup.lastPurchaseDate && (
-                          <span className="block text-[10px] text-slate-500 mt-0.5">
-                            Last: {formatReadableYMD(sup.lastPurchaseDate)}
+                        <div className="text-right">
+                          <span className="text-slate-500 block text-[10px]">Total Purchased</span>
+                          <span className="text-orange-300 font-mono font-bold">
+                            {formatCurrency(sup.totalSpent, settings.currencySymbol)}
                           </span>
+                        </div>
+                      </div>
+
+                      {/* Paying Progress Card */}
+                      <div className="bg-slate-950/80 border border-slate-800/80 rounded-xl p-2.5 space-y-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400 font-semibold">
+                            Paying Progress
+                            {openItems.length === 1 && openItems[0].purchaseNumber
+                              ? ` · ${openItems[0].purchaseNumber}`
+                              : ''}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {hasDebt ? (
+                              sup.overdueDebtCount > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/35 text-rose-300 text-[9px] font-bold">
+                                  Overdue
+                                </span>
+                              ) : sup.creditPaid > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-500/20 border border-blue-500/35 text-blue-300 text-[9px] font-bold">
+                                  Paying
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 text-[9px] font-bold">
+                                  On Credit ({sup.openDebtCount})
+                                </span>
+                              )
+                            ) : isSettled ? (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 text-[9px] font-bold inline-flex items-center gap-0.5">
+                                <CheckCircle2 className="w-2.5 h-2.5" /> Paid in Full
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-slate-500">
+                                {sup.purchaseCount > 0 ? 'Paid Cash (No credit)' : 'No balance yet'}
+                              </span>
+                            )}
+                            {sup.totalObligation > 0 && (
+                              <span className="font-mono font-bold text-slate-200">
+                                {sup.progressPct}%
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {sup.totalObligation > 0 && (
+                          <>
+                            <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  !hasDebt
+                                    ? 'bg-emerald-500'
+                                    : sup.overdueDebtCount > 0
+                                      ? 'bg-rose-500'
+                                      : 'bg-amber-400'
+                                }`}
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, sup.progressPct))}%`,
+                                }}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between text-[10px] font-mono">
+                              <span className="text-emerald-400">
+                                Paid: {formatCurrency(sup.totalPaid, settings.currencySymbol)} /{' '}
+                                {formatCurrency(sup.totalObligation, settings.currencySymbol)}
+                              </span>
+                              <span className={hasDebt ? 'text-amber-300 font-bold' : 'text-slate-500'}>
+                                Owed: {formatCurrency(sup.creditRemaining, settings.currencySymbol)}
+                              </span>
+                            </div>
+                            {openItems.length > 1 && (
+                              <div className="space-y-1 pt-1 border-t border-slate-800/70">
+                                {openItems.map(po => {
+                                  const poPct =
+                                    po.totalAmount <= 0 || po.paidAmount <= 0
+                                      ? 0
+                                      : Math.min(99, Math.round((po.paidAmount / po.totalAmount) * 100));
+                                  return (
+                                    <button
+                                      key={po.id}
+                                      type="button"
+                                      onClick={() => openPaySupplierModal(sup, po.id)}
+                                      className="w-full flex items-center justify-between text-[10px] px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 text-left transition"
+                                    >
+                                      <span className="text-slate-300 font-mono truncate">
+                                        {po.purchaseNumber || po.description}
+                                      </span>
+                                      <span className="text-amber-300 font-mono font-bold shrink-0">
+                                        {poPct}% ({formatCurrency(po.paidAmount, settings.currencySymbol)}/
+                                        {formatCurrency(po.totalAmount, settings.currencySymbol)})
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {hasDebt ? (
+                          <button
+                            type="button"
+                            onClick={() => openPaySupplierModal(sup)}
+                            className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow transition"
+                          >
+                            <DollarSign className="w-3.5 h-3.5" />
+                            <span>
+                              Pay Supplier ({formatCurrency(sup.creditRemaining, settings.currencySymbol)})
+                            </span>
+                          </button>
+                        ) : (sup.creditTotal > 0 || sup.hasPaymentHistory) && (
+                          <button
+                            type="button"
+                            onClick={() => openPaySupplierModal(sup)}
+                            className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-[11px] flex items-center justify-center gap-1.5 transition"
+                          >
+                            <History className="w-3.5 h-3.5 text-sky-400" />
+                            <span>View Payment History</span>
+                          </button>
                         )}
                       </div>
-                      <div className="text-right">
-                        <span className="text-slate-500 block text-[10px]">Total Purchased</span>
-                        <span className="text-orange-300 font-mono font-bold">
-                          {formatCurrency(sup.totalSpent, settings.currencySymbol)}
-                        </span>
-                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* Desktop Table (md+) */}
@@ -4643,81 +5650,192 @@ export const AdminPurchases: React.FC = () => {
                       <th className="py-3 px-4 font-semibold">Phone Number</th>
                       <th className="py-3 px-4 font-semibold">Purchases</th>
                       <th className="py-3 px-4 text-right font-semibold">Total Purchased</th>
+                      <th className="py-3 px-4 font-semibold min-w-[210px]">Paying Progress</th>
                       <th className="py-3 px-4 text-right font-semibold">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
-                    {filteredSupplierList.map(sup => (
-                      <tr key={sup.id} className="hover:bg-slate-800/30 transition">
-                        <td className="py-3.5 px-4">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-500/25 text-sky-300 font-bold text-xs flex items-center justify-center shrink-0 uppercase">
-                              {sup.name.charAt(0)}
+                    {filteredSupplierList.map(sup => {
+                      const hasDebt = sup.creditRemaining > 0;
+                      const isSettled = !hasDebt && sup.creditTotal > 0;
+                      const openItems = sup.payables.filter(p => p.remainingAmount > 0);
+                      return (
+                        <tr key={sup.id} className="hover:bg-slate-800/30 transition">
+                          <td className="py-3.5 px-4">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-500/25 text-sky-300 font-bold text-xs flex items-center justify-center shrink-0 uppercase">
+                                {sup.name.charAt(0)}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="font-bold text-white">{sup.name}</div>
+                                {sup.notes && (
+                                  <div className="text-[11px] text-slate-400 truncate max-w-xs">
+                                    {sup.notes}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                            <div className="min-w-0">
-                              <div className="font-bold text-white">{sup.name}</div>
-                              {sup.notes && (
-                                <div className="text-[11px] text-slate-400 truncate max-w-xs">
-                                  {sup.notes}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-950/70 border border-blue-800/50 text-blue-300 text-[11px] font-semibold">
-                            <Store className="w-3 h-3 shrink-0" />
-                            <span>{sup.shopName}</span>
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-slate-300 whitespace-nowrap">
-                          {sup.phone ? (
-                            <span className="inline-flex items-center gap-1.5">
-                              <Phone className="w-3.5 h-3.5 text-emerald-400" />
-                              {sup.phone}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-950/70 border border-blue-800/50 text-blue-300 text-[11px] font-semibold">
+                              <Store className="w-3 h-3 shrink-0" />
+                              <span>{sup.shopName}</span>
                             </span>
-                          ) : (
-                            <span className="text-slate-500">—</span>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span className="font-mono font-semibold text-slate-200">
-                            {sup.purchaseCount}
-                          </span>{' '}
-                          <span className="text-slate-400">
-                            order{sup.purchaseCount === 1 ? '' : 's'}
-                          </span>
-                          {sup.lastPurchaseDate && (
-                            <div className="text-[10px] text-slate-500 mt-0.5">
-                              Last: {formatReadableYMD(sup.lastPurchaseDate)}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono text-slate-300 whitespace-nowrap">
+                            {sup.phone ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <Phone className="w-3.5 h-3.5 text-emerald-400" />
+                                {sup.phone}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span className="font-mono font-semibold text-slate-200">
+                              {sup.purchaseCount}
+                            </span>{' '}
+                            <span className="text-slate-400">
+                              order{sup.purchaseCount === 1 ? '' : 's'}
+                            </span>
+                            {sup.lastPurchaseDate && (
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                Last: {formatReadableYMD(sup.lastPurchaseDate)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono font-bold text-orange-300 whitespace-nowrap">
+                            {formatCurrency(sup.totalSpent, settings.currencySymbol)}
+                          </td>
+                          <td className="py-3.5 px-4 min-w-[230px]">
+                            {sup.totalObligation <= 0 ? (
+                              <span className="text-[11px] text-slate-500">
+                                {sup.purchaseCount > 0 ? 'Paid Cash (No credit)' : 'No balance yet'}
+                              </span>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  {hasDebt ? (
+                                    sup.overdueDebtCount > 0 ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/35 text-rose-300 font-bold">
+                                        Overdue
+                                      </span>
+                                    ) : sup.creditPaid > 0 ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-blue-500/20 border border-blue-500/35 text-blue-300 font-bold">
+                                        Paying
+                                      </span>
+                                    ) : (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 font-bold">
+                                        On Credit ({sup.openDebtCount})
+                                      </span>
+                                    )
+                                  ) : isSettled ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 font-bold inline-flex items-center gap-0.5">
+                                      <CheckCircle2 className="w-2.5 h-2.5" /> Paid in Full
+                                    </span>
+                                  ) : null}
+                                  <span className="font-mono font-bold text-slate-200">
+                                    {sup.progressPct}%
+                                  </span>
+                                </div>
+                                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ${
+                                      !hasDebt
+                                        ? 'bg-emerald-500'
+                                        : sup.overdueDebtCount > 0
+                                          ? 'bg-rose-500'
+                                          : 'bg-amber-400'
+                                    }`}
+                                    style={{
+                                      width: `${Math.min(100, Math.max(0, sup.progressPct))}%`,
+                                    }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                                  <span className="text-emerald-400">
+                                    Paid: {formatCurrency(sup.totalPaid, settings.currencySymbol)} /{' '}
+                                    {formatCurrency(sup.totalObligation, settings.currencySymbol)}
+                                  </span>
+                                  <span
+                                    className={
+                                      hasDebt ? 'text-amber-300 font-bold' : 'text-slate-500'
+                                    }
+                                  >
+                                    Owed: {formatCurrency(sup.creditRemaining, settings.currencySymbol)}
+                                  </span>
+                                </div>
+                                {openItems.length > 1 && (
+                                  <div className="space-y-0.5 pt-0.5">
+                                    {openItems.slice(0, 3).map(po => {
+                                      const poPct =
+                                        po.totalAmount <= 0 || po.paidAmount <= 0
+                                          ? 0
+                                          : Math.min(99, Math.round((po.paidAmount / po.totalAmount) * 100));
+                                      return (
+                                        <button
+                                          key={po.id}
+                                          type="button"
+                                          onClick={() => openPaySupplierModal(sup, po.id)}
+                                          className="w-full flex items-center justify-between gap-2 text-[9px] text-slate-400 hover:text-white transition text-left"
+                                        >
+                                          <span className="font-mono truncate">
+                                            {po.purchaseNumber || po.description}
+                                          </span>
+                                          <span className="font-mono text-amber-300 font-semibold shrink-0">
+                                            {poPct}%
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {hasDebt ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openPaySupplierModal(sup)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-[11px] font-bold shadow transition"
+                                >
+                                  <DollarSign className="w-3.5 h-3.5" />
+                                  <span>Pay</span>
+                                </button>
+                              ) : (sup.creditTotal > 0 || sup.hasPaymentHistory) && (
+                                <button
+                                  type="button"
+                                  onClick={() => openPaySupplierModal(sup)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-semibold transition"
+                                >
+                                  <History className="w-3.5 h-3.5" />
+                                  <span>History</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => openEditSupplierModal(sup)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-blue-600/25 border border-slate-700 hover:border-blue-500/40 text-slate-200 hover:text-blue-300 text-[11px] font-semibold transition"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSupplierToDelete(sup)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600/25 border border-slate-700 hover:border-rose-500/40 text-slate-200 hover:text-rose-300 text-[11px] font-semibold transition"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
                             </div>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono font-bold text-orange-300 whitespace-nowrap">
-                          {formatCurrency(sup.totalSpent, settings.currencySymbol)}
-                        </td>
-                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openEditSupplierModal(sup)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-blue-600/25 border border-slate-700 hover:border-blue-500/40 text-slate-200 hover:text-blue-300 text-[11px] font-semibold transition"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                              <span>Edit</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setSupplierToDelete(sup)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600/25 border border-slate-700 hover:border-rose-500/40 text-slate-200 hover:text-rose-300 text-[11px] font-semibold transition"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Delete</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -4918,6 +6036,8 @@ export const AdminPurchases: React.FC = () => {
             </div>
           </div>
         )}
+
+        {renderPaySupplierModal()}
       </div>
     );
   }
@@ -5491,6 +6611,39 @@ export const AdminPurchases: React.FC = () => {
             <div className="md:hidden divide-y divide-slate-800/80">
               {visiblePurchases.map(purchase => {
                 const purchaseYmd = getPurchaseLocalYMD(purchase);
+                const linkedDebt = debtByPurchaseId.get(purchase.id);
+                const purchaseBasisTotal = linkedDebt?.amount || purchase.totalAmount || 0;
+                const remainingBalance =
+                  purchase.paymentStatus === 'PAID'
+                    ? 0
+                    : linkedDebt
+                      ? linkedDebt.remainingAmount !== undefined
+                        ? linkedDebt.remainingAmount
+                        : Math.max(0, purchaseBasisTotal - (linkedDebt.paidAmount || 0))
+                      : purchaseBasisTotal;
+                const paidOnPurchase =
+                  purchase.paymentStatus === 'PAID'
+                    ? purchaseBasisTotal
+                    : Math.max(0, Number((purchaseBasisTotal - remainingBalance).toFixed(2)));
+                const pctOnPurchase =
+                  purchaseBasisTotal <= 0
+                    ? 0
+                    : purchase.paymentStatus === 'PAID' || remainingBalance <= 0
+                      ? 100
+                      : paidOnPurchase <= 0
+                        ? 0
+                        : Math.min(99, Math.round((paidOnPurchase / purchaseBasisTotal) * 100));
+                const showPurchaseProgress = Boolean(linkedDebt) || purchase.paymentStatus !== 'PAID';
+                const matchedSupplier =
+                  purchase.paymentStatus !== 'PAID'
+                    ? supplierDirectory.find(
+                        s =>
+                          s.shopId === purchase.shopId &&
+                          (s.name.toLowerCase() === (purchase.supplierName || '').trim().toLowerCase() ||
+                            s.sourceKeys.includes((purchase.supplierName || '').trim().toLowerCase()))
+                      ) || null
+                    : null;
+
                 return (
                   <div key={purchase.id} className="p-3.5 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -5523,10 +6676,16 @@ export const AdminPurchases: React.FC = () => {
                           className={`px-1.5 py-0.5 rounded text-[9px] font-bold inline-block mt-0.5 ${
                             purchase.paymentStatus === 'PAID'
                               ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                              : purchase.paymentStatus === 'PARTIAL'
+                                ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                                : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                           }`}
                         >
-                          {purchase.paymentStatus}
+                          {purchase.paymentStatus === 'PAID'
+                            ? 'Paid in Full'
+                            : purchase.paymentStatus === 'PARTIAL'
+                              ? 'Partially Paid'
+                              : 'On Credit'}
                         </span>
                       </div>
                     </div>
@@ -5555,7 +6714,61 @@ export const AdminPurchases: React.FC = () => {
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-1.5 pt-1.5 border-t border-slate-800/60">
+                    {showPurchaseProgress && (
+                      <div className="bg-slate-950/75 border border-slate-800/80 rounded-xl p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-slate-400 font-semibold">
+                            Paying Progress
+                            {linkedDebt ? ' · Wanaotudai' : ''}
+                          </span>
+                          <span
+                            className={`font-mono font-bold ${
+                              pctOnPurchase >= 100 ? 'text-emerald-400' : 'text-amber-300'
+                            }`}
+                          >
+                            {pctOnPurchase}%{pctOnPurchase >= 100 ? ' Paid in Full' : ''}
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              pctOnPurchase >= 100 ? 'bg-emerald-500' : 'bg-amber-400'
+                            }`}
+                            style={{ width: `${pctOnPurchase}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                          <span className="text-emerald-400">
+                            Paid: {formatCurrency(paidOnPurchase, settings.currencySymbol)} /{' '}
+                            {formatCurrency(purchaseBasisTotal, settings.currencySymbol)}
+                          </span>
+                          <span
+                            className={
+                              remainingBalance > 0
+                                ? 'text-amber-300 font-semibold'
+                                : 'text-slate-500'
+                            }
+                          >
+                            Left: {formatCurrency(remainingBalance, settings.currencySymbol)}
+                            {linkedDebt?.dueDate && remainingBalance > 0
+                              ? ` · Due ${formatReadableYMD(linkedDebt.dueDate)}`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-800/60">
+                      {purchase.paymentStatus !== 'PAID' && matchedSupplier && matchedSupplier.creditRemaining > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openPaySupplierModal(matchedSupplier, linkedDebt?.id || purchase.id)}
+                          className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition text-[11px] font-bold"
+                        >
+                          <DollarSign className="w-3.5 h-3.5" />
+                          <span>Pay</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handlePrintSinglePurchasePdf(purchase)}
@@ -5635,6 +6848,42 @@ export const AdminPurchases: React.FC = () => {
                 <tbody className="divide-y divide-slate-800/60">
                   {visiblePurchases.map(purchase => {
                     const purchaseYmd = getPurchaseLocalYMD(purchase);
+                    const linkedDebt = debtByPurchaseId.get(purchase.id);
+                    const purchaseBasisTotal = linkedDebt?.amount || purchase.totalAmount || 0;
+                    const remainingBalance =
+                      purchase.paymentStatus === 'PAID'
+                        ? 0
+                        : linkedDebt
+                          ? linkedDebt.remainingAmount !== undefined
+                            ? linkedDebt.remainingAmount
+                            : Math.max(0, purchaseBasisTotal - (linkedDebt.paidAmount || 0))
+                          : purchaseBasisTotal;
+                    const paidOnPurchase =
+                      purchase.paymentStatus === 'PAID'
+                        ? purchaseBasisTotal
+                        : Math.max(0, Number((purchaseBasisTotal - remainingBalance).toFixed(2)));
+                    const pctOnPurchase =
+                      purchaseBasisTotal <= 0
+                        ? 0
+                        : purchase.paymentStatus === 'PAID' || remainingBalance <= 0
+                          ? 100
+                          : paidOnPurchase <= 0
+                            ? 0
+                            : Math.min(99, Math.round((paidOnPurchase / purchaseBasisTotal) * 100));
+                    const showPurchaseProgress =
+                      Boolean(linkedDebt) || purchase.paymentStatus !== 'PAID';
+                    const matchedSupplier =
+                      purchase.paymentStatus !== 'PAID'
+                        ? supplierDirectory.find(
+                            s =>
+                              s.shopId === purchase.shopId &&
+                              (s.name.toLowerCase() === (purchase.supplierName || '').trim().toLowerCase() ||
+                                s.sourceKeys.includes(
+                                  (purchase.supplierName || '').trim().toLowerCase()
+                                ))
+                          ) || null
+                        : null;
+
                     return (
                       <tr key={purchase.id} className="hover:bg-slate-800/30 transition">
                         <td className="py-3.5 px-4 whitespace-nowrap">
@@ -5673,22 +6922,80 @@ export const AdminPurchases: React.FC = () => {
                               .join(', ')}
                           </div>
                         </td>
-                        <td className="py-3.5 px-4">
+                        <td className="py-3.5 px-4 whitespace-nowrap">
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold inline-block ${
                               purchase.paymentStatus === 'PAID'
                                 ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                                : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                : purchase.paymentStatus === 'PARTIAL'
+                                  ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                                  : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                             }`}
                           >
-                            {purchase.paymentStatus}
+                            {purchase.paymentStatus === 'PAID'
+                              ? 'Paid in Full'
+                              : purchase.paymentStatus === 'PARTIAL'
+                                ? 'Partially Paid'
+                                : 'On Credit'}
                           </span>
+                          {purchase.paymentStatus !== 'PAID' && linkedDebt && (
+                            <div className="text-[10px] text-sky-400 mt-1">In Wanaotudai</div>
+                          )}
+                          {purchase.paymentStatus !== 'PAID' && linkedDebt?.dueDate && (
+                            <div className="text-[10px] text-slate-400 mt-0.5">
+                              Due: {formatReadableYMD(linkedDebt.dueDate)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono font-bold text-white text-sm">
                           {formatCurrency(purchase.totalAmount, settings.currencySymbol)}
                         </td>
                         <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
+                          <div className="inline-flex flex-col items-end gap-2">
+                            {showPurchaseProgress && (
+                              <div className="w-full min-w-[230px] bg-slate-950/75 border border-slate-800/80 rounded-lg px-2.5 py-1.5 text-left space-y-1">
+                                <div className="flex items-center justify-between gap-3 text-[10px] font-mono">
+                                  <span className="text-emerald-400">
+                                    Paid {formatCurrency(paidOnPurchase, settings.currencySymbol)} /{' '}
+                                    {formatCurrency(purchaseBasisTotal, settings.currencySymbol)}
+                                  </span>
+                                  <span
+                                    className={`font-bold ${
+                                      pctOnPurchase >= 100 ? 'text-emerald-400' : 'text-amber-300'
+                                    }`}
+                                  >
+                                    {pctOnPurchase}%
+                                  </span>
+                                </div>
+                                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ${
+                                      pctOnPurchase >= 100 ? 'bg-emerald-500' : 'bg-amber-400'
+                                    }`}
+                                    style={{ width: `${pctOnPurchase}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {purchase.paymentStatus !== 'PAID' &&
+                                matchedSupplier &&
+                                matchedSupplier.creditRemaining > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openPaySupplierModal(
+                                        matchedSupplier,
+                                        linkedDebt?.id || purchase.id
+                                      )
+                                    }
+                                    className="px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition inline-flex items-center gap-1"
+                                    title="Pay supplier & settle purchase"
+                                  >
+                                    <DollarSign className="w-3 h-3" />
+                                    Pay
+                                  </button>
+                                )}
                             <button
                               type="button"
                               onClick={() => handlePrintSinglePurchasePdf(purchase)}
@@ -5741,8 +7048,9 @@ export const AdminPurchases: React.FC = () => {
                                   <Ban className="w-3 h-3" />
                                   Void
                                 </button>
-                              </>
-                            )}
+                                </>
+                              )}
+                            </div>
                           </div>
                         </td>
                       </tr>
@@ -6175,6 +7483,8 @@ export const AdminPurchases: React.FC = () => {
           </div>
         </div>
       )}
+
+      {renderPaySupplierModal()}
     </div>
   );
 };

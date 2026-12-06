@@ -33,6 +33,8 @@ import { AdminExpenses } from './components/admin/AdminExpenses';
 import { AdminReports } from './components/admin/AdminReports';
 import { AdminDataManagement } from './components/admin/AdminDataManagement';
 import { AdminSettings } from './components/admin/AdminSettings';
+import { AdminInvoices } from './components/admin/AdminInvoices';
+import { AdminCustomers } from './components/admin/AdminCustomers';
 
 const MainLayout: React.FC = () => {
   const {
@@ -119,8 +121,14 @@ const MainLayout: React.FC = () => {
     }
 
     // Shared tabs accessible to admins / shop admins
+    if (activeTab === 'invoices') {
+      return <AdminInvoices />;
+    }
     if (activeTab === 'debts') {
       return <DebtManagement />;
+    }
+    if (activeTab === 'customers') {
+      return <AdminCustomers />;
     }
     if (activeTab === 'notifications') {
       return <NotificationCenter />;

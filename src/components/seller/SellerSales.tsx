@@ -103,7 +103,10 @@ export const SellerSales: React.FC = () => {
     currentUser
   );
 
-  const totalVolume = sales.reduce((sum, s) => sum + s.total, 0);
+  const totalVolume = sales.reduce(
+    (sum, s) => (s.status !== 'VOIDED' ? sum + Number(s.total || 0) : sum),
+    0
+  );
 
   // Open edit request modal
   const openEditRequest = (sale: Sale) => {

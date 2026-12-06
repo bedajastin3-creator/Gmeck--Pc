@@ -27,6 +27,7 @@ import {
   FolderTree,
   Truck,
   SlidersHorizontal,
+  UserCheck,
 } from 'lucide-react';
 import { InventoryFilter, useApp } from '../../context/AppContext';
 import { PurchaseIcon } from './PurchaseIcon';
@@ -425,12 +426,24 @@ export const Sidebar: React.FC = () => {
       ],
     },
     {
+      id: 'invoices',
+      label: 'Invoices',
+      icon: Receipt,
+      iconColor: 'text-sky-400',
+    },
+    {
       id: 'debts',
       label: 'Debt Management',
       icon: FileText,
       iconColor: 'text-yellow-400',
       badge: overdueDebtsCount > 0 ? `${overdueDebtsCount} Overdue` : undefined,
       badgeColor: 'red',
+    },
+    {
+      id: 'customers',
+      label: 'Taarifa za Wateja',
+      icon: UserCheck,
+      iconColor: 'text-emerald-400',
     },
     { id: 'reports', label: 'Reports & Analytics', icon: BarChart3, iconColor: 'text-fuchsia-400' },
     {

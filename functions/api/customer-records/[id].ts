@@ -1,4 +1,5 @@
 // functions/api/customer-records/[id].ts
+import { bumpSyncRevision, recordSyncTombstones } from '../../../shared/syncWatermark';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -216,6 +217,8 @@ export async function onRequestPut(context: any) {
         .run();
     }
 
+    await bumpSyncRevision(env.DB);
+
     return jsonResponse({
       success: true,
       record: formatRecordRow({
@@ -269,6 +272,13 @@ export async function onRequestDelete(context: any) {
     }
 
     await env.DB.prepare('DELETE FROM customer_records WHERE id = ?').bind(id).run();
+    const bumped = await bumpSyncRevision(env.DB);
+    await recordSyncTombstones(
+      env.DB,
+      [{ entityType: 'CUSTOMER_RECORD', entityId: id }],
+      bumped.revision,
+      bumped.serverTime
+    );
     return jsonResponse({ success: true, id });
   } catch (error: any) {
     return jsonResponse(

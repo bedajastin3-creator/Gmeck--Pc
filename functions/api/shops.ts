@@ -1,4 +1,6 @@
 // functions/api/shops.ts
+import { bumpSyncRevision, recordSyncTombstones } from '../../shared/syncWatermark';
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
@@ -128,6 +130,7 @@ export async function onRequestPost(context: any) {
       .run();
 
     const saved = await env.DB.prepare('SELECT * FROM shops WHERE id = ?').bind(id).first();
+    await bumpSyncRevision(env.DB);
     return jsonResponse({ success: true, id, shop: saved });
   } catch (error: any) {
     console.error('[POST /api/shops] Error:', error?.message || error);
@@ -177,6 +180,7 @@ export async function onRequestPut(context: any) {
       .run();
 
     const saved = await env.DB.prepare('SELECT * FROM shops WHERE id = ?').bind(id).first();
+    await bumpSyncRevision(env.DB);
     return jsonResponse({ success: true, id, shop: saved });
   } catch (error: any) {
     console.error('[PUT /api/shops] Error:', error?.message || error);
@@ -205,6 +209,8 @@ export async function onRequestDelete(context: any) {
     }
 
     await deleteShopCascade(env.DB, id);
+    const bumped = await bumpSyncRevision(env.DB);
+    await recordSyncTombstones(env.DB, [{ entityType: 'SHOP', entityId: id }], bumped.revision, bumped.serverTime);
     return jsonResponse({ success: true, id });
   } catch (error: any) {
     console.error('[DELETE /api/shops] Error:', error?.message || error);

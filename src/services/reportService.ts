@@ -82,6 +82,14 @@ function extractLocalYMD(value?: string): string {
   return trimmed.slice(0, 10);
 }
 
+function getSaleAccountingYMD(sale: { saleDate?: string; createdAt?: string }): string {
+  const sd = typeof sale.saleDate === 'string' ? sale.saleDate.trim() : '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(sd)) {
+    return sd;
+  }
+  return extractLocalYMD(sale.createdAt);
+}
+
 function isWithinDateRange(
   dateValue: string | undefined,
   dateRange: { from?: string; to?: string }
@@ -201,22 +209,25 @@ export class ReportService {
     }
 
     const todayStr = toLocalYMD(new Date());
-    const todaySales = sales.filter(
-      s => s.createdAt && extractLocalYMD(s.createdAt) === todayStr
-    );
+    const todaySales = sales.filter(s => getSaleAccountingYMD(s) === todayStr);
 
-    const todayRevenue = todaySales.reduce((sum, s) => sum + (s.total || 0), 0);
+    const todayRevenue = todaySales.reduce((sum, s) => sum + Number(s.total || 0), 0);
     const todaySalesCount = todaySales.length;
     const todayItemsCount = todaySales.reduce(
       (sum, s) =>
-        sum + (s.items || []).reduce((iSum, item) => iSum + (item.quantity || 0), 0),
+        sum + (s.items || []).reduce((iSum, item) => iSum + Number(item.quantity || 0), 0),
       0
     );
 
-    const allTimeRevenue = sales.reduce((sum, s) => sum + (s.total || 0), 0);
+    const allTimeRevenue = sales.reduce((sum, s) => sum + Number(s.total || 0), 0);
     const allTimeSalesCount = sales.length;
     const recentSales = [...sales]
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .sort((a, b) => {
+        const da = getSaleAccountingYMD(a);
+        const db_ = getSaleAccountingYMD(b);
+        if (da !== db_) return db_.localeCompare(da);
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      })
       .slice(0, 5);
 
     return {
@@ -279,18 +290,26 @@ export class ReportService {
       filteredSales = filteredSales.filter(s => s.sellerId === options.sellerId);
     }
 
-    // Filter by date range using local calendar dates
+    // Filter by accounting date range using local calendar dates
     if (dateRange.from || dateRange.to) {
-      filteredSales = filteredSales.filter(s => isWithinDateRange(s.createdAt, dateRange));
+      filteredSales = filteredSales.filter(s =>
+        isWithinDateRange(getSaleAccountingYMD(s), dateRange)
+      );
       filteredExpenses = filteredExpenses.filter(e =>
         isWithinDateRange(e.date || e.createdAt, dateRange)
       );
     }
 
-    const totalGrossSales = filteredSales.reduce((sum, s) => sum + (s.total || 0), 0);
-    const totalCostOfGoods = filteredSales.reduce((sum, s) => sum + (s.costOfGoods || 0), 0);
-    const totalGrossProfit = filteredSales.reduce((sum, s) => sum + (s.grossProfit || 0), 0);
-    const totalExpenses = filteredExpenses.reduce((sum, e) => sum + (e.amount || 0), 0);
+    const totalGrossSales = filteredSales.reduce((sum, s) => sum + Number(s.total || 0), 0);
+    const totalCostOfGoods = filteredSales.reduce(
+      (sum, s) => sum + Number(s.costOfGoods || 0),
+      0
+    );
+    const totalGrossProfit = filteredSales.reduce(
+      (sum, s) => sum + Number(s.grossProfit || 0),
+      0
+    );
+    const totalExpenses = filteredExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
     const netProfit = totalGrossProfit - totalExpenses;
     const profitMarginPercent =
       totalGrossSales > 0 ? (totalGrossProfit / totalGrossSales) * 100 : 0;
@@ -339,8 +358,8 @@ export class ReportService {
         };
       }
       shopSalesBreakdown[shopKey].salesCount += 1;
-      shopSalesBreakdown[shopKey].totalSales += s.total || 0;
-      shopSalesBreakdown[shopKey].grossProfit += s.grossProfit || 0;
+      shopSalesBreakdown[shopKey].totalSales += Number(s.total || 0);
+      shopSalesBreakdown[shopKey].grossProfit += Number(s.grossProfit || 0);
     });
 
     filteredExpenses.forEach(e => {
@@ -443,12 +462,12 @@ export class ReportService {
       { date: string; sales: number; profit: number; expenses: number }
     > = {};
     filteredSales.forEach(sale => {
-      const day = extractLocalYMD(sale.createdAt) || toLocalYMD(new Date());
+      const day = getSaleAccountingYMD(sale) || toLocalYMD(new Date());
       if (!dailyMap[day]) {
         dailyMap[day] = { date: day, sales: 0, profit: 0, expenses: 0 };
       }
-      dailyMap[day].sales += sale.total || 0;
-      dailyMap[day].profit += sale.grossProfit || 0;
+      dailyMap[day].sales += Number(sale.total || 0);
+      dailyMap[day].profit += Number(sale.grossProfit || 0);
     });
 
     filteredExpenses.forEach(exp => {
@@ -507,7 +526,7 @@ export class ReportService {
     const productMap = new Map(allProducts.map(p => [p.id, p]));
 
     const periodSales = (db.getSales() || []).filter(
-      s => s.status === 'COMPLETED' && isWithinDateRange(s.createdAt, dateRange)
+      s => s.status === 'COMPLETED' && isWithinDateRange(getSaleAccountingYMD(s), dateRange)
     );
     const periodExpenses = (db.getExpenses() || []).filter(e =>
       isWithinDateRange(e.date || e.createdAt, dateRange)

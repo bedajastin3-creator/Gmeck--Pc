@@ -1,4 +1,5 @@
 // functions/api/settings.ts
+import { bumpSyncRevision } from '../../shared/syncWatermark';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -272,6 +273,7 @@ export async function onRequestPut(context: any) {
       .run();
 
     const updated = await env.DB.prepare("SELECT * FROM settings WHERE id = 'global'").first();
+    await bumpSyncRevision(env.DB);
     return jsonResponse({ success: true, settings: updated });
   } catch (error: any) {
     return jsonResponse(

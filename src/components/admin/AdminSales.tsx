@@ -23,7 +23,6 @@ import {
 import { useApp } from '../../context/AppContext';
 import { SalesService, CartItemInput } from '../../services/salesService';
 import { CloudflareApi } from '../../services/cloudflareApi';
-import { SyncService } from '../../services/syncService';
 import { db } from '../../db/storage';
 import { Product, Sale, SaleEditRequest } from '../../types';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
@@ -53,6 +52,7 @@ type DatePreset = 'TODAY' | 'WEEK' | 'MONTH' | 'YEAR' | 'CUSTOM';
 type EditListPreset = 'ALL' | DatePreset;
 
 const SALES_PAGE_SIZE = 15;
+const WEEK_DAY_PAGE_SIZE = 6;
 
 // ─────────────────────────────────────────────────────────────
 // Date helpers — used for accounting-date (saleDate) based filtering
@@ -81,16 +81,68 @@ const getSaleAccountingDate = (sale: Sale): string => {
   return getLocalTodayYMD();
 };
 
+const parseYMDLocal = (ymd?: string): Date | null => {
+  if (!ymd) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+};
+
 const formatYMDHuman = (ymd?: string): string => {
   if (!ymd) return '';
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
-  if (!m) return ymd;
-  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const d = parseYMDLocal(ymd);
+  if (!d) return ymd;
   return d.toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' });
 };
 
+const getWeekdayNameFromYMD = (ymd: string): string => {
+  const d = parseYMDLocal(ymd);
+  if (!d) return ymd;
+  return d.toLocaleDateString('en-US', { weekday: 'long' });
+};
+
+const getMonthWeekMeta = (
+  ymd: string
+): { weekKey: string; weekIndex: number; weekLabel: string; rangeText: string } => {
+  const d = parseYMDLocal(ymd);
+  if (!d) {
+    return {
+      weekKey: ymd || 'unknown',
+      weekIndex: 1,
+      weekLabel: 'Week 1',
+      rangeText: ymd,
+    };
+  }
+  const year = d.getFullYear();
+  const month = d.getMonth();
+  const dayOfMonth = d.getDate();
+  const firstOfMonth = new Date(year, month, 1);
+  const firstMondayOffset = (firstOfMonth.getDay() + 6) % 7;
+  const weekIndex = Math.floor((dayOfMonth - 1 + firstMondayOffset) / 7) + 1;
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const rawStartDay = 1 + (weekIndex - 1) * 7 - firstMondayOffset;
+  const startDay = Math.max(1, rawStartDay);
+  const endDay = Math.min(daysInMonth, rawStartDay + 6);
+
+  const fmtShort = (dayNum: number) =>
+    new Date(year, month, dayNum).toLocaleDateString(undefined, {
+      day: '2-digit',
+      month: 'short',
+    });
+
+  const rangeText =
+    startDay === endDay ? fmtShort(startDay) : `${fmtShort(startDay)} – ${fmtShort(endDay)}`;
+  const monthPrefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+  return {
+    weekKey: `${monthPrefix}:W${String(weekIndex).padStart(2, '0')}`,
+    weekIndex,
+    weekLabel: `Week ${weekIndex}`,
+    rangeText,
+  };
+};
+
 export const AdminSales: React.FC = () => {
-  const { currentUser, showReceipt, dbState, addToast } = useApp();
+  const { currentUser, showReceipt, dbState, addToast, pullLatestNow } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCurrentPeriodOnly, setSearchCurrentPeriodOnly] = useState(false);
   const [sellerFilter, setSellerFilter] = useState('ALL');
@@ -134,6 +186,7 @@ export const AdminSales: React.FC = () => {
   const [startDate, setStartDate] = useState<string>(() => initialTodayRange.start);
   const [endDate, setEndDate] = useState<string>(() => initialTodayRange.end);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [isDownloadingSoldProductsPdf, setIsDownloadingSoldProductsPdf] = useState(false);
   const [isPrintingSoldProductsPdf, setIsPrintingSoldProductsPdf] = useState(false);
   const [isPrintingEdits, setIsPrintingEdits] = useState(false);
@@ -203,29 +256,11 @@ export const AdminSales: React.FC = () => {
 
   useEffect(() => {
     if (!currentUser) return;
-    const forcePull = async () => {
-      try {
-        const online = await CloudflareApi.checkConnection();
-        if (!online) return;
-
-        console.log('[AdminSales] Pulling latest sale edit requests...');
-        const pullResult = await CloudflareApi.pullSync();
-
-        if (pullResult.success && pullResult.data) {
-          SyncService.applyCloudData(pullResult.data);
-          const state = db.getState();
-          console.log(
-            '[AdminSales] Pull completed, edit requests:',
-            state.saleEditRequests?.length || 0
-          );
-        }
-      } catch (error) {
-        console.log('[AdminSales] Pull error:', error);
-      }
-    };
-
-    forcePull();
-  }, [currentUser]);
+    if (document.visibilityState !== 'hidden') {
+      void pullLatestNow(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.id]);
 
   if (!currentUser) return null;
   if (
@@ -246,32 +281,20 @@ export const AdminSales: React.FC = () => {
   const refreshEditRequests = async () => {
     setIsRefreshing(true);
     try {
-      const online = await CloudflareApi.checkConnection();
-      if (!online) {
-        addToast({
-          type: 'error',
-          title: 'Offline',
-          description: 'Cannot refresh while offline.',
-        });
-        return;
-      }
-
-      const pullResult = await CloudflareApi.pullSync();
-      if (pullResult.success && pullResult.data) {
-        SyncService.applyCloudData(pullResult.data);
+      const ok = await pullLatestNow(true);
+      if (ok) {
         addToast({
           type: 'success',
           title: 'Refreshed',
-          description: 'Sale edit requests updated.',
+          description: 'Latest sales & edit requests synced.',
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Refresh Failed',
+          description: 'Could not reach cloud server right now.',
         });
       }
-    } catch (error) {
-      console.log('Refresh error:', error);
-      addToast({
-        type: 'error',
-        title: 'Refresh Failed',
-        description: 'Could not refresh data.',
-      });
     } finally {
       setIsRefreshing(false);
     }
@@ -345,13 +368,16 @@ export const AdminSales: React.FC = () => {
     });
 
   const totalVolume = sales.reduce(
-    (sum, s) => (s.status === 'COMPLETED' ? sum + s.total : sum),
+    (sum, s) => (s.status === 'COMPLETED' ? sum + Number(s.total || 0) : sum),
     0
   );
   const totalProfit = sales.reduce(
-    (sum, s) => (s.status === 'COMPLETED' ? sum + s.grossProfit : sum),
+    (sum, s) => (s.status === 'COMPLETED' ? sum + Number(s.grossProfit || 0) : sum),
     0
   );
+
+  const isWeekDayView = datePreset === 'WEEK' && !isSearchingAllDates;
+  const isMonthWeekView = datePreset === 'MONTH' && !isSearchingAllDates;
 
   const groupByMode: 'SHOP' | 'SELLER' | 'NONE' =
     platformAdmin && shopFilter === 'ALL'
@@ -360,18 +386,164 @@ export const AdminSales: React.FC = () => {
         ? 'SELLER'
         : 'NONE';
 
-  interface SalesGroup {
+  interface DateSubGroup {
     key: string;
-    label: string;
-    kind: 'SHOP' | 'SELLER' | 'SINGLE';
+    ymd: string;
+    weekdayName: string;
+    dateHuman: string;
     sales: Sale[];
     totalRevenue: number;
     totalProfit: number;
     completedCount: number;
+    totalItemsCount: number;
   }
+
+  interface SalesGroup {
+    key: string;
+    label: string;
+    subLabel?: string;
+    kind: 'SHOP' | 'SELLER' | 'SINGLE' | 'DAY' | 'WEEK';
+    sales: Sale[];
+    dateSubGroups?: DateSubGroup[];
+    totalRevenue: number;
+    totalProfit: number;
+    completedCount: number;
+    totalItemsCount: number;
+  }
+
+  const countProductsInSales = (list: Sale[]): number =>
+    list.reduce((sum, s) => sum + (s.items || []).length, 0);
 
   const salesGroups: SalesGroup[] = (() => {
     if (sales.length === 0) return [];
+
+    // 1. WEEK VIEW -> Group by Day (Monday, Tuesday, Wednesday...) capped at 6 per day + See More
+    if (isWeekDayView) {
+      const byDay = new Map<string, Sale[]>();
+      for (const sale of sales) {
+        const ymd = getSaleAccountingDate(sale);
+        const bucket = byDay.get(ymd);
+        if (bucket) bucket.push(sale);
+        else byDay.set(ymd, [sale]);
+      }
+
+      return Array.from(byDay.entries())
+        .sort(([ymdA], [ymdB]) => ymdA.localeCompare(ymdB))
+        .map(([ymd, items]) => {
+          let rev = 0;
+          let prof = 0;
+          let completedCount = 0;
+          for (const s of items) {
+            if (s.status === 'COMPLETED') {
+              rev += Number(s.total || 0);
+              prof += Number(s.grossProfit || 0);
+              completedCount += 1;
+            }
+          }
+          return {
+            key: `day:${ymd}`,
+            label: getWeekdayNameFromYMD(ymd),
+            subLabel: formatYMDHuman(ymd),
+            kind: 'DAY' as const,
+            sales: items,
+            totalRevenue: rev,
+            totalProfit: prof,
+            completedCount,
+            totalItemsCount: countProductsInSales(items),
+          };
+        });
+    }
+
+    // 2. MONTH VIEW -> Arrange by Week (Week 1, Week 2...) and inside each Week show Dates
+    if (isMonthWeekView) {
+      const byWeek = new Map<
+        string,
+        {
+          weekIndex: number;
+          weekLabel: string;
+          rangeText: string;
+          items: Sale[];
+          byDate: Map<string, Sale[]>;
+        }
+      >();
+
+      for (const sale of sales) {
+        const ymd = getSaleAccountingDate(sale);
+        const wMeta = getMonthWeekMeta(ymd);
+        let weekBucket = byWeek.get(wMeta.weekKey);
+        if (!weekBucket) {
+          weekBucket = {
+            weekIndex: wMeta.weekIndex,
+            weekLabel: wMeta.weekLabel,
+            rangeText: wMeta.rangeText,
+            items: [],
+            byDate: new Map<string, Sale[]>(),
+          };
+          byWeek.set(wMeta.weekKey, weekBucket);
+        }
+        weekBucket.items.push(sale);
+        const dayList = weekBucket.byDate.get(ymd);
+        if (dayList) dayList.push(sale);
+        else weekBucket.byDate.set(ymd, [sale]);
+      }
+
+      return Array.from(byWeek.entries())
+        .sort(([keyA, a], [keyB, b]) => {
+          if (a.weekIndex !== b.weekIndex) return a.weekIndex - b.weekIndex;
+          return keyA.localeCompare(keyB);
+        })
+        .map(([weekKey, bucket]) => {
+          let weekRev = 0;
+          let weekProf = 0;
+          let weekCompleted = 0;
+          for (const s of bucket.items) {
+            if (s.status === 'COMPLETED') {
+              weekRev += Number(s.total || 0);
+              weekProf += Number(s.grossProfit || 0);
+              weekCompleted += 1;
+            }
+          }
+
+          const dateSubGroups: DateSubGroup[] = Array.from(bucket.byDate.entries())
+            .sort(([ymdA], [ymdB]) => ymdA.localeCompare(ymdB))
+            .map(([ymd, dayItems]) => {
+              let dayRev = 0;
+              let dayProf = 0;
+              let dayCompleted = 0;
+              for (const s of dayItems) {
+                if (s.status === 'COMPLETED') {
+                  dayRev += Number(s.total || 0);
+                  dayProf += Number(s.grossProfit || 0);
+                  dayCompleted += 1;
+                }
+              }
+              return {
+                key: `week:${weekKey}:day:${ymd}`,
+                ymd,
+                weekdayName: getWeekdayNameFromYMD(ymd),
+                dateHuman: formatYMDHuman(ymd),
+                sales: dayItems,
+                totalRevenue: dayRev,
+                totalProfit: dayProf,
+                completedCount: dayCompleted,
+                totalItemsCount: countProductsInSales(dayItems),
+              };
+            });
+
+          return {
+            key: `week:${weekKey}`,
+            label: bucket.weekLabel,
+            subLabel: bucket.rangeText,
+            kind: 'WEEK' as const,
+            sales: bucket.items,
+            dateSubGroups,
+            totalRevenue: weekRev,
+            totalProfit: weekProf,
+            completedCount: weekCompleted,
+            totalItemsCount: countProductsInSales(bucket.items),
+          };
+        });
+    }
 
     if (groupByMode === 'SHOP') {
       const grouped = new Map<string, { label: string; items: Sale[] }>();
@@ -396,8 +568,8 @@ export const AdminSales: React.FC = () => {
           let rev = 0, prof = 0, completedCount = 0;
           for (const s of bucket.items) {
             if (s.status === 'COMPLETED') {
-              rev += s.total;
-              prof += s.grossProfit;
+              rev += Number(s.total || 0);
+              prof += Number(s.grossProfit || 0);
               completedCount += 1;
             }
           }
@@ -409,6 +581,7 @@ export const AdminSales: React.FC = () => {
             totalRevenue: rev,
             totalProfit: prof,
             completedCount,
+            totalItemsCount: countProductsInSales(bucket.items),
           };
         });
     }
@@ -436,8 +609,8 @@ export const AdminSales: React.FC = () => {
           let rev = 0, prof = 0, completedCount = 0;
           for (const s of bucket.items) {
             if (s.status === 'COMPLETED') {
-              rev += s.total;
-              prof += s.grossProfit;
+              rev += Number(s.total || 0);
+              prof += Number(s.grossProfit || 0);
               completedCount += 1;
             }
           }
@@ -449,6 +622,7 @@ export const AdminSales: React.FC = () => {
             totalRevenue: rev,
             totalProfit: prof,
             completedCount,
+            totalItemsCount: countProductsInSales(bucket.items),
           };
         });
     }
@@ -468,6 +642,7 @@ export const AdminSales: React.FC = () => {
         totalRevenue: totalVolume,
         totalProfit,
         completedCount: sales.filter(s => s.status === 'COMPLETED').length,
+        totalItemsCount: countProductsInSales(sales),
       },
     ];
   })();
@@ -673,8 +848,8 @@ export const AdminSales: React.FC = () => {
   });
 
   const handleDownloadPdf = async () => {
-    if (isDownloadingSoldProductsPdf) return;
-    setIsDownloadingSoldProductsPdf(true);
+    if (isDownloadingPdf) return;
+    setIsDownloadingPdf(true);
     try {
       const ok = await downloadSalesReportPdf(sales, settings, buildSalesPdfMeta());
       if (ok) {
@@ -687,7 +862,7 @@ export const AdminSales: React.FC = () => {
         addToast({ type: 'error', title: 'PDF Export Failed', description: 'Could not save sales PDF document on this device.' });
       }
     } finally {
-      setIsDownloadingSoldProductsPdf(false);
+      setIsDownloadingPdf(false);
     }
   };
 
@@ -1421,12 +1596,12 @@ export const AdminSales: React.FC = () => {
           </button>
           <button
             onClick={handleDownloadPdf}
-            disabled={isDownloadingSoldProductsPdf}
+            disabled={isDownloadingPdf}
             className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold shadow transition disabled:opacity-50"
           >
-            {isDownloadingSoldProductsPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
+            {isDownloadingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
             <span className="truncate">
-              {isDownloadingSoldProductsPdf ? 'Generating...' : `Download PDF (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
+              {isDownloadingPdf ? 'Generating...' : `Download PDF (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
             </span>
           </button>
           <button
@@ -1476,6 +1651,7 @@ export const AdminSales: React.FC = () => {
         </div>
       </div>
 
+      {/* Pending Edit Requests */}
       {canEditSale && (
         <div className="mb-4 p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl">
           <div className="flex items-center justify-between mb-2.5 gap-2 flex-wrap">
@@ -1501,56 +1677,301 @@ export const AdminSales: React.FC = () => {
             </div>
           </div>
 
-          {showEditRequests && pendingRequests.length > 0 &&
-            pendingRequests.map(request => (
-              <div key={request.id} className="p-3 bg-slate-950 rounded-lg border border-slate-800 mb-2">
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-semibold text-white text-xs">From: {request.requestedByName}</span>
-                    <span className="text-[10px] text-slate-500">{formatDateTime(request.createdAt)}</span>
-                  </div>
-                  <p className="text-xs text-slate-400"><strong>Reason:</strong> {request.reason}</p>
-                  <div className="text-[11px] text-slate-500">
-                    <strong>Original:</strong> {formatCurrency(request.originalValues.total, settings.currencySymbol)} →{' '}
-                    <strong>New:</strong> {formatCurrency(request.newValues.total, settings.currencySymbol)}
-                  </div>
-                  {request.newSaleDate && request.originalSaleDate && request.newSaleDate !== request.originalSaleDate && (
-                    <div className="text-[11px] text-amber-300 flex items-center gap-1">
-                      <Calendar className="w-3 h-3" />
-                      Date: <span className="line-through text-rose-300">{formatYMDHuman(request.originalSaleDate)}</span>
-                      <span>→</span>
-                      <strong>{formatYMDHuman(request.newSaleDate)}</strong>
-                    </div>
-                  )}
+          {showEditRequests && pendingRequests.length > 0 && (
+            <div className="space-y-2.5">
+              {pendingRequests.map(request => {
+                const requestSale = dbState.sales.find(s => s.id === request.saleId);
+                const soldYmd = requestSale
+                  ? getSaleAccountingDate(requestSale)
+                  : request.originalSaleDate;
+                const soldDateObj = soldYmd
+                  ? parseYMDLocal(soldYmd)
+                  : requestSale?.createdAt
+                    ? new Date(requestSale.createdAt)
+                    : null;
+                const createdObj = requestSale?.createdAt ? new Date(requestSale.createdAt) : null;
+                const isValidSoldDate = Boolean(soldDateObj && !Number.isNaN(soldDateObj.getTime()));
 
-                  {isAdmin && (() => {
-                    const requestSale = dbState.sales.find(s => s.id === request.saleId);
-                    const canApproveThisRequest =
-                      platformAdmin ||
-                      (!!requestSale?.shopId && managedShopIds.includes(requestSale.shopId));
-                    if (!canApproveThisRequest) return null;
-                    return (
-                      <div className="flex gap-2 pt-2">
+                let soldDayTag = '';
+                let soldDateReadable = '';
+                let soldTimeReadable = '';
+                if (isValidSoldDate && soldDateObj) {
+                  soldDateReadable = soldDateObj.toLocaleDateString(undefined, {
+                    weekday: 'short',
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                  });
+                  if (createdObj && !Number.isNaN(createdObj.getTime())) {
+                    soldTimeReadable = createdObj.toLocaleTimeString(undefined, {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+                  }
+                  const todayStart = new Date();
+                  todayStart.setHours(0, 0, 0, 0);
+                  const soldDayStart = new Date(soldDateObj);
+                  soldDayStart.setHours(0, 0, 0, 0);
+                  const diffDays = Math.round(
+                    (todayStart.getTime() - soldDayStart.getTime()) / 86400000
+                  );
+                  if (diffDays === 0) soldDayTag = 'Today';
+                  else if (diffDays === 1) soldDayTag = 'Yesterday';
+                  else if (diffDays > 1) soldDayTag = `${diffDays} days ago`;
+                }
+
+                // Combine original & requested products preserving order
+                const origItems = request.originalValues?.items || [];
+                const newItems = request.newValues?.items || [];
+                const origByProduct = new Map(origItems.map(it => [it.productId, it]));
+                const newByProduct = new Map(newItems.map(it => [it.productId, it]));
+                const orderedProductIds = Array.from(
+                  new Set([
+                    ...origItems.map(it => it.productId),
+                    ...newItems.map(it => it.productId),
+                  ])
+                );
+
+                const totalDiff =
+                  (request.newValues?.total || 0) - (request.originalValues?.total || 0);
+                const hasDateChange = Boolean(
+                  request.newSaleDate &&
+                    request.originalSaleDate &&
+                    request.newSaleDate !== request.originalSaleDate
+                );
+                const canApproveThisRequest =
+                  isAdmin &&
+                  (platformAdmin ||
+                    (!!requestSale?.shopId && managedShopIds.includes(requestSale.shopId)));
+
+                return (
+                  <div
+                    key={request.id}
+                    className="p-3.5 bg-slate-950 rounded-xl border border-slate-800 shadow-sm space-y-3"
+                  >
+                    {/* Top Meta: Requester, Receipt, Shop & Requested Timestamp */}
+                    <div className="flex items-start justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-white text-xs">
+                          <UserIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span>{request.requestedByName}</span>
+                        </span>
+                        {requestSale?.receiptNumber && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700/80 text-[10px] font-mono text-slate-300">
+                            <Receipt className="w-3 h-3 text-blue-400" />
+                            #{requestSale.receiptNumber}
+                          </span>
+                        )}
+                        {requestSale?.shopName && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-500/10 border border-blue-500/25 text-[10px] font-semibold text-blue-300">
+                            <Store className="w-3 h-3 shrink-0" />
+                            {requestSale.shopName}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-slate-500 font-mono">
+                        Requested: {formatDateTime(request.createdAt)}
+                      </span>
+                    </div>
+
+                    {/* Prominent Sold Date Strip */}
+                    <div className="flex items-center justify-between gap-2 flex-wrap px-2.5 py-2 rounded-lg bg-slate-900/90 border border-slate-800/90">
+                      <div className="flex items-center gap-2 text-xs flex-wrap">
+                        <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        <span className="text-slate-400 font-medium">Sold On:</span>
+                        {isValidSoldDate ? (
+                          <span className="text-white font-semibold">
+                            {soldDateReadable}
+                            {soldTimeReadable && (
+                              <span className="text-slate-400 font-mono font-normal">
+                                {' '}• {soldTimeReadable}
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 italic">Original sale date unavailable</span>
+                        )}
+                        {hasDateChange && request.originalSaleDate && request.newSaleDate && (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 ml-1">
+                            <span>• Change to:</span>
+                            <span className="line-through text-rose-300 font-mono">
+                              {formatYMDHuman(request.originalSaleDate)}
+                            </span>
+                            <span>→</span>
+                            <strong className="font-mono">{formatYMDHuman(request.newSaleDate)}</strong>
+                          </span>
+                        )}
+                      </div>
+                      {soldDayTag && (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                            soldDayTag === 'Today'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                          }`}
+                        >
+                          {soldDayTag}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Requested Products List */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400 px-0.5">
+                        <span className="flex items-center gap-1.5">
+                          <Package className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Products in Request ({orderedProductIds.length})</span>
+                        </span>
+                        <span className="font-mono text-slate-500">
+                          {origItems.length} → {newItems.length} item{newItems.length === 1 ? '' : 's'}
+                        </span>
+                      </div>
+
+                      <div className="divide-y divide-slate-800/80 rounded-lg border border-slate-800/90 bg-slate-900/50 overflow-hidden">
+                        {orderedProductIds.map(pid => {
+                          const orig = origByProduct.get(pid);
+                          const next = newByProduct.get(pid);
+                          const catalogProd = dbState.products.find(p => p.id === pid);
+                          const prodName =
+                            next?.productName ||
+                            orig?.productName ||
+                            catalogProd?.name ||
+                            'Unknown Product';
+                          const variation = (catalogProd as any)?.variation;
+                          const isAdded = !orig && !!next;
+                          const isRemoved = !!orig && !next;
+                          const isModified =
+                            !!orig &&
+                            !!next &&
+                            (orig.quantity !== next.quantity ||
+                              orig.unitPrice !== next.unitPrice ||
+                              orig.total !== next.total);
+
+                          return (
+                            <div
+                              key={pid}
+                              className="px-2.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-xs"
+                            >
+                              <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-white truncate max-w-full">
+                                  {prodName}
+                                </span>
+                                {variation && (
+                                  <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-violet-300 text-[10px]">
+                                    {variation}
+                                  </span>
+                                )}
+                                {isAdded && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold uppercase">
+                                    Added
+                                  </span>
+                                )}
+                                {isRemoved && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[10px] font-bold uppercase">
+                                    Removed
+                                  </span>
+                                )}
+                                {isModified && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-bold uppercase">
+                                    Edited
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="text-[11px] font-mono shrink-0 flex items-center gap-1.5 flex-wrap">
+                                {isAdded && next && (
+                                  <span className="text-emerald-300 font-semibold">
+                                    {next.quantity} × {formatCurrency(next.unitPrice, settings.currencySymbol)}
+                                  </span>
+                                )}
+                                {isRemoved && orig && (
+                                  <span className="text-rose-300 line-through">
+                                    {orig.quantity} × {formatCurrency(orig.unitPrice, settings.currencySymbol)}
+                                  </span>
+                                )}
+                                {orig && next && (
+                                  <>
+                                    <span className="text-slate-400">
+                                      {orig.quantity} × {formatCurrency(orig.unitPrice, settings.currencySymbol)}
+                                    </span>
+                                    {isModified && (
+                                      <>
+                                        <span className="text-slate-600">→</span>
+                                        <span className="text-amber-300 font-semibold">
+                                          {next.quantity} × {formatCurrency(next.unitPrice, settings.currencySymbol)}
+                                        </span>
+                                      </>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Reason & Total Summary */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      <div className="px-2.5 py-2 rounded-lg bg-slate-900/60 border border-slate-800/80">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-0.5">
+                          Reason
+                        </span>
+                        <p className="text-slate-200 text-xs leading-snug">{request.reason}</p>
+                      </div>
+
+                      <div className="px-2.5 py-2 rounded-lg bg-slate-900/60 border border-slate-800/80 flex flex-col justify-center">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-0.5">
+                          Sale Total Change
+                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap font-mono text-xs">
+                          <span className="text-slate-400">
+                            {formatCurrency(request.originalValues.total, settings.currencySymbol)}
+                          </span>
+                          <span className="text-slate-600">→</span>
+                          <span className="text-white font-bold">
+                            {formatCurrency(request.newValues.total, settings.currencySymbol)}
+                          </span>
+                          {totalDiff !== 0 && (
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                totalDiff > 0
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {totalDiff > 0 ? '+' : ''}
+                              {formatCurrency(totalDiff, settings.currencySymbol)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Approve / Reject Actions */}
+                    {canApproveThisRequest && (
+                      <div className="flex gap-2 pt-1">
                         <button
                           onClick={() => handleReviewRequest(request, 'APPROVE')}
-                          className="flex-1 px-3 py-2 rounded bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-semibold transition flex items-center justify-center gap-1"
+                          className="flex-1 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          Approve
+                          Approve Edit
                         </button>
                         <button
                           onClick={() => handleReviewRequest(request, 'REJECT')}
-                          className="flex-1 px-3 py-2 rounded bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white text-xs font-semibold transition flex items-center justify-center gap-1"
+                          className="flex-1 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white text-xs font-semibold transition flex items-center justify-center gap-1.5"
                         >
                           <X className="w-3.5 h-3.5" />
                           Reject
                         </button>
                       </div>
-                    );
-                  })()}
-                </div>
-              </div>
-            ))}
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {showEditRequests && pendingRequests.length === 0 && (
             <div className="p-3 text-center text-slate-500 text-xs">No pending edit requests.</div>
@@ -1708,7 +2129,371 @@ export const AdminSales: React.FC = () => {
           </div>
         ) : (
           salesGroups.map(group => {
-            const visibleLimit = groupVisibleCounts[group.key] ?? SALES_PAGE_SIZE;
+            const pageSize = group.kind === 'DAY' ? WEEK_DAY_PAGE_SIZE : SALES_PAGE_SIZE;
+
+            const renderMobileSaleCard = (sale: Sale) => {
+              const isVoided = sale.status === 'VOIDED';
+              const saleDate = getSaleAccountingDate(sale);
+              const isBackdated = saleDate !== (sale.createdAt ? sale.createdAt.slice(0, 10) : '');
+
+              return (
+                <div key={sale.id} className={`p-3.5 space-y-2.5 ${isVoided ? 'opacity-65' : ''}`}>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-bold text-white text-xs">#{sale.receiptNumber}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${
+                            !isVoided
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                          }`}
+                        >
+                          {sale.status}
+                        </span>
+                        {isBackdated && (
+                          <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                            Backdated
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] font-mono text-slate-400 mt-0.5">
+                        Sold: {formatYMDHuman(saleDate)} • Recorded {formatDateTime(sale.createdAt)}
+                      </p>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <div className="font-mono font-bold text-white text-sm">
+                        {formatCurrency(sale.total, settings.currencySymbol)}
+                      </div>
+                      <div className="font-mono text-[10px] text-emerald-400">
+                        {isVoided
+                          ? formatCurrency(0, settings.currencySymbol)
+                          : `+${formatCurrency(sale.grossProfit, settings.currencySymbol)}`}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800/50 font-semibold">
+                      🏪 {sale.shopName || 'N/A'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{sale.sellerName}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">{sale.paymentMethod}</span>
+                  </div>
+
+                  <div className="bg-slate-950/70 rounded-xl border border-slate-800/90 overflow-hidden">
+                    <div className="px-2.5 py-1.5 bg-slate-900/80 border-b border-slate-800/80 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>Products ({(sale.items || []).length})</span>
+                      <span>Qty × Price</span>
+                    </div>
+                    <div className="divide-y divide-slate-800/60">
+                      {(sale.items || []).map((item, idx) => (
+                        <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-slate-200 font-medium leading-snug break-words min-w-0 flex-1">
+                            {item.productName}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                            <span className="text-blue-400 font-bold">{item.quantity}</span>
+                            {' × '}
+                            {formatCurrency(item.unitPrice, settings.currencySymbol)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800/60">
+                    <button
+                      onClick={() => showReceipt(sale)}
+                      className="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 text-[11px] font-semibold transition"
+                    >
+                      Receipt
+                    </button>
+
+                    {!isVoided && canEditSale && (
+                      <button
+                        onClick={() => openEditSale(sale)}
+                        className="flex-1 flex items-center justify-center gap-1 py-2 rounded-lg bg-blue-500/15 hover:bg-blue-600 active:bg-blue-700 text-blue-300 hover:text-white text-[11px] font-semibold border border-blue-500/30 transition"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Edit
+                      </button>
+                    )}
+
+                    {!isVoided && canVoidSale && (
+                      <button
+                        onClick={() => {
+                          setVoidingSale(sale);
+                          setVoidReason('');
+                        }}
+                        className="flex-1 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-600 active:bg-rose-700 text-rose-300 hover:text-white text-[11px] font-semibold border border-rose-500/30 transition"
+                      >
+                        Void
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            };
+
+            const renderDesktopTable = (salesRows: Sale[]) => (
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
+                      <th className="py-3 px-4 font-semibold">Receipt</th>
+                      <th className="py-3 px-4 font-semibold">Sale Date</th>
+                      <th className="py-3 px-4 font-semibold">Shop</th>
+                      <th className="py-3 px-4 font-semibold">Seller</th>
+                      <th className="py-3 px-4 font-semibold">Products</th>
+                      <th className="py-3 px-4 font-semibold">Payment</th>
+                      <th className="py-3 px-4 text-right font-semibold">Total</th>
+                      <th className="py-3 px-4 text-right font-semibold">Profit</th>
+                      <th className="py-3 px-4 text-center font-semibold">Status</th>
+                      <th className="py-3 px-4 text-right font-semibold">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {salesRows.map(sale => {
+                      const isVoided = sale.status === 'VOIDED';
+                      const saleDate = getSaleAccountingDate(sale);
+                      const isBackdated = saleDate !== (sale.createdAt ? sale.createdAt.slice(0, 10) : '');
+
+                      return (
+                        <tr key={sale.id} className={`hover:bg-slate-850/60 transition ${isVoided ? 'opacity-65' : ''}`}>
+                          <td className="py-3 px-4 font-mono font-bold text-white">{sale.receiptNumber}</td>
+                          <td className="py-3 px-4">
+                            <div className="font-mono text-slate-200 text-xs flex items-center gap-1.5">
+                              {formatYMDHuman(saleDate)}
+                              {isBackdated && (
+                                <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                  Backdated
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Recorded: {formatDateTime(sale.createdAt)}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className="px-2 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/50 text-[10px] font-semibold">
+                              🏪 {sale.shopName || 'N/A'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-slate-300 font-medium">{sale.sellerName}</td>
+                          <td className="py-3 px-4 min-w-[230px] max-w-sm align-top">
+                            <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 divide-y divide-slate-800/60 overflow-hidden">
+                              {(sale.items || []).map((item, idx) => (
+                                <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-3 text-[11px]">
+                                  <span className="text-slate-200 font-medium leading-snug break-words min-w-0 flex-1">
+                                    {item.productName}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums whitespace-nowrap">
+                                    <span className="font-bold text-blue-400">{item.quantity}x</span>{' '}
+                                    {formatCurrency(item.unitPrice, settings.currencySymbol)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] uppercase font-medium">
+                              {sale.paymentMethod}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-white">
+                            {formatCurrency(sale.total, settings.currencySymbol)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-emerald-400">
+                            {isVoided
+                              ? formatCurrency(0, settings.currencySymbol)
+                              : `+${formatCurrency(sale.grossProfit, settings.currencySymbol)}`}
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                !isVoided
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                  : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                              }`}
+                            >
+                              {sale.status}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                            <button
+                              onClick={() => showReceipt(sale)}
+                              className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition"
+                            >
+                              Receipt
+                            </button>
+                            {!isVoided && (
+                              <>
+                                {canEditSale && (
+                                  <button
+                                    onClick={() => openEditSale(sale)}
+                                    className="px-2 py-1.5 rounded bg-blue-500/15 hover:bg-blue-600 hover:text-white text-blue-300 text-[11px] font-semibold border border-blue-500/30 transition"
+                                  >
+                                    <Pencil className="w-3 h-3 inline mr-0.5" />
+                                    Edit
+                                  </button>
+                                )}
+                                {canVoidSale && (
+                                  <button
+                                    onClick={() => {
+                                      setVoidingSale(sale);
+                                      setVoidReason('');
+                                    }}
+                                    className="px-2 py-1.5 rounded bg-rose-500/15 hover:bg-rose-600 hover:text-white text-rose-300 text-[11px] font-semibold border border-rose-500/30 transition"
+                                  >
+                                    Void
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+
+            // MONTH VIEW: Week group -> Date sub-groups inside
+            if (group.kind === 'WEEK' && group.dateSubGroups) {
+              return (
+                <div
+                  key={group.key}
+                  className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-indigo-950/35 border-b border-slate-800">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Calendar className="w-4 h-4 text-indigo-400 shrink-0" />
+                      <h3 className="text-sm font-bold text-white truncate">{group.label}</h3>
+                      {group.subLabel && (
+                        <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-[10px] font-mono text-indigo-200 shrink-0">
+                          {group.subLabel}
+                        </span>
+                      )}
+                    </div>
+                    <span className="shrink-0 px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-300">
+                      {group.dateSubGroups.length} {group.dateSubGroups.length === 1 ? 'day' : 'days'} • {group.sales.length} {group.sales.length === 1 ? 'sale' : 'sales'}
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-slate-800/90">
+                    {group.dateSubGroups.map(dateSub => {
+                      const subLimit = groupVisibleCounts[dateSub.key] ?? WEEK_DAY_PAGE_SIZE;
+                      const visibleDateSales = dateSub.sales.slice(0, subLimit);
+                      const hasMoreDate = subLimit < dateSub.sales.length;
+                      const remainingDate = dateSub.sales.length - visibleDateSales.length;
+
+                      return (
+                        <div key={dateSub.key} className="bg-slate-900/60">
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-950/70 border-b border-slate-800/80">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="w-2 h-2 rounded-full bg-blue-400 shrink-0" />
+                              <span className="text-xs font-bold text-white">{dateSub.weekdayName}</span>
+                              <span className="text-[11px] font-mono text-slate-400">
+                                {dateSub.dateHuman}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[10px] font-semibold text-slate-300">
+                                {dateSub.sales.length} {dateSub.sales.length === 1 ? 'sale' : 'sales'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
+                              <span className="text-blue-300 font-bold">
+                                {formatCurrency(dateSub.totalRevenue, settings.currencySymbol)}
+                              </span>
+                              <span className="text-emerald-400 font-bold">
+                                +{formatCurrency(dateSub.totalProfit, settings.currencySymbol)}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="md:hidden divide-y divide-slate-800/80">
+                            {visibleDateSales.map(renderMobileSaleCard)}
+                          </div>
+
+                          {renderDesktopTable(visibleDateSales)}
+
+                          {(dateSub.sales.length > WEEK_DAY_PAGE_SIZE || subLimit > WEEK_DAY_PAGE_SIZE) && (
+                            <div className="px-3.5 py-2.5 bg-slate-950/35 border-t border-slate-800/70 space-y-1.5">
+                              <div className="text-[10px] text-slate-500 text-center">
+                                Showing <span className="text-slate-300 font-semibold">{visibleDateSales.length.toLocaleString()}</span>{' '}
+                                of <span className="text-slate-300 font-semibold">{dateSub.sales.length.toLocaleString()}</span> sales on {dateSub.weekdayName}
+                              </div>
+                              <div className="flex items-center gap-2">
+                                {subLimit > WEEK_DAY_PAGE_SIZE && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setGroupVisibleCounts(prev => ({
+                                        ...prev,
+                                        [dateSub.key]: WEEK_DAY_PAGE_SIZE,
+                                      }))
+                                    }
+                                    className="flex-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition"
+                                  >
+                                    Show Less
+                                  </button>
+                                )}
+                                {hasMoreDate && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setGroupVisibleCounts(prev => ({
+                                        ...prev,
+                                        [dateSub.key]:
+                                          (prev[dateSub.key] ?? WEEK_DAY_PAGE_SIZE) + WEEK_DAY_PAGE_SIZE,
+                                      }))
+                                    }
+                                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold shadow transition"
+                                  >
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                    <span>See More ({Math.min(WEEK_DAY_PAGE_SIZE, remainingDate)})</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="px-3.5 py-3 bg-slate-950/85 border-t border-slate-800 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="font-semibold uppercase tracking-wider truncate">
+                        {group.label} ({group.subLabel}) Summary
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-300 shrink-0">
+                        {group.completedCount.toLocaleString()} completed {group.completedCount === 1 ? 'sale' : 'sales'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                        <div className="text-[9px] text-slate-400 uppercase font-semibold">Total Sales</div>
+                        <div className="text-xs font-bold font-mono tabular-nums text-blue-300 mt-0.5 truncate">
+                          {formatCurrency(group.totalRevenue, settings.currencySymbol)}
+                        </div>
+                      </div>
+                      <div className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-right">
+                        <div className="text-[9px] text-slate-400 uppercase font-semibold">Total Profit</div>
+                        <div className="text-xs font-bold font-mono tabular-nums text-emerald-400 mt-0.5 truncate">
+                          {formatCurrency(group.totalProfit, settings.currencySymbol)}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            // STANDARD / WEEK-DAY VIEW
+            const visibleLimit = groupVisibleCounts[group.key] ?? pageSize;
             const visibleSales = group.sales.slice(0, visibleLimit);
             const hasMore = visibleLimit < group.sales.length;
             const remaining = group.sales.length - visibleSales.length;
@@ -1718,253 +2503,40 @@ export const AdminSales: React.FC = () => {
                 key={group.key}
                 className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl"
               >
-                <div className="flex items-center justify-between gap-2 px-4 py-3 bg-slate-950/80 border-b border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-slate-950/80 border-b border-slate-800">
                   <div className="flex items-center gap-2 min-w-0">
                     {group.kind === 'SELLER' ? (
                       <UserIcon className="w-4 h-4 text-violet-400 shrink-0" />
+                    ) : group.kind === 'DAY' ? (
+                      <Calendar className="w-4 h-4 text-cyan-400 shrink-0" />
                     ) : (
                       <Store className="w-4 h-4 text-blue-400 shrink-0" />
                     )}
                     <h3 className="text-sm font-bold text-white truncate">{group.label}</h3>
+                    {group.subLabel && (
+                      <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-[10px] font-mono text-cyan-200 shrink-0">
+                        {group.subLabel}
+                      </span>
+                    )}
                   </div>
                   <span className="shrink-0 px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-300">
                     {group.sales.length} {group.sales.length === 1 ? 'sale' : 'sales'}
+                    {group.kind === 'DAY' ? ` • ${group.totalItemsCount} items` : ''}
                   </span>
                 </div>
 
                 <div className="md:hidden divide-y divide-slate-800/80">
-                  {visibleSales.map(sale => {
-                    const isVoided = sale.status === 'VOIDED';
-                    const saleDate = getSaleAccountingDate(sale);
-                    const isBackdated = saleDate !== (sale.createdAt ? sale.createdAt.slice(0, 10) : '');
-
-                    return (
-                      <div key={sale.id} className={`p-3.5 space-y-2.5 ${isVoided ? 'opacity-65' : ''}`}>
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-mono font-bold text-white text-xs">#{sale.receiptNumber}</span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${
-                                  !isVoided
-                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                    : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                                }`}
-                              >
-                                {sale.status}
-                              </span>
-                              {isBackdated && (
-                                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                  Backdated
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[10px] font-mono text-slate-400 mt-0.5">
-                              Sold: {formatYMDHuman(saleDate)} • Recorded {formatDateTime(sale.createdAt)}
-                            </p>
-                          </div>
-
-                          <div className="text-right shrink-0">
-                            <div className="font-mono font-bold text-white text-sm">
-                              {formatCurrency(sale.total, settings.currencySymbol)}
-                            </div>
-                            <div className="font-mono text-[10px] text-emerald-400">
-                              {isVoided
-                                ? formatCurrency(0, settings.currencySymbol)
-                                : `+${formatCurrency(sale.grossProfit, settings.currencySymbol)}`}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
-                          <span className="px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800/50 font-semibold">
-                            🏪 {sale.shopName || 'N/A'}
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{sale.sellerName}</span>
-                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">{sale.paymentMethod}</span>
-                        </div>
-
-                        <div className="bg-slate-950/70 rounded-xl border border-slate-800/90 overflow-hidden">
-                          <div className="px-2.5 py-1.5 bg-slate-900/80 border-b border-slate-800/80 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                            <span>Products ({(sale.items || []).length})</span>
-                            <span>Qty × Price</span>
-                          </div>
-                          <div className="divide-y divide-slate-800/60">
-                            {(sale.items || []).map((item, idx) => (
-                              <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                                <span className="text-slate-200 font-medium leading-snug break-words min-w-0 flex-1">
-                                  {item.productName}
-                                </span>
-                                <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
-                                  <span className="text-blue-400 font-bold">{item.quantity}</span>
-                                  {' × '}
-                                  {formatCurrency(item.unitPrice, settings.currencySymbol)}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800/60">
-                          <button
-                            onClick={() => showReceipt(sale)}
-                            className="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 text-[11px] font-semibold transition"
-                          >
-                            Receipt
-                          </button>
-
-                          {!isVoided && canEditSale && (
-                            <button
-                              onClick={() => openEditSale(sale)}
-                              className="flex-1 flex items-center justify-center gap-1 py-2 rounded-lg bg-blue-500/15 hover:bg-blue-600 active:bg-blue-700 text-blue-300 hover:text-white text-[11px] font-semibold border border-blue-500/30 transition"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              Edit
-                            </button>
-                          )}
-
-                          {!isVoided && canVoidSale && (
-                            <button
-                              onClick={() => {
-                                setVoidingSale(sale);
-                                setVoidReason('');
-                              }}
-                              className="flex-1 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-600 active:bg-rose-700 text-rose-300 hover:text-white text-[11px] font-semibold border border-rose-500/30 transition"
-                            >
-                              Void
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {visibleSales.map(renderMobileSaleCard)}
                 </div>
 
-                <div className="hidden md:block overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
-                        <th className="py-3 px-4 font-semibold">Receipt</th>
-                        <th className="py-3 px-4 font-semibold">Sale Date</th>
-                        <th className="py-3 px-4 font-semibold">Shop</th>
-                        <th className="py-3 px-4 font-semibold">Seller</th>
-                        <th className="py-3 px-4 font-semibold">Products</th>
-                        <th className="py-3 px-4 font-semibold">Payment</th>
-                        <th className="py-3 px-4 text-right font-semibold">Total</th>
-                        <th className="py-3 px-4 text-right font-semibold">Profit</th>
-                        <th className="py-3 px-4 text-center font-semibold">Status</th>
-                        <th className="py-3 px-4 text-right font-semibold">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/60">
-                      {visibleSales.map(sale => {
-                        const isVoided = sale.status === 'VOIDED';
-                        const saleDate = getSaleAccountingDate(sale);
-                        const isBackdated = saleDate !== (sale.createdAt ? sale.createdAt.slice(0, 10) : '');
-
-                        return (
-                          <tr key={sale.id} className={`hover:bg-slate-850/60 transition ${isVoided ? 'opacity-65' : ''}`}>
-                            <td className="py-3 px-4 font-mono font-bold text-white">{sale.receiptNumber}</td>
-                            <td className="py-3 px-4">
-                              <div className="font-mono text-slate-200 text-xs flex items-center gap-1.5">
-                                {formatYMDHuman(saleDate)}
-                                {isBackdated && (
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                    Backdated
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[10px] text-slate-500 mt-0.5">
-                                Recorded: {formatDateTime(sale.createdAt)}
-                              </div>
-                            </td>
-                            <td className="py-3 px-4">
-                              <span className="px-2 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/50 text-[10px] font-semibold">
-                                🏪 {sale.shopName || 'N/A'}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-slate-300 font-medium">{sale.sellerName}</td>
-                            <td className="py-3 px-4 min-w-[230px] max-w-sm align-top">
-                              <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 divide-y divide-slate-800/60 overflow-hidden">
-                                {(sale.items || []).map((item, idx) => (
-                                  <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-3 text-[11px]">
-                                    <span className="text-slate-200 font-medium leading-snug break-words min-w-0 flex-1">
-                                      {item.productName}
-                                    </span>
-                                    <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums whitespace-nowrap">
-                                      <span className="font-bold text-blue-400">{item.quantity}x</span>{' '}
-                                      {formatCurrency(item.unitPrice, settings.currencySymbol)}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            </td>
-                            <td className="py-3 px-4">
-                              <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] uppercase font-medium">
-                                {sale.paymentMethod}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono font-bold text-white">
-                              {formatCurrency(sale.total, settings.currencySymbol)}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono font-bold text-emerald-400">
-                              {isVoided
-                                ? formatCurrency(0, settings.currencySymbol)
-                                : `+${formatCurrency(sale.grossProfit, settings.currencySymbol)}`}
-                            </td>
-                            <td className="py-3 px-4 text-center">
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                  !isVoided
-                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                    : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                                }`}
-                              >
-                                {sale.status}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                              <button
-                                onClick={() => showReceipt(sale)}
-                                className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition"
-                              >
-                                Receipt
-                              </button>
-                              {!isVoided && (
-                                <>
-                                  {canEditSale && (
-                                    <button
-                                      onClick={() => openEditSale(sale)}
-                                      className="px-2 py-1.5 rounded bg-blue-500/15 hover:bg-blue-600 hover:text-white text-blue-300 text-[11px] font-semibold border border-blue-500/30 transition"
-                                    >
-                                      <Pencil className="w-3 h-3 inline mr-0.5" />
-                                      Edit
-                                    </button>
-                                  )}
-                                  {canVoidSale && (
-                                    <button
-                                      onClick={() => {
-                                        setVoidingSale(sale);
-                                        setVoidReason('');
-                                      }}
-                                      className="px-2 py-1.5 rounded bg-rose-500/15 hover:bg-rose-600 hover:text-white text-rose-300 text-[11px] font-semibold border border-rose-500/30 transition"
-                                    >
-                                      Void
-                                    </button>
-                                  )}
-                                </>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                {renderDesktopTable(visibleSales)}
 
                 <div className="px-3.5 py-3 bg-slate-950/75 border-t border-slate-800/90 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] text-slate-400">
-                    <span className="font-semibold uppercase tracking-wider truncate">{group.label} Summary</span>
+                    <span className="font-semibold uppercase tracking-wider truncate">
+                      {group.label}
+                      {group.subLabel ? ` (${group.subLabel})` : ''} Summary
+                    </span>
                     <span className="font-mono tabular-nums text-slate-300 shrink-0">
                       {group.completedCount.toLocaleString()} completed {group.completedCount === 1 ? 'sale' : 'sales'}
                     </span>
@@ -1985,18 +2557,18 @@ export const AdminSales: React.FC = () => {
                   </div>
                 </div>
 
-                {(group.sales.length > SALES_PAGE_SIZE || visibleLimit > SALES_PAGE_SIZE) && (
+                {(group.sales.length > pageSize || visibleLimit > pageSize) && (
                   <div className="p-3 bg-slate-950/40 border-t border-slate-800/80 space-y-2">
                     <div className="text-[10px] text-slate-500 text-center">
                       Showing <span className="text-slate-300 font-semibold">{visibleSales.length.toLocaleString()}</span>{' '}
                       of <span className="text-slate-300 font-semibold">{group.sales.length.toLocaleString()}</span> sales
                     </div>
                     <div className="flex items-center gap-2">
-                      {visibleLimit > SALES_PAGE_SIZE && (
+                      {visibleLimit > pageSize && (
                         <button
                           type="button"
                           onClick={() =>
-                            setGroupVisibleCounts(prev => ({ ...prev, [group.key]: SALES_PAGE_SIZE }))
+                            setGroupVisibleCounts(prev => ({ ...prev, [group.key]: pageSize }))
                           }
                           className="flex-1 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-300 text-[11px] font-semibold transition"
                         >
@@ -2009,13 +2581,13 @@ export const AdminSales: React.FC = () => {
                           onClick={() =>
                             setGroupVisibleCounts(prev => ({
                               ...prev,
-                              [group.key]: (prev[group.key] ?? SALES_PAGE_SIZE) + SALES_PAGE_SIZE,
+                              [group.key]: (prev[group.key] ?? pageSize) + pageSize,
                             }))
                           }
                           className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-[11px] font-semibold shadow transition"
                         >
                           <ChevronDown className="w-3.5 h-3.5" />
-                          <span>See More ({Math.min(SALES_PAGE_SIZE, remaining)})</span>
+                          <span>See More ({Math.min(pageSize, remaining)})</span>
                         </button>
                       )}
                     </div>

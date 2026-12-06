@@ -46,27 +46,13 @@ export const AdminDashboard: React.FC = () => {
 
   const usingCachedHome = !isCloudLoaded;
 
-  // Pull live data immediately on Home mount and every 30s while visible
+  // Check for incremental cloud updates on Home mount (respects cache cooldown)
   useEffect(() => {
     if (!currentUser || !hasAdminAccess(currentUser)) return;
-    let mounted = true;
-
-    const refreshLive = async () => {
-      if (document.visibilityState === 'hidden') return;
-      setTodayKey(toLocalYMD(new Date()));
-      await pullLatestNow(true);
-    };
-
-    refreshLive();
-    const timer = window.setInterval(() => {
-      if (!mounted) return;
-      refreshLive();
-    }, 30000);
-
-    return () => {
-      mounted = false;
-      window.clearInterval(timer);
-    };
+    setTodayKey(toLocalYMD(new Date()));
+    if (document.visibilityState !== 'hidden') {
+      void pullLatestNow(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id]);
 

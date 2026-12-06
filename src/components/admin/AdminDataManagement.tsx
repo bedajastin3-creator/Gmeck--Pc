@@ -18,6 +18,7 @@ import { useApp } from '../../context/AppContext';
 import { BackupService } from '../../services/backupService';
 import { QuickBooksService } from '../../services/quickbooksService';
 import { SyncService } from '../../services/syncService';
+import { PersistentCacheService } from '../../services/persistentCacheService';
 import { CsvDataService, ImportValidationResult } from '../../services/csvDataService';
 import {
   ExcelImportService,
@@ -691,9 +692,12 @@ export const AdminDataManagement: React.FC = () => {
     reader.readAsText(file);
   };
 
-  const handleWipeAllData = () => {
+  const handleWipeAllData = async () => {
     setIsWiping(true);
     const res = BackupService.wipeAllData(currentUser);
+    if (res.success) {
+      await PersistentCacheService.clearCache();
+    }
     setIsWiping(false);
     setShowWipeConfirm(false);
 
@@ -757,7 +761,7 @@ export const AdminDataManagement: React.FC = () => {
       addToast({
         type: 'success',
         title: 'Cloud Refresh Successful',
-        description: result.message || 'Live data refreshed from cloud database.',
+        description: result.message || 'Incremental updates synced from cloud database.',
       });
     } else {
       addToast({
@@ -768,7 +772,28 @@ export const AdminDataManagement: React.FC = () => {
     }
   };
 
+  const handleFullCacheRebuild = async () => {
+    setIsSyncing(true);
+    const result = await SyncService.processSyncQueue(currentUser, true, { forceFull: true });
+    setIsSyncing(false);
+
+    if (result.success) {
+      addToast({
+        type: 'success',
+        title: 'Full Cache Rebuilt',
+        description: 'All records reloaded from cloud database and cached locally.',
+      });
+    } else {
+      addToast({
+        type: 'error',
+        title: 'Rebuild Failed',
+        description: result.message || 'Could not reach cloud database.',
+      });
+    }
+  };
+
   const queueStats = SyncService.getSyncStats();
+  const cacheStats = PersistentCacheService.getCacheStats();
 
   return (
     <div
@@ -1905,39 +1930,59 @@ export const AdminDataManagement: React.FC = () => {
         </div>
       )}
 
-      {/* SUB-TAB 4: SYNC QUEUE */}
+      {/* SUB-TAB 4: SYNC QUEUE & CACHE */}
       {activeSubTab === 'sync' && platformAdmin && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
-              <h3 className="font-bold text-sm text-white">Cloud Database Sync</h3>
+              <h3 className="font-bold text-sm text-white">Cloud Database Sync &amp; Local Cache</h3>
               <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
-                Online-only mode: every change commits immediately to the cloud database
+                All seen and created records are cached locally; only new or updated records are requested from the database.
               </p>
             </div>
 
-            <button
-              onClick={handleSimulateSync}
-              disabled={isSyncing}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-3 sm:py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold transition disabled:opacity-50"
-            >
-              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-              <span>{isSyncing ? 'Syncing...' : 'Sync with Cloud'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleSimulateSync}
+                disabled={isSyncing}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-3 sm:py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold transition disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>{isSyncing ? 'Syncing...' : 'Sync New Changes'}</span>
+              </button>
+              <button
+                onClick={handleFullCacheRebuild}
+                disabled={isSyncing}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition disabled:opacity-50"
+              >
+                <Cloud className="w-4 h-4" />
+                <span>Rebuild Full Cache</span>
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2 sm:gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-3">
+            <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+              <span className="text-[10px] text-slate-400 block mb-0.5">Cached Records</span>
+              <span className="text-sm font-bold text-emerald-400 tabular-nums">
+                {cacheStats.totalCachedRecords.toLocaleString()}
+              </span>
+            </div>
+            <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+              <span className="text-[10px] text-slate-400 block mb-0.5">Revision</span>
+              <span className="text-sm font-bold text-blue-400 tabular-nums">
+                {cacheStats.lastRevision ? `#${cacheStats.lastRevision}` : 'Initial'}
+              </span>
+            </div>
             <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
               <span className="text-[10px] text-slate-400 block mb-0.5">Pending</span>
-              <span className="text-sm font-bold text-amber-400">{queueStats.pending}</span>
+              <span className="text-sm font-bold text-amber-400 tabular-nums">{queueStats.pending}</span>
             </div>
             <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
-              <span className="text-[10px] text-slate-400 block mb-0.5">Synced</span>
-              <span className="text-sm font-bold text-emerald-400">{queueStats.synced}</span>
-            </div>
-            <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
-              <span className="text-[10px] text-slate-400 block mb-0.5">Total</span>
-              <span className="text-sm font-bold text-slate-200">{queueStats.total}</span>
+              <span className="text-[10px] text-slate-400 block mb-0.5">Last Checked</span>
+              <span className="text-xs font-bold text-slate-200 truncate block">
+                {cacheStats.lastSyncedAt ? formatDateTime(cacheStats.lastSyncedAt) : 'Not synced'}
+              </span>
             </div>
           </div>
         </div>

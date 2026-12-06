@@ -1,4 +1,6 @@
 // src/services/cloudflareApi.ts
+import { PersistentCacheService } from './persistentCacheService';
+
 export interface CloudflareApiConfig {
   baseUrl: string;
   deviceId: string;
@@ -292,6 +294,8 @@ export class CloudflareApi {
     });
   }
 
+  private static activePullRequests = new Map<string, Promise<any>>();
+
   // ==========================================
   // SYNC ENDPOINTS
   // ==========================================
@@ -302,6 +306,9 @@ export class CloudflareApi {
     results?: any[];
     errors?: any[];
     error?: string;
+    previousRevision?: number;
+    revision?: number;
+    serverTime?: string;
   }> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -333,6 +340,14 @@ export class CloudflareApi {
 
     const data = await response.json().catch(() => null);
 
+    if (data?.success && typeof data?.revision === 'number') {
+      PersistentCacheService.adoptPushRevision(
+        data.previousRevision,
+        data.revision,
+        data.serverTime
+      );
+    }
+
     // /api/sync/push returns 200 (all ok), 207 (partial), or 400 (all failed with per-item errors[]).
     // Preserve structured results/errors so SyncService can reconcile each operation accurately.
     if (data && (Array.isArray(data.results) || Array.isArray(data.errors))) {
@@ -346,12 +361,32 @@ export class CloudflareApi {
     return data || { success: false, errors: [{ error: 'Empty sync response' }] };
   }
 
-  public static async pullSync(since?: string, shopId?: string): Promise<any> {
+  public static async pullSync(
+    since?: string,
+    shopId?: string,
+    revision?: number,
+    forceFull?: boolean
+  ): Promise<any> {
     const params = new URLSearchParams();
-    if (since) params.append('since', since);
+    if (!forceFull && since) params.append('since', since);
     if (shopId && shopId !== 'ALL') params.append('shopId', shopId);
+    if (!forceFull && typeof revision === 'number' && revision > 0) {
+      params.append('revision', String(revision));
+    }
+    if (forceFull) params.append('full', '1');
     const qs = params.toString();
-    return this.request(qs ? `/sync/pull?${qs}` : '/sync/pull', {}, 35000);
+    const endpoint = qs ? `/sync/pull?${qs}` : '/sync/pull';
+
+    const existing = this.activePullRequests.get(endpoint);
+    if (existing) return existing;
+
+    const reqPromise = this.request(endpoint, {}, 35000).finally(() => {
+      if (this.activePullRequests.get(endpoint) === reqPromise) {
+        this.activePullRequests.delete(endpoint);
+      }
+    });
+    this.activePullRequests.set(endpoint, reqPromise);
+    return reqPromise;
   }
 
   // ==========================================

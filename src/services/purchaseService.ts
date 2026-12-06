@@ -1,5 +1,7 @@
 import { db } from '../db/storage';
 import {
+  DebtPayment,
+  DebtRecord,
   InventoryMovement,
   PaymentStatus,
   Product,
@@ -14,9 +16,10 @@ import {
 import { generateUUID } from '../utils/crypto';
 import { generatePurchaseNumber } from '../utils/formatters';
 import { getAdminManagedShops, hasAdminAccess, isPlatformAdmin } from '../utils/permissions';
+import { DebtService } from './debtService';
 import { NotificationService } from './notificationService';
 import { CloudflareApi } from './cloudflareApi';
-import { SyncService } from './syncService';
+import { CloudOperation, SyncService } from './syncService';
 
 export interface PurchaseItemInput {
   productId: string;
@@ -236,11 +239,13 @@ export class PurchaseService {
       date?: string;
       items: PurchaseItemInput[];
       paymentStatus: PaymentStatus;
+      dueDate?: string;
+      initialPaidAmount?: number;
       notes?: string;
       invoiceNumber?: string;
     },
     currentUser: User
-  ): Promise<{ success: boolean; purchase?: Purchase; error?: string }> {
+  ): Promise<{ success: boolean; purchase?: Purchase; createdDebt?: DebtRecord; error?: string }> {
     const targetShopId = params.shopId || db.getShops()[0]?.id || 'shop-1';
 
     if (!isPlatformAdmin(currentUser)) {
@@ -384,6 +389,16 @@ export class PurchaseService {
       });
     }
 
+    const roundedTotal = Number(totalAmount.toFixed(2));
+    const requestedPaidUpfront =
+      params.paymentStatus === 'PARTIAL'
+        ? Math.min(roundedTotal, Math.max(0, Number(params.initialPaidAmount || 0)))
+        : 0;
+    const effectivePaymentStatus: PaymentStatus =
+      params.paymentStatus === 'PARTIAL' && roundedTotal > 0 && requestedPaidUpfront >= roundedTotal
+        ? 'PAID'
+        : params.paymentStatus;
+
     const newPurchase: Purchase = {
       id: purchaseId,
       shopId: targetShopId,
@@ -395,8 +410,8 @@ export class PurchaseService {
       supplierPhone: finalSupplierPhone,
       date: params.date || new Date().toISOString().slice(0, 10),
       items: purchaseItems,
-      totalAmount: Number(totalAmount.toFixed(2)),
-      paymentStatus: params.paymentStatus,
+      totalAmount: roundedTotal,
+      paymentStatus: effectivePaymentStatus,
       notes: params.notes?.trim() || undefined,
       invoiceNumber: params.invoiceNumber?.trim() || undefined,
       createdByUserId: currentUser.id,
@@ -404,17 +419,43 @@ export class PurchaseService {
       createdAt: now,
     };
 
-    const commit = await SyncService.commitOperation({
-      operation: 'CREATE_PURCHASE',
-      entityType: 'PURCHASE',
-      entityId: purchaseId,
-      payload: newPurchase,
-    });
+    const shouldCreateSupplierDebt =
+      roundedTotal > 0 &&
+      (effectivePaymentStatus === 'UNPAID' || effectivePaymentStatus === 'PARTIAL');
+
+    const linkedDebt = shouldCreateSupplierDebt
+      ? DebtService.buildPurchaseDebtRecord(newPurchase, currentUser, {
+          dueDate: params.dueDate,
+          initialPaidAmount: requestedPaidUpfront,
+          now,
+        })
+      : undefined;
+
+    const operations: CloudOperation[] = [
+      {
+        operation: 'CREATE_PURCHASE',
+        entityType: 'PURCHASE',
+        entityId: purchaseId,
+        payload: newPurchase,
+      },
+      ...(linkedDebt
+        ? [
+            {
+              operation: 'CREATE_DEBT',
+              entityType: 'DEBT',
+              entityId: linkedDebt.id,
+              payload: linkedDebt,
+            },
+          ]
+        : []),
+    ];
+
+    const commit = await SyncService.commitOperations(operations);
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.results);
 
     if (!reconciled.reconciledProducts) {
       db.saveProducts(products);
@@ -431,6 +472,15 @@ export class PurchaseService {
       db.savePurchases([newPurchase, ...db.getPurchases()]);
     }
 
+    if (linkedDebt) {
+      if (!db.getDebts().some(d => d.id === linkedDebt.id)) {
+        db.addDebt(linkedDebt);
+      } else {
+        db.updateDebt(linkedDebt.id, linkedDebt);
+      }
+      NotificationService.syncAutomaticNotifications();
+    }
+
     db.addAuditLog({
       id: generateUUID(),
       userId: currentUser.id,
@@ -438,14 +488,18 @@ export class PurchaseService {
       action: 'RECORD_PURCHASE',
       details: `Recorded purchase ${purchaseNumber} from ${finalSupplierName} for [${
         targetStore && !targetStore.isShopFloor ? `${targetStore.name} - ${shop.name}` : shop.name
-      }]`,
+      }]${linkedDebt ? ` · Auto-added to Wanatudai Debt Management (${linkedDebt.remainingAmount?.toLocaleString()})` : ''}`,
       entityType: 'PURCHASE',
       entityId: purchaseId,
       shopId: targetShopId,
       timestamp: now,
     });
 
-    return { success: true, purchase: reconciled.reconciledPurchase || newPurchase };
+    return {
+      success: true,
+      purchase: reconciled.reconciledPurchase || newPurchase,
+      createdDebt: linkedDebt,
+    };
   }
 
   public static async createPurchase(
@@ -457,6 +511,8 @@ export class PurchaseService {
       date?: string;
       items: PurchaseItemInput[];
       paymentStatus: PaymentStatus;
+      dueDate?: string;
+      initialPaidAmount?: number;
       notes?: string;
       invoiceNumber?: string;
     },
@@ -477,6 +533,7 @@ export class PurchaseService {
       date?: string;
       invoiceNumber?: string;
       paymentStatus?: PaymentStatus;
+      dueDate?: string;
       notes?: string;
       items?: PurchaseItemInput[];
     },
@@ -662,17 +719,30 @@ export class PurchaseService {
         editedByName: currentUser.name,
       };
 
-      const commit = await SyncService.commitOperation({
-        operation: 'UPDATE_PURCHASE',
-        entityType: 'PURCHASE',
-        entityId: purchaseId,
-        payload: updatedPurchase,
-      });
+      const linkedDebtSync = this.preparePurchaseDebtSync(
+        updatedPurchase,
+        currentUser,
+        now,
+        updates.dueDate
+      );
+      if (linkedDebtSync.resolvedPaymentStatus) {
+        updatedPurchase.paymentStatus = linkedDebtSync.resolvedPaymentStatus;
+      }
+
+      const commit = await SyncService.commitOperations([
+        {
+          operation: 'UPDATE_PURCHASE',
+          entityType: 'PURCHASE',
+          entityId: purchaseId,
+          payload: updatedPurchase,
+        },
+        ...linkedDebtSync.operations,
+      ]);
       if (!commit.success) {
         return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
       }
 
-      const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+      const reconciled = SyncService.reconcilePurchasePushResult(commit.results);
 
       if (!reconciled.reconciledProducts) {
         db.saveProducts(products);
@@ -689,6 +759,8 @@ export class PurchaseService {
         nextPurchases[index] = updatedPurchase;
         db.savePurchases(nextPurchases);
       }
+
+      linkedDebtSync.applyLocal();
 
       db.addAuditLog({
         id: generateUUID(),
@@ -721,22 +793,37 @@ export class PurchaseService {
       editedByName: currentUser.name,
     };
 
-    const commit = await SyncService.commitOperation({
-      operation: 'UPDATE_PURCHASE',
-      entityType: 'PURCHASE',
-      entityId: purchaseId,
-      payload: updatedPurchase,
-    });
+    const linkedDebtSync = this.preparePurchaseDebtSync(
+      updatedPurchase,
+      currentUser,
+      now,
+      updates.dueDate
+    );
+    if (linkedDebtSync.resolvedPaymentStatus) {
+      updatedPurchase.paymentStatus = linkedDebtSync.resolvedPaymentStatus;
+    }
+
+    const commit = await SyncService.commitOperations([
+      {
+        operation: 'UPDATE_PURCHASE',
+        entityType: 'PURCHASE',
+        entityId: purchaseId,
+        payload: updatedPurchase,
+      },
+      ...linkedDebtSync.operations,
+    ]);
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.results);
     if (!reconciled.reconciledPurchase) {
       const nextPurchases = [...purchases];
       nextPurchases[index] = updatedPurchase;
       db.savePurchases(nextPurchases);
     }
+
+    linkedDebtSync.applyLocal();
 
     db.addAuditLog({
       id: generateUUID(),
@@ -751,6 +838,155 @@ export class PurchaseService {
     });
 
     return { success: true, purchase: reconciled.reconciledPurchase || updatedPurchase };
+  }
+
+  /**
+   * Prepare linked Debt Management (Wanatudai) operations when a purchase is edited or returned.
+   */
+  private static preparePurchaseDebtSync(
+    purchase: Purchase,
+    currentUser: User,
+    now: string,
+    explicitDueDate?: string
+  ): {
+    operations: CloudOperation[];
+    resolvedPaymentStatus?: PaymentStatus;
+    applyLocal: () => void;
+  } {
+    const debtId = DebtService.getPurchaseLinkedDebtId(purchase.id);
+    const existingDebt = db.getDebts().find(d => d.id === debtId);
+    const nextDueDate =
+      explicitDueDate !== undefined ? explicitDueDate.trim() || undefined : existingDebt?.dueDate;
+    const targetStatus = purchase.paymentStatus;
+    const totalAmt = Math.max(0, Number((purchase.totalAmount || 0).toFixed(2)));
+
+    if (targetStatus === 'UNPAID' || targetStatus === 'PARTIAL') {
+      if (!existingDebt) {
+        if (totalAmt <= 0) {
+          return { operations: [], applyLocal: () => {} };
+        }
+        const newDebt = DebtService.buildPurchaseDebtRecord(purchase, currentUser, {
+          dueDate: nextDueDate,
+          now,
+        });
+        return {
+          operations: [
+            {
+              operation: 'CREATE_DEBT',
+              entityType: 'DEBT',
+              entityId: newDebt.id,
+              payload: newDebt,
+            },
+          ],
+          applyLocal: () => {
+            if (!db.getDebts().some(d => d.id === newDebt.id)) {
+              db.addDebt(newDebt);
+            }
+            NotificationService.syncAutomaticNotifications();
+          },
+        };
+      }
+
+      const paidAmt = Math.min(totalAmt, Math.max(0, Number(existingDebt.paidAmount || 0)));
+      const remainingAmt = Math.max(0, Number((totalAmt - paidAmt).toFixed(2)));
+      const computedStatus = DebtService.calculateStatus({
+        ...existingDebt,
+        debtorName: purchase.supplierName,
+        amount: totalAmt,
+        paidAmount: paidAmt,
+        remainingAmount: remainingAmt,
+        dueDate: nextDueDate,
+        status: remainingAmt <= 0 ? 'PAID' : paidAmt > 0 ? 'PARTIALLY_PAID' : 'PENDING',
+      });
+
+      const updatedDebt: DebtRecord = {
+        ...existingDebt,
+        type: 'THEY_DEMAND',
+        debtorName: purchase.supplierName,
+        contact: purchase.supplierPhone?.trim() || existingDebt.contact,
+        productDescription: DebtService.buildPurchaseDebtDescription(purchase),
+        notes: DebtService.buildPurchaseDebtNotes(purchase),
+        amount: totalAmt,
+        paidAmount: paidAmt,
+        remainingAmount: remainingAmt,
+        dueDate: nextDueDate,
+        status: computedStatus,
+        updatedAt: now,
+      };
+
+      return {
+        operations: [
+          {
+            operation: 'UPDATE_DEBT',
+            entityType: 'DEBT',
+            entityId: updatedDebt.id,
+            payload: updatedDebt,
+          },
+        ],
+        resolvedPaymentStatus: remainingAmt <= 0 ? 'PAID' : paidAmt > 0 ? 'PARTIAL' : 'UNPAID',
+        applyLocal: () => {
+          db.updateDebt(updatedDebt.id, updatedDebt);
+          NotificationService.syncAutomaticNotifications();
+        },
+      };
+    }
+
+    // Purchase marked PAID
+    if (existingDebt && existingDebt.status !== 'PAID' && existingDebt.status !== 'CANCELLED') {
+      const currentPaid = existingDebt.paidAmount || 0;
+      const settleAmt = Math.max(0, Number((totalAmt - currentPaid).toFixed(2)));
+      const todayStr = now.slice(0, 10);
+      const settlementPayment: DebtPayment[] =
+        settleAmt > 0
+          ? [
+              {
+                id: `pay-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                debtId: existingDebt.id,
+                amount: settleAmt,
+                paymentDate: todayStr,
+                paymentMethod: 'CASH',
+                paidByUserId: currentUser.id,
+                paidByName: currentUser.name,
+                notes: `Settled via Purchase ${purchase.purchaseNumber} update`,
+                remainingAfter: 0,
+                createdAt: now,
+              },
+            ]
+          : [];
+
+      const updatedDebt: DebtRecord = {
+        ...existingDebt,
+        debtorName: purchase.supplierName,
+        contact: purchase.supplierPhone?.trim() || existingDebt.contact,
+        amount: totalAmt,
+        paidAmount: totalAmt,
+        remainingAmount: 0,
+        payments: [...(existingDebt.payments || []), ...settlementPayment],
+        status: 'PAID',
+        paidAt: todayStr,
+        paidByUserId: currentUser.id,
+        paidByName: currentUser.name,
+        paymentNotes: `Marked Paid in Full on ${purchase.purchaseNumber}`,
+        updatedAt: now,
+      };
+
+      return {
+        operations: [
+          {
+            operation: 'UPDATE_DEBT',
+            entityType: 'DEBT',
+            entityId: updatedDebt.id,
+            payload: updatedDebt,
+          },
+        ],
+        applyLocal: () => {
+          db.updateDebt(updatedDebt.id, updatedDebt);
+          NotificationService.syncAutomaticNotifications();
+        },
+      };
+    }
+
+    return { operations: [], applyLocal: () => {} };
   }
 
   /**
@@ -835,27 +1071,44 @@ export class PurchaseService {
       }
     }
 
-    const commit = await SyncService.commitOperation({
-      operation: 'DELETE_PURCHASE',
-      entityType: 'PURCHASE',
-      entityId: purchaseId,
-      payload: {
-        id: purchaseId,
-        reason: cleanReason,
-        shopId: current.shopId,
-        shopName: current.shopName,
-        storeId: current.storeId,
-        purchaseNumber: current.purchaseNumber,
-        voidedByUserId: currentUser.id,
-        voidedByName: currentUser.name,
-        voidedAt: now,
+    const linkedDebtId = DebtService.getPurchaseLinkedDebtId(purchaseId);
+    const hasLinkedDebt = db.getDebts().some(d => d.id === linkedDebtId);
+
+    const voidOperations: CloudOperation[] = [
+      {
+        operation: 'DELETE_PURCHASE',
+        entityType: 'PURCHASE',
+        entityId: purchaseId,
+        payload: {
+          id: purchaseId,
+          reason: cleanReason,
+          shopId: current.shopId,
+          shopName: current.shopName,
+          storeId: current.storeId,
+          purchaseNumber: current.purchaseNumber,
+          voidedByUserId: currentUser.id,
+          voidedByName: currentUser.name,
+          voidedAt: now,
+        },
       },
-    });
+      ...(hasLinkedDebt
+        ? [
+            {
+              operation: 'DELETE_DEBT',
+              entityType: 'DEBT',
+              entityId: linkedDebtId,
+              payload: { id: linkedDebtId },
+            },
+          ]
+        : []),
+    ];
+
+    const commit = await SyncService.commitOperations(voidOperations);
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    const reconciled = SyncService.reconcilePurchasePushResult(commit.result);
+    const reconciled = SyncService.reconcilePurchasePushResult(commit.results);
 
     if (!reconciled.reconciledProducts) {
       db.saveProducts(products);
@@ -867,6 +1120,11 @@ export class PurchaseService {
     if (db.getPurchases().some(p => p.id === purchaseId)) {
       const remainingPurchases = db.getPurchases().filter(p => p.id !== purchaseId);
       db.savePurchases(remainingPurchases);
+    }
+
+    if (hasLinkedDebt) {
+      db.deleteDebt(linkedDebtId);
+      NotificationService.syncAutomaticNotifications();
     }
 
     db.addAuditLog({
@@ -1032,6 +1290,11 @@ export class PurchaseService {
       updatedAt: now,
     };
 
+    const linkedDebtSync = this.preparePurchaseDebtSync(updatedPurchase, currentUser, now);
+    if (linkedDebtSync.resolvedPaymentStatus) {
+      updatedPurchase.paymentStatus = linkedDebtSync.resolvedPaymentStatus;
+    }
+
     const resolvedStoreName =
       current.storeName || (targetStore ? targetStore.name : undefined);
 
@@ -1068,6 +1331,7 @@ export class PurchaseService {
         entityId: purchaseId,
         payload: updatedPurchase,
       },
+      ...linkedDebtSync.operations,
     ]);
     if (!commit.success) {
       return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
@@ -1086,6 +1350,7 @@ export class PurchaseService {
       nextPurchases[index] = updatedPurchase;
       db.savePurchases(nextPurchases);
     }
+    linkedDebtSync.applyLocal();
     db.savePurchaseReturns([purchaseReturn, ...db.getPurchaseReturns()]);
 
     db.addAuditLog({

@@ -361,6 +361,10 @@ export const DebtManagement: React.FC = () => {
       const remainingAfter = res.debt.remainingAmount ?? 0;
       const isComplete = remainingAfter <= 0;
 
+      const settledMsg = res.settledPurchase
+        ? ` Purchase ${res.settledPurchase.purchaseNumber} imebadilishwa kuwa Paid in Full.`
+        : '';
+
       addToast({
         type: 'success',
         title: isComplete ? 'Malipo Yamekamilika! 🎉' : 'Malipo ya Awamu Yamepokelewa',
@@ -368,7 +372,7 @@ export const DebtManagement: React.FC = () => {
           ? `Deni la ${payingDebt.debtorName} limelipwa kikamilifu (${formatCurrency(
               payingDebt.amount,
               settings.currencySymbol
-            )}).`
+            )}).${settledMsg}`
           : `Imelipwa ${formatCurrency(paymentAmt, settings.currencySymbol)}. Baki iliyobaki: ${formatCurrency(
               remainingAfter,
               settings.currencySymbol
@@ -461,8 +465,13 @@ export const DebtManagement: React.FC = () => {
 
         {/* Debtor Name */}
         <td className="py-3.5 px-4 font-semibold text-white">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <span>{debt.debtorName}</span>
+            {debt.type === 'THEY_DEMAND' && DebtService.extractPurchaseIdFromDebt(debt) && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[9px] font-bold">
+                Purchase Linked
+              </span>
+            )}
           </div>
           {debt.contact && (
             <div className="flex items-center gap-1 font-mono text-[11px] text-slate-400 font-normal mt-0.5">
