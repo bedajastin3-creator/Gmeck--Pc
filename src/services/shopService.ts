@@ -4,6 +4,7 @@ import { generateUUID } from '../utils/crypto';
 import { getShopAdminShopIds, isPlatformAdmin } from '../utils/permissions';
 import { CloudflareApi } from './cloudflareApi';
 import { CloudOperation, SyncService } from './syncService';
+import { normalizeShopAssistants } from '../../shared/shopAssistants';
 
 export interface ShopFilterOptions {
   status?: 'ALL' | ShopStatus;
@@ -282,6 +283,7 @@ export class ShopService {
         name: normalizedName,
         code: shopData.code ? shopData.code.trim().toUpperCase() : normalizedName.substring(0, 4).toUpperCase(),
         status: shopData.status || 'ACTIVE',
+        assistants: normalizeShopAssistants(shopData.assistants),
         createdAt: now,
         updatedAt: now,
       };
@@ -362,6 +364,10 @@ export class ShopService {
       const updatedShop: Shop = {
         ...current,
         ...updates,
+        assistants:
+          updates.assistants !== undefined
+            ? normalizeShopAssistants(updates.assistants)
+            : current.assistants || [],
         updatedAt: now,
       };
 
@@ -393,6 +399,71 @@ export class ShopService {
       return { success: true, shop: updatedShop };
     } catch (err: any) {
       return { success: false, error: err.message || 'Failed to update shop' };
+    }
+  }
+
+  /**
+   * Platform Admin or Shop Admin manages the list of Shop Assistants (name-only)
+   * available for quick selection on the POS cart for this shop.
+   */
+  public static async setShopAssistants(
+    shopId: string,
+    assistants: string[],
+    currentUser: User
+  ): Promise<{ success: boolean; shop?: Shop; error?: string }> {
+    try {
+      if (!ShopService.canManageShop(currentUser, shopId)) {
+        return {
+          success: false,
+          error: 'Permission Denied: Only Platform Admin or this shop’s Shop Admin can manage Shop Assistants.',
+        };
+      }
+
+      const shops = db.getShops();
+      const index = shops.findIndex(s => s.id === shopId);
+      if (index === -1) {
+        return { success: false, error: 'Shop not found.' };
+      }
+
+      const current = shops[index];
+      const cleanedAssistants = normalizeShopAssistants(assistants);
+      const now = new Date().toISOString();
+
+      const updatedShop: Shop = {
+        ...current,
+        assistants: cleanedAssistants,
+        updatedAt: now,
+      };
+
+      const commit = await SyncService.commitOperation({
+        operation: 'UPDATE_SHOP',
+        entityType: 'SHOP',
+        entityId: updatedShop.id,
+        payload: updatedShop,
+      });
+      if (!commit.success) {
+        return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
+      }
+
+      const nextShops = [...shops];
+      nextShops[index] = updatedShop;
+      db.saveShops(nextShops);
+
+      db.addAuditLog({
+        id: generateUUID(),
+        userId: currentUser.id,
+        userName: currentUser.name,
+        action: 'UPDATE_SHOP_ASSISTANTS',
+        details: `Updated shop assistants for "${updatedShop.name}" (${cleanedAssistants.length} assistant${cleanedAssistants.length === 1 ? '' : 's'})`,
+        entityType: 'SHOP',
+        entityId: updatedShop.id,
+        shopId,
+        timestamp: now,
+      });
+
+      return { success: true, shop: updatedShop };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to update shop assistants.' };
     }
   }
 

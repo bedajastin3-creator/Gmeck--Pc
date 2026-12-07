@@ -1,5 +1,10 @@
 // functions/api/shops.ts
 import { bumpSyncRevision, recordSyncTombstones } from '../../shared/syncWatermark';
+import {
+  ensureShopsAssistantsColumn,
+  hydrateShopRow,
+  serializeShopAssistants,
+} from '../../shared/shopAssistants';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -74,6 +79,7 @@ export async function onRequestGet(context: any) {
   const { request, env } = context;
 
   try {
+    await ensureShopsAssistantsColumn(env.DB);
     const url = new URL(request.url);
     const status = url.searchParams.get('status');
 
@@ -88,7 +94,7 @@ export async function onRequestGet(context: any) {
     query += ' ORDER BY created_at DESC';
 
     const { results } = await env.DB.prepare(query).bind(...params).all();
-    return jsonResponse(results || []);
+    return jsonResponse((results || []).map(hydrateShopRow));
   } catch (error: any) {
     console.error('[GET /api/shops] Error:', error?.message || error);
     return jsonResponse({ error: error?.message || 'Failed to fetch shops' }, 500);
@@ -99,6 +105,7 @@ export async function onRequestPost(context: any) {
   const { request, env } = context;
 
   try {
+    await ensureShopsAssistantsColumn(env.DB);
     const shop = await request.json();
     const id = shop.id || crypto.randomUUID();
     const now = new Date().toISOString();
@@ -107,31 +114,40 @@ export async function onRequestPost(context: any) {
       return jsonResponse({ error: 'Shop name is required' }, 400);
     }
 
+    const existing = await env.DB.prepare('SELECT * FROM shops WHERE id = ?').bind(id).first();
+    const hasAssistantsField =
+      shop.assistants !== undefined || shop.assistants_json !== undefined;
+    const assistantsJson = hasAssistantsField
+      ? serializeShopAssistants(shop.assistants ?? shop.assistants_json)
+      : existing?.assistants ?? existing?.assistants_json ?? '[]';
+
     await env.DB.prepare(`
-      INSERT INTO shops (id, name, code, description, address, phone, status, color, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO shops (id, name, code, description, address, phone, status, color, assistants, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name, code = excluded.code, description = excluded.description,
         address = excluded.address, phone = excluded.phone, status = excluded.status,
-        color = excluded.color, updated_at = excluded.updated_at
+        color = excluded.color, assistants = excluded.assistants,
+        updated_at = excluded.updated_at
     `)
       .bind(
         id,
         String(shop.name).trim(),
-        shop.code || null,
-        shop.description || null,
-        shop.address || null,
-        shop.phone || null,
-        shop.status || 'ACTIVE',
-        shop.color || null,
-        shop.createdAt || shop.created_at || now,
+        shop.code !== undefined ? shop.code || null : existing?.code ?? null,
+        shop.description !== undefined ? shop.description || null : existing?.description ?? null,
+        shop.address !== undefined ? shop.address || null : existing?.address ?? null,
+        shop.phone !== undefined ? shop.phone || null : existing?.phone ?? null,
+        shop.status || existing?.status || 'ACTIVE',
+        shop.color !== undefined ? shop.color || null : existing?.color ?? null,
+        assistantsJson,
+        shop.createdAt || shop.created_at || existing?.created_at || now,
         shop.updatedAt || shop.updated_at || now
       )
       .run();
 
     const saved = await env.DB.prepare('SELECT * FROM shops WHERE id = ?').bind(id).first();
     await bumpSyncRevision(env.DB);
-    return jsonResponse({ success: true, id, shop: saved });
+    return jsonResponse({ success: true, id, shop: saved ? hydrateShopRow(saved) : saved });
   } catch (error: any) {
     console.error('[POST /api/shops] Error:', error?.message || error);
     return jsonResponse({ error: error?.message || 'Failed to save shop' }, 500);
@@ -142,6 +158,7 @@ export async function onRequestPut(context: any) {
   const { request, env } = context;
 
   try {
+    await ensureShopsAssistantsColumn(env.DB);
     const url = new URL(request.url);
     const body = await request.json();
     const id = body.id || url.searchParams.get('id');
@@ -160,10 +177,16 @@ export async function onRequestPut(context: any) {
       return jsonResponse({ error: 'Shop name cannot be empty' }, 400);
     }
 
+    const hasAssistantsField =
+      body.assistants !== undefined || body.assistants_json !== undefined;
+    const assistantsJson = hasAssistantsField
+      ? serializeShopAssistants(body.assistants ?? body.assistants_json)
+      : existing.assistants ?? existing.assistants_json ?? '[]';
+
     const now = new Date().toISOString();
     await env.DB.prepare(`
       UPDATE shops
-      SET name = ?, code = ?, description = ?, address = ?, phone = ?, status = ?, color = ?, updated_at = ?
+      SET name = ?, code = ?, description = ?, address = ?, phone = ?, status = ?, color = ?, assistants = ?, updated_at = ?
       WHERE id = ?
     `)
       .bind(
@@ -174,6 +197,7 @@ export async function onRequestPut(context: any) {
         body.phone !== undefined ? body.phone || null : existing.phone,
         body.status || existing.status || 'ACTIVE',
         body.color !== undefined ? body.color || null : existing.color,
+        assistantsJson,
         now,
         id
       )
@@ -181,7 +205,7 @@ export async function onRequestPut(context: any) {
 
     const saved = await env.DB.prepare('SELECT * FROM shops WHERE id = ?').bind(id).first();
     await bumpSyncRevision(env.DB);
-    return jsonResponse({ success: true, id, shop: saved });
+    return jsonResponse({ success: true, id, shop: saved ? hydrateShopRow(saved) : saved });
   } catch (error: any) {
     console.error('[PUT /api/shops] Error:', error?.message || error);
     return jsonResponse({ error: error?.message || 'Failed to update shop' }, 500);

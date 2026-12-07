@@ -32,6 +32,7 @@ interface Props {
   result: VoiceSaleResult;
   defaultPaymentMethod?: string;
   currencySymbol?: string;
+  isOnline?: boolean;
   onConfirm: (payload: {
     shopId: string | null;
     paymentMethod: string;
@@ -81,6 +82,7 @@ export const VoiceSalePreview: React.FC<Props> = ({
   result,
   defaultPaymentMethod = 'CASH',
   currencySymbol = 'TZS',
+  isOnline = true,
   onConfirm,
   onCancel,
 }) => {
@@ -139,11 +141,11 @@ export const VoiceSalePreview: React.FC<Props> = ({
   );
   const anyBlocked = health.includes('blocked');
   const anyReview  = health.includes('review');
-  const canConfirm = items.length > 0 && !anyBlocked && !!paymentMethod;
+  const canConfirm = isOnline && items.length > 0 && !anyBlocked && !!paymentMethod;
   const needsAttention = anyBlocked || anyReview || result.needsManualReview;
 
   const handleConfirm = async () => {
-    if (!canConfirm || saving) return;
+    if (!canConfirm || !isOnline || saving) return;
     setSaving(true);
     try {
       await onConfirm({
@@ -467,23 +469,31 @@ export const VoiceSalePreview: React.FC<Props> = ({
         </div>
 
         {/* ── Footer ── */}
-        <div className="border-t border-slate-800 bg-slate-950/90 backdrop-blur px-6 py-4 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            {needsAttention ? (
-              <div className="flex items-center gap-1.5 text-xs text-amber-300">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">
-                  {anyBlocked
-                    ? 'Fix blocked items before confirming.'
-                    : 'Review highlighted items before confirming.'}
-                </span>
-              </div>
-            ) : (
-              <div className="text-xs text-slate-500">
-                Ready to save · {items.length} item{items.length === 1 ? '' : 's'}
-              </div>
-            )}
-          </div>
+        <div className="border-t border-slate-800 bg-slate-950/90 backdrop-blur px-6 py-4 space-y-2.5">
+          {!isOnline && (
+            <div className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs font-semibold text-rose-300">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>Hakuna intaneti. Washa intaneti ili kukamilisha mauzo.</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              {needsAttention ? (
+                <div className="flex items-center gap-1.5 text-xs text-amber-300">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {anyBlocked
+                      ? 'Fix blocked items before confirming.'
+                      : 'Review highlighted items before confirming.'}
+                  </span>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-500">
+                  Ready to save · {items.length} item{items.length === 1 ? '' : 's'}
+                </div>
+              )}
+            </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -502,6 +512,7 @@ export const VoiceSalePreview: React.FC<Props> = ({
               <Check className="w-4 h-4" />
               {saving ? 'Saving…' : 'Confirm Sale'}
             </button>
+          </div>
           </div>
         </div>
       </div>

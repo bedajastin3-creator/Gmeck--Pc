@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+// src/components/seller/NewSalePOS.tsx
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   Search,
   Barcode,
@@ -21,28 +22,55 @@ import {
   Mic,
   Square,
   Calendar,
+  Camera,
+  Phone,
+  User as UserIcon,
+  Hash,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SalesService } from '../../services/salesService';
-import { Product, PaymentMethod } from '../../types';
+import { SyncService } from '../../services/syncService';
+import { Product, PaymentMethod, CustomerRecord, CustomerRecordItem, Sale } from '../../types';
 import { formatCurrency } from '../../utils/formatters';
 import { ProductThumbnail } from '../common/ProductThumbnail';
 import { ProductImageViewerModal } from '../common/ProductImageViewerModal';
+import { InAppCameraModal, CameraCapturedPhoto } from '../common/InAppCameraModal';
+import { FullScreenImageLightbox } from '../common/FullScreenImageLightbox';
 import { VoiceSaleService, VoiceSaleResult, VoiceSaleItem } from '../../services/voiceSaleService';
 import { VoiceSalePreview } from '../VoiceSalePreview';
 import { CloudflareApi } from '../../services/cloudflareApi';
-import {
-  canAccessShopAsAdmin,
-  isPlatformAdmin,
-  isShopAdmin,
-} from '../../utils/permissions';
+import { db } from '../../db/storage';
+import { generateUUID } from '../../utils/crypto';
+import { hasAdminAccess, isCustomerDetailsEnabledForShop } from '../../utils/permissions';
 
 const PAGE_SIZE = 15;
+const MAX_PHOTOS_PER_PRODUCT = 3;
+const MAX_TOTAL_CUSTOMER_PHOTOS = 24;
+const POS_DRAFT_STORAGE_KEY = 'diocres_pos_active_draft_v1';
+
+interface CapturedCustomerPhoto {
+  id: string;
+  file: File;
+  previewUrl: string;
+  sizeKb: number;
+  productId?: string;
+  productName?: string;
+}
+
+const formatPhotoSizeKb = (sizeKb: number): string => {
+  if (sizeKb >= 1024) {
+    return `${(sizeKb / 1024).toFixed(1)} MB`;
+  }
+  return `${sizeKb} KB`;
+};
 
 // ─────────────────────────────────────────────────────────────
 // Unit helpers — detect if a product is sold by decimal measure
 // ─────────────────────────────────────────────────────────────
-const DECIMAL_UNIT_REGEX = /(kg|kilogram|g\b|gram|liter|litre|^l$|\bl\b|ml|milliliter|millilitre|meter|mita|metre|^m$|\bm\b|sentimita|cm|oz|lb)/i;
+const DECIMAL_UNIT_REGEX =
+  /(kg|kilogram|g\b|gram|liter|litre|^l$|\bl\b|ml|milliliter|millilitre|meter|mita|metre|^m$|\bm\b|sentimita|cm|oz|lb)/i;
 
 const isDecimalUnit = (unit?: string): boolean => {
   if (!unit) return false;
@@ -83,7 +111,17 @@ interface CartItem {
 }
 
 export const NewSalePOS: React.FC = () => {
-  const { currentUser, dbState, addToast, showReceipt, selectedShopId, currentShop, availableShops } = useApp();
+  const {
+    currentUser,
+    dbState,
+    addToast,
+    showReceipt,
+    selectedShopId,
+    currentShop,
+    availableShops,
+    refreshSettingsFromCloud,
+  } = useApp();
+
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [barcodeInput, setBarcodeInput] = useState('');
@@ -96,66 +134,90 @@ export const NewSalePOS: React.FC = () => {
   const [saleNotes, setSaleNotes] = useState<string>('');
   const [assistantName, setAssistantName] = useState<string>('');
   const [assistantNameError, setAssistantNameError] = useState<boolean>(false);
+  const [customerName, setCustomerName] = useState<string>('');
+  const [customerPhone, setCustomerPhone] = useState<string>('');
+  const [customerVerifyMode, setCustomerVerifyMode] = useState<'PHOTO' | 'IMEI'>('PHOTO');
+  const [customerImei, setCustomerImei] = useState<string>('');
+  const [productImeis, setProductImeis] = useState<Record<string, string>>({});
+  const [customerPhotos, setCustomerPhotos] = useState<CapturedCustomerPhoto[]>([]);
+  const [customerFieldErrors, setCustomerFieldErrors] = useState<{
+    name?: boolean;
+    phone?: boolean;
+    photos?: boolean;
+  }>({});
+  const [isLoadingPhoto, setIsLoadingPhoto] = useState(false);
+  const [isCameraModalOpen, setIsCameraModalOpen] = useState(false);
+  const [cameraTarget, setCameraTarget] = useState<{ productId?: string; productName?: string } | null>(null);
+  const [processingLabel, setProcessingLabel] = useState<string>('');
+  const [previewPhotoIndex, setPreviewPhotoIndex] = useState<number | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [viewingProduct, setViewingProduct] = useState<Product | null>(null);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() => CloudflareApi.isOnline());
+  const [isCheckingConnection, setIsCheckingConnection] = useState<boolean>(false);
+  const draftHydratedRef = useRef(false);
 
-  // Sale Date — always defaults to Today; admins only can switch to a previous date to record missed sales
-  const todayYMD = getLocalTodayYMD();
-  const [saleDate, setSaleDate] = useState<string>(() => getLocalTodayYMD());
-
-  // Voice sale state
-  const [isRecording, setIsRecording] = useState(false);
-  const [isParsingVoice, setIsParsingVoice] = useState(false);
-  const [voiceDraft, setVoiceDraft] = useState<VoiceSaleResult | null>(null);
-  const [voiceWarning, setVoiceWarning] = useState<string | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-
-  // Pagination
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
-
-  // Quick-add search directly inside/above Cart
-  const [cartSearchQuery, setCartSearchQuery] = useState('');
-  const [cartSearchVisibleCount, setCartSearchVisibleCount] = useState(PAGE_SIZE);
-  const cartListRef = useRef<HTMLDivElement>(null);
-  const cartSearchInputRef = useRef<HTMLInputElement>(null);
-  const assistantInputRef = useRef<HTMLInputElement>(null);
-
-  const barcodeInputRef = useRef<HTMLInputElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const settings = dbState.settings;
-
-  const targetShopId =
-    currentShop?.id ||
-    (selectedShopId !== 'ALL' ? selectedShopId : '') ||
-    availableShops[0]?.id ||
-    dbState.shops[0]?.id ||
-    '';
-
-  const resolvedSaleShopId =
-    targetShopId === 'ALL' ? dbState.shops[0]?.id || '' : targetShopId || dbState.shops[0]?.id || '';
-
-  const canSelectSaleDate = Boolean(
-    currentUser &&
-      (isPlatformAdmin(currentUser) ||
-        (resolvedSaleShopId
-          ? canAccessShopAsAdmin(currentUser, resolvedSaleShopId)
-          : isShopAdmin(currentUser)))
-  );
-
-  const effectiveSaleDate = canSelectSaleDate ? saleDate || todayYMD : todayYMD;
-  const isBackdatedSale = canSelectSaleDate && Boolean(saleDate && saleDate < todayYMD);
+  // Enforce Internet Connection for Creating New Sales
+  const verifyInternetConnection = async (showChecking = false): Promise<boolean> => {
+    if (!CloudflareApi.isOnline()) {
+      setIsOnline(false);
+      return false;
+    }
+    if (showChecking) setIsCheckingConnection(true);
+    try {
+      const reachable = await CloudflareApi.checkConnection();
+      const onlineNow = reachable && CloudflareApi.isOnline();
+      setIsOnline(onlineNow);
+      return onlineNow;
+    } finally {
+      if (showChecking) setIsCheckingConnection(false);
+    }
+  };
 
   useEffect(() => {
-    if (!canSelectSaleDate && saleDate !== todayYMD) {
-      setSaleDate(todayYMD);
-    }
-  }, [canSelectSaleDate, saleDate, todayYMD]);
+    verifyInternetConnection(false);
+
+    const handleOnline = () => {
+      setIsOnline(CloudflareApi.isOnline());
+      verifyInternetConnection(false);
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        verifyInternetConnection(false);
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const periodicCheck = window.setInterval(() => {
+      if (!CloudflareApi.isOnline()) {
+        setIsOnline(false);
+      } else {
+        verifyInternetConnection(false);
+      }
+    }, 20000);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(periodicCheck);
+    };
+  }, []);
+
+  // Sale Date — only Admin / Shop Admin can select a previous date; regular sellers always sell on Today
+  const canBackdateSale = Boolean(currentUser && hasAdminAccess(currentUser));
+  const todayYMD = getLocalTodayYMD();
+  const [saleDate, setSaleDate] = useState<string>(() => getLocalTodayYMD());
+  const isBackdatedSale = canBackdateSale && Boolean(saleDate && saleDate < todayYMD);
 
   const handleSaleDateChange = (raw: string) => {
-    if (!canSelectSaleDate) {
+    if (!canBackdateSale) {
       setSaleDate(todayYMD);
       return;
     }
@@ -175,11 +237,212 @@ export const NewSalePOS: React.FC = () => {
     setSaleDate(raw);
   };
 
+  // Voice sale state
+  const [isRecording, setIsRecording] = useState(false);
+  const [isParsingVoice, setIsParsingVoice] = useState(false);
+  const [voiceDraft, setVoiceDraft] = useState<VoiceSaleResult | null>(null);
+  const [voiceWarning, setVoiceWarning] = useState<string | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+
+  // Pagination
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  // Quick-add search directly inside/above Cart + PC input refs
+  const [cartSearchQuery, setCartSearchQuery] = useState('');
+  const [cartSearchVisibleCount, setCartSearchVisibleCount] = useState(PAGE_SIZE);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const cartListRef = useRef<HTMLDivElement>(null);
+  const cartSearchInputRef = useRef<HTMLInputElement>(null);
+  const assistantSelectRef = useRef<HTMLSelectElement>(null);
+  const assistantFieldRef = useRef<HTMLDivElement>(null);
+  const customerNameInputRef = useRef<HTMLInputElement>(null);
+  const customerPhoneInputRef = useRef<HTMLInputElement>(null);
+  const customerImeiInputRef = useRef<HTMLInputElement>(null);
+  const customerPhotosBoxRef = useRef<HTMLDivElement>(null);
+
+  const barcodeInputRef = useRef<HTMLInputElement>(null);
+  const settings = dbState.settings;
+
+  const targetShopId =
+    currentShop?.id ||
+    (selectedShopId !== 'ALL' ? selectedShopId : '') ||
+    availableShops[0]?.id ||
+    currentUser?.assignedShopIds?.[0] ||
+    dbState.shops[0]?.id ||
+    '';
+
+  const cartShopId = cart.find(item => item.product.shopId)?.product.shopId || '';
+
+  const activePosShop = useMemo(() => {
+    if (currentShop?.id) {
+      const live = (dbState.shops || []).find(s => s.id === currentShop.id);
+      if (live) return live;
+    }
+    if (cartShopId) {
+      const byCart = (dbState.shops || []).find(s => s.id === cartShopId);
+      if (byCart) return byCart;
+    }
+    if (targetShopId && targetShopId !== 'ALL') {
+      const found = (dbState.shops || []).find(s => s.id === targetShopId);
+      if (found) return found;
+    }
+    return (dbState.shops || [])[0] || null;
+  }, [dbState.shops, currentShop, cartShopId, targetShopId]);
+
+  const shopAssistants = useMemo(() => {
+    const direct = (activePosShop?.assistants || []).map(n => n.trim()).filter(Boolean);
+    if (direct.length > 0) return direct;
+    if (selectedShopId === 'ALL' && !cartShopId) {
+      const seen = new Set<string>();
+      const pooled: string[] = [];
+      for (const sh of availableShops) {
+        for (const raw of sh.assistants || []) {
+          const name = raw.trim();
+          if (!name) continue;
+          const key = name.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          pooled.push(name);
+        }
+      }
+      return pooled;
+    }
+    return [];
+  }, [activePosShop, selectedShopId, cartShopId, availableShops]);
+
+  const isSalesAssistantRequired =
+    Boolean(settings.enableSalesAssistant) || shopAssistants.length > 0;
+
+  // Keep selected assistant strictly matched to the active shop's registered assistants (selection only)
+  useEffect(() => {
+    if (!assistantName.trim()) return;
+    if (shopAssistants.length === 0) {
+      setAssistantName('');
+      return;
+    }
+    const matched = shopAssistants.find(
+      n => n.toLowerCase() === assistantName.trim().toLowerCase()
+    );
+    if (!matched) {
+      setAssistantName('');
+    } else if (matched !== assistantName) {
+      setAssistantName(matched);
+    }
+  }, [shopAssistants, assistantName]);
+
+  const isCustomerDetailsActive = isCustomerDetailsEnabledForShop(settings, targetShopId);
+
+  // Immediately sync shop settings from cloud on POS open & periodically so Shop Admin toggles apply to all sellers right away
+  useEffect(() => {
+    refreshSettingsFromCloud();
+    const timer = window.setInterval(() => {
+      refreshSettingsFromCloud();
+    }, 15000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetShopId]);
+
   const products = useMemo(() => {
     return dbState.products.filter(
       p => p.status === 'ACTIVE' && (!targetShopId || p.shopId === targetShopId || !p.shopId)
     );
   }, [dbState.products, targetShopId]);
+
+  // Restore active cart + customer draft if browser/session ever reloads
+  useEffect(() => {
+    if (draftHydratedRef.current || dbState.products.length === 0) return;
+    draftHydratedRef.current = true;
+    try {
+      const raw = sessionStorage.getItem(POS_DRAFT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.shopId && targetShopId && parsed.shopId !== targetShopId) return;
+
+      if (Array.isArray(parsed.cart) && parsed.cart.length > 0) {
+        const restoredCart: CartItem[] = [];
+        for (const entry of parsed.cart) {
+          const prod = dbState.products.find(
+            p => p.id === entry.productId && p.status === 'ACTIVE'
+          );
+          if (prod) {
+            restoredCart.push({
+              product: prod,
+              quantity: entry.quantity ?? 1,
+              unitPrice: entry.unitPrice ?? prod.sellingPrice,
+              discount: Number(entry.discount) || 0,
+            });
+          }
+        }
+        if (restoredCart.length > 0) setCart(restoredCart);
+      }
+      if (typeof parsed.customerName === 'string') setCustomerName(parsed.customerName);
+      if (typeof parsed.customerPhone === 'string') setCustomerPhone(parsed.customerPhone);
+      if (parsed.customerVerifyMode === 'IMEI' || parsed.customerVerifyMode === 'PHOTO') {
+        setCustomerVerifyMode(parsed.customerVerifyMode);
+      }
+      if (typeof parsed.customerImei === 'string') setCustomerImei(parsed.customerImei);
+      if (parsed.productImeis && typeof parsed.productImeis === 'object') {
+        setProductImeis(parsed.productImeis);
+      }
+      if (typeof parsed.assistantName === 'string') setAssistantName(parsed.assistantName);
+      if (typeof parsed.paymentMethod === 'string') {
+        setPaymentMethod(parsed.paymentMethod as PaymentMethod);
+      }
+    } catch {
+      // ignore corrupted draft
+    }
+  }, [dbState.products, targetShopId]);
+
+  // Persist compact POS draft to sessionStorage so cart & customer fields survive unexpected reloads
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    try {
+      const hasImeiDraft =
+        customerImei.trim().length > 0 ||
+        Object.values(productImeis).some(v => typeof v === 'string' && v.trim().length > 0);
+      const hasContent =
+        cart.length > 0 ||
+        customerName.trim().length > 0 ||
+        customerPhone.trim().length > 0 ||
+        hasImeiDraft;
+      if (!hasContent) {
+        sessionStorage.removeItem(POS_DRAFT_STORAGE_KEY);
+        return;
+      }
+      const draft = {
+        shopId: targetShopId,
+        cart: cart.map(i => ({
+          productId: i.product.id,
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          discount: i.discount,
+        })),
+        customerName,
+        customerPhone,
+        customerVerifyMode,
+        customerImei,
+        productImeis,
+        assistantName,
+        paymentMethod,
+      };
+      sessionStorage.setItem(POS_DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    } catch {
+      // sessionStorage quota exceeded — keep in memory gracefully
+    }
+  }, [
+    cart,
+    customerName,
+    customerPhone,
+    customerVerifyMode,
+    customerImei,
+    productImeis,
+    assistantName,
+    paymentMethod,
+    targetShopId,
+  ]);
 
   // ─────────────────────────────────────────────────────────────
   // MOST-SELLING RANK MAP
@@ -204,12 +467,11 @@ export const NewSalePOS: React.FC = () => {
   }, [dbState.categories, targetShopId]);
 
   // ─────────────────────────────────────────────────────────────
-  // FILTER + SORT (Only show if there is a search query!)
+  // FILTER + SORT (Only show if there is a search query)
   // ─────────────────────────────────────────────────────────────
   const filteredProducts = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
 
-    // If search is empty, return empty array (hide all products)
     if (!q) return [];
 
     const filtered = products.filter(p => {
@@ -265,7 +527,6 @@ export const NewSalePOS: React.FC = () => {
 
   const visibleProducts = filteredProducts.slice(0, visibleCount);
   const hasMore = filteredProducts.length > visibleCount;
-  const remaining = filteredProducts.length - visibleCount;
 
   const handleSeeMore = () => {
     setIsLoadingMore(true);
@@ -318,7 +579,8 @@ export const NewSalePOS: React.FC = () => {
   }, [subtotal, overallDiscount]);
 
   const parsedTender = parseFloat(amountReceived);
-  const hasWrittenTender = amountReceived.trim() !== '' && Number.isFinite(parsedTender) && parsedTender >= 0;
+  const hasWrittenTender =
+    amountReceived.trim() !== '' && Number.isFinite(parsedTender) && parsedTender >= 0;
   const tenderValue = hasWrittenTender ? parsedTender : totalAmount;
 
   useEffect(() => {
@@ -340,12 +602,10 @@ export const NewSalePOS: React.FC = () => {
       return;
     }
 
-    // Auto-open the cart on smaller viewports so the seller doesn't have to tap manually
     if (window.innerWidth < 1024) {
       setIsMobileCartOpen(true);
     }
 
-    // Clear searches after adding so seller can immediately search for the next item
     setSearchQuery('');
     setCartSearchQuery('');
 
@@ -468,14 +728,23 @@ export const NewSalePOS: React.FC = () => {
   // Voice recording
   // ─────────────────────────────────────────────────────────────
   const startVoiceRecording = async () => {
+    if (!CloudflareApi.isOnline() || !isOnline) {
+      setIsOnline(false);
+      addToast({
+        type: 'error',
+        title: 'Hakuna Intaneti',
+        description: 'Mauzo mapya yamefungwa bila intaneti. Washa intaneti kwanza ili kuuza.',
+      });
+      return;
+    }
     setVoiceWarning(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/mp4')
-        ? 'audio/mp4'
-        : 'audio/webm';
+          ? 'audio/mp4'
+          : 'audio/webm';
       const rec = new MediaRecorder(stream, { mimeType: mime });
       chunksRef.current = [];
 
@@ -640,7 +909,11 @@ export const NewSalePOS: React.FC = () => {
     }
 
     setCart(prev =>
-      prev.map(i => (i.product.id === productId ? { ...i, quantity: String(nextQty === parsed ? rawValue : nextQty) } : i))
+      prev.map(i =>
+        i.product.id === productId
+          ? { ...i, quantity: String(nextQty === parsed ? rawValue : nextQty) }
+          : i
+      )
     );
   };
 
@@ -670,18 +943,352 @@ export const NewSalePOS: React.FC = () => {
 
   const removeFromCart = (productId: string) => {
     setCart(prev => prev.filter(i => i.product.id !== productId));
+    setCustomerPhotos(prev => {
+      prev
+        .filter(p => p.productId === productId)
+        .forEach(p => {
+          try {
+            URL.revokeObjectURL(p.previewUrl);
+          } catch {
+            // ignore
+          }
+        });
+      return prev.filter(p => p.productId !== productId);
+    });
+    setProductImeis(prev => {
+      if (!(productId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[productId];
+      return copy;
+    });
   };
 
-  const clearCart = useCallback(() => {
+  const clearCart = () => {
+    try {
+      sessionStorage.removeItem(POS_DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    customerPhotos.forEach(p => {
+      try {
+        URL.revokeObjectURL(p.previewUrl);
+      } catch {
+        // ignore
+      }
+    });
     setCart([]);
     setOverallDiscount(0);
     setAmountReceived('');
     setSaleNotes('');
     setAssistantName('');
     setAssistantNameError(false);
+    setCustomerName('');
+    setCustomerPhone('');
+    setCustomerVerifyMode('PHOTO');
+    setCustomerImei('');
+    setProductImeis({});
+    setCustomerPhotos([]);
+    setCustomerFieldErrors({});
+    setPreviewPhotoIndex(null);
+    setIsCameraModalOpen(false);
+    setCameraTarget(null);
     setCartSearchQuery('');
     setIsMobileCartOpen(false);
-  }, []);
+  };
+
+  const getProductPhotos = (productId: string) =>
+    customerPhotos.filter(p => p.productId === productId);
+
+  const hasAnyCustomerImei = (): boolean => {
+    if (customerImei.trim().length > 0) return true;
+    return Object.values(productImeis).some(v => typeof v === 'string' && v.trim().length > 0);
+  };
+
+  const openCameraForProduct = (product?: { id: string; name: string }) => {
+    if (isLoadingPhoto || isProcessing) return;
+
+    if (customerPhotos.length >= MAX_TOTAL_CUSTOMER_PHOTOS) {
+      addToast({
+        type: 'warning',
+        title: 'Idadi ya Picha Imekamilika',
+        description: `Upeo wa picha ${MAX_TOTAL_CUSTOMER_PHOTOS} kwa oda moja umefikiwa.`,
+      });
+      return;
+    }
+
+    if (product) {
+      const existingCount = customerPhotos.filter(p => p.productId === product.id).length;
+      if (existingCount >= MAX_PHOTOS_PER_PRODUCT) {
+        addToast({
+          type: 'warning',
+          title: 'Picha za Bidhaa Zimekamilika',
+          description: `${product.name} tayari ina picha ${MAX_PHOTOS_PER_PRODUCT}/${MAX_PHOTOS_PER_PRODUCT}.`,
+        });
+        return;
+      }
+      setCameraTarget({ productId: product.id, productName: product.name });
+    } else {
+      const nextCartItem = cart.find(
+        ci => customerPhotos.filter(p => p.productId === ci.product.id).length < MAX_PHOTOS_PER_PRODUCT
+      );
+      if (cart.length > 0 && !nextCartItem) {
+        addToast({
+          type: 'warning',
+          title: 'Idadi ya Picha Imekamilika',
+          description: `Kila bidhaa kwenye kikapu tayari ina picha ${MAX_PHOTOS_PER_PRODUCT}/${MAX_PHOTOS_PER_PRODUCT}.`,
+        });
+        return;
+      }
+      setCameraTarget(
+        nextCartItem
+          ? { productId: nextCartItem.product.id, productName: nextCartItem.product.name }
+          : null
+      );
+    }
+
+    setIsCameraModalOpen(true);
+  };
+
+  const handleInAppCameraCapture = (captured: CameraCapturedPhoto) => {
+    const target = cameraTarget;
+    setCustomerPhotos(prev => {
+      if (prev.length >= MAX_TOTAL_CUSTOMER_PHOTOS) return prev;
+      const existingForTarget = target?.productId
+        ? prev.filter(p => p.productId === target.productId).length
+        : prev.filter(p => !p.productId).length;
+      if (existingForTarget >= MAX_PHOTOS_PER_PRODUCT) return prev;
+
+      return [
+        ...prev,
+        {
+          id: generateUUID(),
+          file: captured.file,
+          previewUrl: captured.previewUrl,
+          sizeKb: captured.sizeKb,
+          productId: target?.productId,
+          productName: target?.productName,
+        },
+      ];
+    });
+    setCustomerFieldErrors(prev => ({ ...prev, photos: false }));
+  };
+
+  // Attach original image files untouched (NO compression / NO resizing)
+  const handleFallbackPhotoFiles = async (files: FileList) => {
+    if (!files || files.length === 0) return;
+
+    const target = cameraTarget;
+    const totalRemaining = MAX_TOTAL_CUSTOMER_PHOTOS - customerPhotos.length;
+    const targetExistingCount = target?.productId
+      ? customerPhotos.filter(p => p.productId === target.productId).length
+      : customerPhotos.filter(p => !p.productId).length;
+    const targetRemaining = MAX_PHOTOS_PER_PRODUCT - targetExistingCount;
+    const remainingSlots = Math.min(totalRemaining, targetRemaining);
+
+    if (remainingSlots <= 0) {
+      addToast({
+        type: 'warning',
+        title: 'Idadi ya Picha Imekamilika',
+        description: target?.productName
+          ? `Upeo wa picha ${MAX_PHOTOS_PER_PRODUCT} pekee unaruhusiwa kwa "${target.productName}".`
+          : `Upeo wa picha ${MAX_PHOTOS_PER_PRODUCT} pekee unaruhusiwa kwa bidhaa moja.`,
+      });
+      return;
+    }
+
+    const filesToProcess = (Array.from(files) as File[]).slice(0, remainingSlots);
+    setIsLoadingPhoto(true);
+    try {
+      const newlyCaptured: CapturedCustomerPhoto[] = [];
+      for (const rawFile of filesToProcess) {
+        if (!rawFile.type.startsWith('image/')) {
+          throw new Error('Tafadhali chagua au piga faili la picha pekee.');
+        }
+        newlyCaptured.push({
+          id: generateUUID(),
+          file: rawFile,
+          previewUrl: URL.createObjectURL(rawFile),
+          sizeKb: Math.max(1, Math.round(rawFile.size / 1024)),
+          productId: target?.productId,
+          productName: target?.productName,
+        });
+      }
+      setCustomerPhotos(prev => [...prev, ...newlyCaptured].slice(0, MAX_TOTAL_CUSTOMER_PHOTOS));
+      setCustomerFieldErrors(prev => ({ ...prev, photos: false }));
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Hitilafu ya Picha',
+        description: err?.message || 'Imeshindwa kusoma picha iliyochaguliwa.',
+      });
+    } finally {
+      setIsLoadingPhoto(false);
+    }
+  };
+
+  const handleRemoveCustomerPhoto = (photoId: string) => {
+    setCustomerPhotos(prev => {
+      const target = prev.find(p => p.id === photoId);
+      if (target) {
+        try {
+          URL.revokeObjectURL(target.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+      return prev.filter(p => p.id !== photoId);
+    });
+  };
+
+  const validateCustomerDetailsIfEnabled = (): boolean => {
+    if (!isCustomerDetailsActive) return true;
+
+    const cleanName = customerName.trim();
+    const cleanPhone = customerPhone.trim();
+
+    if (!cleanName || !cleanPhone) {
+      setCustomerFieldErrors({
+        name: !cleanName,
+        phone: !cleanPhone,
+      });
+
+      if (!cleanName) {
+        customerNameInputRef.current?.focus();
+        customerNameInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        addToast({
+          type: 'error',
+          title: 'Jina la Mteja Linahitajika',
+          description: 'Tafadhali jaza Jina la Mteja kabla ya kukamilisha mauzo.',
+        });
+      } else if (!cleanPhone) {
+        customerPhoneInputRef.current?.focus();
+        customerPhoneInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        addToast({
+          type: 'error',
+          title: 'Namba ya Simu Inahitajika',
+          description: 'Tafadhali jaza Namba ya Simu ya mteja kabla ya kukamilisha mauzo.',
+        });
+      }
+      return false;
+    }
+
+    setCustomerFieldErrors({});
+    return true;
+  };
+
+  const uploadCustomerPhotosToR2 = async (
+    recordId: string
+  ): Promise<Array<{ url: string; productId?: string }>> => {
+    if (!isCustomerDetailsActive || customerPhotos.length === 0) return [];
+
+    const uploaded: Array<{ url: string; productId?: string }> = [];
+    for (let i = 0; i < customerPhotos.length; i++) {
+      setProcessingLabel(`Inapakia picha halisi ${i + 1}/${customerPhotos.length}...`);
+      const photo = customerPhotos[i];
+      // Upload exact original file without any compression
+      const uploadRes = await CloudflareApi.uploadCustomerPhoto(photo.file, recordId, i);
+      if (!uploadRes?.success || !uploadRes.url) {
+        throw new Error(`Imeshindwa kupakia picha ya ${i + 1} kwenye R2.`);
+      }
+      uploaded.push({ url: uploadRes.url, productId: photo.productId });
+    }
+    return uploaded;
+  };
+
+  const persistCustomerRecordForSale = async (
+    recordId: string,
+    uploadedEntries: Array<{ url: string; productId?: string }>,
+    sale: Sale
+  ): Promise<CustomerRecord | null> => {
+    if (!isCustomerDetailsActive) return null;
+
+    setProcessingLabel('Inahifadhi taarifa za mteja...');
+    const now = new Date().toISOString();
+    const allImageUrls = uploadedEntries.map(e => e.url);
+    const generalImei = customerImei.trim();
+
+    // Map per-product photos, IMEIs & exact sale item metrics
+    const unlinkedUrls = uploadedEntries.filter(e => !e.productId).map(e => e.url);
+    const recordItems: CustomerRecordItem[] = (sale.items || []).map((saleItem, idx) => {
+      const matchedProduct = dbState.products.find(p => p.id === saleItem.productId);
+      const productSpecificUrls = uploadedEntries
+        .filter(e => e.productId === saleItem.productId)
+        .map(e => e.url);
+      const itemImages =
+        productSpecificUrls.length > 0
+          ? productSpecificUrls
+          : idx === 0 && unlinkedUrls.length > 0
+            ? unlinkedUrls
+            : [];
+      const itemImei =
+        (productImeis[saleItem.productId] || '').trim() ||
+        (idx === 0 && generalImei ? generalImei : '') ||
+        undefined;
+
+      return {
+        productId: saleItem.productId,
+        productName: saleItem.productName || matchedProduct?.name || 'Bidhaa',
+        variation: matchedProduct?.variation || undefined,
+        sku: saleItem.sku || matchedProduct?.sku || undefined,
+        unit: matchedProduct?.unit || undefined,
+        quantity: saleItem.quantity,
+        purchasePrice:
+          typeof saleItem.purchasePrice === 'number' && saleItem.purchasePrice > 0
+            ? saleItem.purchasePrice
+            : matchedProduct?.purchasePrice || 0,
+        unitPrice: saleItem.unitPrice,
+        total: saleItem.total,
+        imageUrls: itemImages.slice(0, MAX_PHOTOS_PER_PRODUCT),
+        imei: itemImei,
+      };
+    });
+
+    const combinedImeiList = Array.from(
+      new Set(
+        [
+          generalImei,
+          ...Object.values(productImeis).map(v => (typeof v === 'string' ? v.trim() : '')),
+          ...recordItems.map(it => it.imei || ''),
+        ].filter(Boolean)
+      )
+    );
+    const recordImei = combinedImeiList.join(', ') || undefined;
+
+    const record: CustomerRecord = {
+      id: recordId,
+      customerName: customerName.trim(),
+      phoneNumber: customerPhone.trim(),
+      imageUrls: allImageUrls,
+      imei: recordImei,
+      saleId: sale.id,
+      receiptNumber: sale.receiptNumber,
+      shopId: sale.shopId,
+      shopName: sale.shopName,
+      saleDate: sale.createdAt || now,
+      items: recordItems,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      const apiRes = await CloudflareApi.createCustomerRecord(record);
+      if (!apiRes?.success) {
+        throw new Error(apiRes?.error || 'Imeshindwa kuhifadhi taarifa za mteja.');
+      }
+    } catch {
+      // Fallback to sync push operation if direct endpoint call fails
+      await SyncService.commitOperation({
+        id: generateUUID(),
+        operation: 'CREATE_CUSTOMER_RECORD',
+        entityType: 'CUSTOMER_RECORD',
+        entityId: record.id,
+        payload: record,
+      });
+    }
+
+    db.addCustomerRecord(record);
+    return record;
+  };
 
   const handleCartSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
@@ -737,8 +1344,18 @@ export const NewSalePOS: React.FC = () => {
   // ─────────────────────────────────────────────────────────────
   // Complete Sale
   // ─────────────────────────────────────────────────────────────
-  const handleCompleteSale = useCallback(async () => {
-    if (!currentUser) return;
+  const handleCompleteSale = async () => {
+    if (!currentUser || isProcessing) return;
+
+    if (!CloudflareApi.isOnline() || !isOnline) {
+      setIsOnline(false);
+      addToast({
+        type: 'error',
+        title: 'Hakuna Intaneti',
+        description: 'Huwezi kufanya mauzo mapya bila intaneti. Washa intaneti kwanza ili kuendelea.',
+      });
+      return;
+    }
 
     if (cart.length === 0) {
       addToast({
@@ -749,15 +1366,25 @@ export const NewSalePOS: React.FC = () => {
       return;
     }
 
-    if (Boolean(settings.enableSalesAssistant) && !assistantName.trim()) {
+    if (isSalesAssistantRequired && !assistantName.trim()) {
       setAssistantNameError(true);
-      assistantInputRef.current?.focus();
-      assistantInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      assistantSelectRef.current?.focus();
+      (assistantFieldRef.current || assistantSelectRef.current)?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
       addToast({
         type: 'error',
         title: 'Jina la Muuzaji Linahitajika',
-        description: 'Tafadhali jaza Jina la Muuzaji kabla ya kukamilisha mauzo.',
+        description:
+          shopAssistants.length > 0
+            ? 'Tafadhali chagua Jina la Muuzaji kabla ya kukamilisha mauzo.'
+            : 'Hakuna Shop Assistants waliosajiliwa kwenye duka hili. Muombe Shop Admin awaongeze kwenye Shops.',
       });
+      return;
+    }
+
+    if (!validateCustomerDetailsIfEnabled()) {
       return;
     }
 
@@ -793,66 +1420,106 @@ export const NewSalePOS: React.FC = () => {
         : totalAmount;
 
     setIsProcessing(true);
+    setProcessingLabel('Inahakikisha intaneti...');
 
-    const result = await SalesService.createSale(
-      {
-        shopId: targetShopId === 'ALL' ? (dbState.shops[0]?.id || '') : (targetShopId || dbState.shops[0]?.id || ''),
-        items: cart.map(i => ({
-          productId: i.product.id,
-          quantity: qtyNum(i.quantity),
-          unitPrice: priceNum(i.unitPrice),
-          discount: i.discount,
-        })),
-        paymentMethod,
-        discount: overallDiscount,
-        amountReceived: tender,
-        notes: saleNotes,
-        assistantName: settings.enableSalesAssistant
-          ? assistantName.trim() || undefined
-          : undefined,
-        saleDate: effectiveSaleDate,
-      },
-      currentUser
-    );
+    try {
+      // Double-check live internet reachability before creating any sale
+      const hasLiveInternet = await verifyInternetConnection(false);
+      if (!hasLiveInternet) {
+        addToast({
+          type: 'error',
+          title: 'Hakuna Intaneti',
+          description:
+            'Imeshindwa kuunganisha na intaneti. Mauzo mapya hayawezi kufanywa bila intaneti.',
+        });
+        return;
+      }
 
-    setIsProcessing(false);
+      const customerRecordId = isCustomerDetailsActive ? generateUUID() : '';
+      const uploadedEntries = customerRecordId
+        ? await uploadCustomerPhotosToR2(customerRecordId)
+        : [];
+      setProcessingLabel('Inakamilisha mauzo...');
 
-    if (result.success && result.sale) {
-      addToast({
-        type: 'success',
-        title: isBackdatedSale
-          ? `Sale Recorded (${formatSaleDateFull(effectiveSaleDate)})`
-          : 'Sale Completed Successfully',
-        description: `Receipt #${result.sale.receiptNumber} generated. Inventory updated.`,
-      });
-      showReceipt(result.sale);
-      clearCart();
-    } else {
+      const effectiveDate = canBackdateSale ? saleDate || todayYMD : todayYMD;
+
+      // Customer info is NEVER added to sale notes or All Sales Reports
+      const result = await SalesService.createSale(
+        {
+          shopId:
+            targetShopId === 'ALL'
+              ? dbState.shops[0]?.id || ''
+              : targetShopId || dbState.shops[0]?.id || '',
+          items: cart.map(i => ({
+            productId: i.product.id,
+            quantity: qtyNum(i.quantity),
+            unitPrice: priceNum(i.unitPrice),
+            discount: i.discount,
+          })),
+          paymentMethod,
+          discount: overallDiscount,
+          amountReceived: tender,
+          notes: saleNotes.trim(),
+          assistantName: isSalesAssistantRequired
+            ? assistantName.trim() || undefined
+            : undefined,
+          saleDate: effectiveDate,
+        },
+        currentUser
+      );
+
+      if (result.success && result.sale) {
+        const savedCustomerRecord = customerRecordId
+          ? await persistCustomerRecordForSale(customerRecordId, uploadedEntries, result.sale)
+          : null;
+
+        addToast({
+          type: 'success',
+          title: isBackdatedSale
+            ? `Sale Recorded (${formatSaleDateFull(effectiveDate)})`
+            : 'Sale Completed Successfully',
+          description: savedCustomerRecord
+            ? savedCustomerRecord.imageUrls.length > 0
+              ? `Receipt #${result.sale.receiptNumber} generated. Taarifa za mteja na picha ${savedCustomerRecord.imageUrls.length} zimehifadhiwa.`
+              : savedCustomerRecord.imei
+                ? `Receipt #${result.sale.receiptNumber} generated. Taarifa za mteja na IMEI zimehifadhiwa.`
+                : `Receipt #${result.sale.receiptNumber} generated. Taarifa za mteja zimehifadhiwa.`
+            : `Receipt #${result.sale.receiptNumber} generated. Inventory updated.`,
+        });
+        showReceipt(result.sale);
+        clearCart();
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Sale Failed',
+          description: result.error || 'Could not complete transaction.',
+        });
+      }
+    } catch (err: any) {
       addToast({
         type: 'error',
-        title: 'Sale Failed',
-        description: result.error || 'Could not complete transaction.',
+        title: 'Imeshindwa Kuhifadhi Taarifa za Mteja',
+        description:
+          err?.message ||
+          'Hakikisha una intaneti ili kupakia picha za mteja kwenye server kabla ya kukamilisha mauzo.',
       });
+    } finally {
+      setIsProcessing(false);
+      setProcessingLabel('');
     }
-  }, [
-    currentUser,
-    cart,
-    settings.enableSalesAssistant,
-    assistantName,
-    paymentMethod,
-    hasWrittenTender,
-    parsedTender,
-    totalAmount,
-    targetShopId,
-    dbState.shops,
-    overallDiscount,
-    saleNotes,
-    effectiveSaleDate,
-    isBackdatedSale,
-    addToast,
-    showReceipt,
-    clearCart,
-  ]);
+  };
+
+  // Keep latest handlers accessible for PC keyboard shortcuts without stale closures
+  const latestShortcutsRef = useRef({
+    handleCompleteSale,
+    startVoiceRecording,
+    stopVoiceRecording,
+  });
+  latestShortcutsRef.current = {
+    handleCompleteSale,
+    startVoiceRecording,
+    stopVoiceRecording,
+  };
 
   // ─────────────────────────────────────────────────────────────
   // PC keyboard shortcuts
@@ -877,16 +1544,36 @@ export const NewSalePOS: React.FC = () => {
       }
 
       // Ctrl/Cmd + Enter — complete sale when VoiceSalePreview modal is not open
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !voiceDraft) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key === 'Enter' &&
+        !voiceDraft &&
+        !isCameraModalOpen
+      ) {
         e.preventDefault();
-        handleCompleteSale();
+        void latestShortcutsRef.current.handleCompleteSale();
         return;
       }
 
       // Esc — close preview / clear search
       if (e.key === 'Escape') {
-        if (voiceDraft) { setVoiceDraft(null); return; }
-        if (isViewerOpen) { setIsViewerOpen(false); return; }
+        if (previewPhotoIndex !== null) {
+          setPreviewPhotoIndex(null);
+          return;
+        }
+        if (isCameraModalOpen) {
+          setIsCameraModalOpen(false);
+          setCameraTarget(null);
+          return;
+        }
+        if (voiceDraft) {
+          setVoiceDraft(null);
+          return;
+        }
+        if (isViewerOpen) {
+          setIsViewerOpen(false);
+          return;
+        }
         if (!isInput && searchQuery) setSearchQuery('');
         return;
       }
@@ -894,14 +1581,33 @@ export const NewSalePOS: React.FC = () => {
       // F2 — start/stop voice recording
       if (e.key === 'F2') {
         e.preventDefault();
-        if (isRecording) stopVoiceRecording();
-        else if (!isParsingVoice) startVoiceRecording();
+        if (isRecording) latestShortcutsRef.current.stopVoiceRecording();
+        else if (!isParsingVoice) void latestShortcutsRef.current.startVoiceRecording();
       }
     };
 
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleCompleteSale, voiceDraft, isViewerOpen, searchQuery, isRecording, isParsingVoice]);
+  }, [voiceDraft, isViewerOpen, isCameraModalOpen, previewPhotoIndex, searchQuery, isRecording, isParsingVoice]);
+
+  // Helper to convert VoiceSalePreview items into VoiceSaleItem[]
+  const mapPreviewItemsToDraft = (
+    items: { productId: string; quantity: number; unitPrice: number }[]
+  ): VoiceSaleItem[] =>
+    items.map(i => {
+      const matchedDraftItem = voiceDraft?.draft.items.find(d => d.productId === i.productId);
+      const matchedProduct = products.find(p => p.id === i.productId);
+      return {
+        productId: i.productId,
+        productName: matchedDraftItem?.productName ?? matchedProduct?.name ?? null,
+        quantity: i.quantity,
+        unit: matchedDraftItem?.unit ?? matchedProduct?.unit ?? null,
+        unitPrice: i.unitPrice,
+        inStock: true,
+        stockQty: matchedProduct?.currentStock ?? 0,
+        attributes: {},
+      };
+    });
 
   // Cart Items Component
   const renderCartItemsAndCheckout = () => {
@@ -972,8 +1678,8 @@ export const NewSalePOS: React.FC = () => {
               )}
             </div>
 
-            {/* Calendar Date Picker on Cart Search Bar (Admins only) */}
-            {canSelectSaleDate && (
+            {/* Calendar Date Picker on Cart Search Bar (Admin / Shop Admin only) */}
+            {canBackdateSale && (
               <label
                 title={
                   isBackdatedSale
@@ -986,7 +1692,9 @@ export const NewSalePOS: React.FC = () => {
                     : 'bg-slate-900 hover:bg-slate-800 border-slate-700/90 text-slate-300'
                 }`}
               >
-                <Calendar className={`w-4 h-4 shrink-0 ${isBackdatedSale ? 'text-amber-300' : 'text-blue-400'}`} />
+                <Calendar
+                  className={`w-4 h-4 shrink-0 ${isBackdatedSale ? 'text-amber-300' : 'text-blue-400'}`}
+                />
                 <span className="whitespace-nowrap">
                   {isBackdatedSale ? formatSaleDateChip(saleDate) : 'Today'}
                 </span>
@@ -1026,6 +1734,7 @@ export const NewSalePOS: React.FC = () => {
               </button>
             </div>
           )}
+
           {isSearchingInCart && (
             <div className="flex items-center justify-between mt-1.5 px-0.5 text-[10px] text-slate-400">
               <span className="flex items-center gap-1">
@@ -1167,6 +1876,9 @@ export const NewSalePOS: React.FC = () => {
                   ((referencePrice > 0 && unitPriceNum < referencePrice) ||
                     (sellingRef > 0 && unitPriceNum < sellingRef));
                 const decimalUnit = isDecimalUnit(item.product.unit);
+                const itemPhotos = getProductPhotos(item.product.id);
+                const showProductCamera = isCustomerDetailsActive;
+                const itemPhotoLimitReached = itemPhotos.length >= MAX_PHOTOS_PER_PRODUCT;
 
                 return (
                   <div
@@ -1185,26 +1897,62 @@ export const NewSalePOS: React.FC = () => {
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <h5 className="text-xs font-semibold text-white truncate">{item.product.name}</h5>
+                            <h5 className="text-xs font-semibold text-white truncate">
+                              {item.product.name}
+                            </h5>
                             <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 font-mono">
                               {item.product.sku}
                             </span>
                           </div>
                           <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-0.5 flex-wrap">
                             <span className="font-semibold text-emerald-400 font-mono">
-                              Total: {formatCurrency(qtyNum(item.quantity) * priceNum(item.unitPrice) - item.discount, settings.currencySymbol)}
+                              Total:{' '}
+                              {formatCurrency(
+                                qtyNum(item.quantity) * priceNum(item.unitPrice) - item.discount,
+                                settings.currencySymbol
+                              )}
                             </span>
                           </div>
                         </div>
                       </div>
 
-                      <button
-                        onClick={() => removeFromCart(item.product.id)}
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 shrink-0 transition"
-                        title="Remove item"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {showProductCamera && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openCameraForProduct({
+                                id: item.product.id,
+                                name: item.product.name,
+                              })
+                            }
+                            disabled={itemPhotoLimitReached || isLoadingPhoto || isProcessing}
+                            title={
+                              itemPhotoLimitReached
+                                ? `Picha ${MAX_PHOTOS_PER_PRODUCT}/${MAX_PHOTOS_PER_PRODUCT} zimekamilika kwa bidhaa hii`
+                                : `Piga picha ya ${item.product.name} (${itemPhotos.length}/${MAX_PHOTOS_PER_PRODUCT})`
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[10px] font-semibold transition active:scale-95 disabled:opacity-50 ${
+                              itemPhotos.length > 0
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                                : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-emerald-300 hover:border-emerald-500/40'
+                            }`}
+                          >
+                            <Camera className="w-3.5 h-3.5 shrink-0" />
+                            <span className="font-mono">
+                              {itemPhotos.length}/{MAX_PHOTOS_PER_PRODUCT}
+                            </span>
+                          </button>
+                        )}
+
+                        <button
+                          onClick={() => removeFromCart(item.product.id)}
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 shrink-0 transition"
+                          title="Remove item"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-900">
@@ -1258,6 +2006,55 @@ export const NewSalePOS: React.FC = () => {
                       </div>
                     </div>
 
+                    {showProductCamera && itemPhotos.length > 0 && (
+                      <div className="flex items-center gap-2 pt-1.5 border-t border-slate-900/80 overflow-x-auto">
+                        {itemPhotos.map((photo, pIdx) => (
+                          <div key={photo.id} className="relative shrink-0 group">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const idx = customerPhotos.findIndex(p => p.id === photo.id);
+                                if (idx >= 0) setPreviewPhotoIndex(idx);
+                              }}
+                              className="block rounded-lg overflow-hidden border border-emerald-500/40"
+                              title={`Picha ${pIdx + 1} • ${formatPhotoSizeKb(photo.sizeKb)} (Original)`}
+                            >
+                              <img
+                                src={photo.previewUrl}
+                                alt={`${item.product.name} ${pIdx + 1}`}
+                                className="w-10 h-10 object-cover"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCustomerPhoto(photo.id)}
+                              disabled={isProcessing}
+                              aria-label="Ondoa picha"
+                              className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        ))}
+                        {!itemPhotoLimitReached && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openCameraForProduct({
+                                id: item.product.id,
+                                name: item.product.name,
+                              })
+                            }
+                            disabled={isProcessing}
+                            className="w-10 h-10 rounded-lg border border-dashed border-slate-700 hover:border-emerald-500/60 bg-slate-900/70 text-slate-400 hover:text-emerald-300 flex items-center justify-center shrink-0 transition"
+                            title="Ongeza picha nyingine ya bidhaa hii"
+                          >
+                            <Plus className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     {decimalUnit && (
                       <div className="text-[10px] text-slate-500 italic">
                         Selling by measure — enter decimal quantity (e.g., 0.25, 1.5)
@@ -1277,10 +2074,19 @@ export const NewSalePOS: React.FC = () => {
           </div>
         )}
 
-        {/* Checkout Panel (stays visible; compact on mobile while typing in search so results have full room above keyboard) */}
+        {/* Checkout Panel */}
         {(() => {
-          const isAssistantEnabled = Boolean(settings.enableSalesAssistant);
+          const isAssistantEnabled = isSalesAssistantRequired;
           const isAssistantMissing = isAssistantEnabled && !assistantName.trim();
+          const isCustomerDetailsEnabled = isCustomerDetailsActive;
+          const isCustomerNameMissing = isCustomerDetailsEnabled && !customerName.trim();
+          const isCustomerPhoneMissing = isCustomerDetailsEnabled && !customerPhone.trim();
+          const hasImeiEntered = hasAnyCustomerImei();
+          const isCustomerDetailsMissing = isCustomerNameMissing || isCustomerPhoneMissing;
+          const hasCustomerFieldError = Boolean(
+            (customerFieldErrors.name && isCustomerNameMissing) ||
+              (customerFieldErrors.phone && isCustomerPhoneMissing)
+          );
           const hasValidItems =
             cart.length > 0 &&
             cart.every(
@@ -1288,7 +2094,12 @@ export const NewSalePOS: React.FC = () => {
                 qtyNum(i.quantity) >= minQtyForUnit(i.product.unit) &&
                 priceNum(i.unitPrice) > 0
             );
-          const isCheckoutReady = hasValidItems && !isAssistantMissing && !isProcessing;
+          const isCheckoutReady =
+            isOnline &&
+            hasValidItems &&
+            !isAssistantMissing &&
+            !isCustomerDetailsMissing &&
+            !isProcessing;
           const isTenderBelowTotal =
             paymentMethod === 'CASH' &&
             hasWrittenTender &&
@@ -1296,147 +2107,561 @@ export const NewSalePOS: React.FC = () => {
             tenderValue < totalAmount;
 
           return (
-            <div className={`p-3 sm:p-3.5 bg-slate-950 border-t border-slate-800 space-y-2.5 safe-bottom ${isSearchingInCart ? 'hidden lg:block' : ''}`}>
-              {isAssistantEnabled && (
-                <div>
-                  <label
-                    htmlFor="pos-assistant-name-input"
-                    className={`block text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider mb-1 ${
-                      assistantNameError && isAssistantMissing ? 'text-rose-400' : 'text-slate-400'
-                    }`}
-                  >
-                    Jina la Muuzaji <span className="text-rose-400">*</span>
-                  </label>
-                  <input
-                    ref={assistantInputRef}
-                    id="pos-assistant-name-input"
-                    type="text"
-                    value={assistantName}
-                    onChange={e => {
-                      setAssistantName(e.target.value);
-                      if (assistantNameError && e.target.value.trim()) {
-                        setAssistantNameError(false);
-                      }
-                    }}
-                    placeholder="Jina la Muuzaji..."
-                    autoComplete="off"
-                    className={`w-full rounded-lg px-3 py-2 text-xs text-white focus:outline-none transition ${
-                      assistantNameError && isAssistantMissing
-                        ? 'bg-rose-950/30 border border-rose-500 ring-2 ring-rose-500/40 placeholder-rose-300/70 focus:ring-rose-500'
-                        : 'bg-slate-900 border border-slate-800 placeholder-slate-500 focus:ring-1 focus:ring-blue-500'
-                    }`}
-                  />
-                  {assistantNameError && isAssistantMissing && (
-                    <p className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-rose-400">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      <span>Tafadhali jaza Jina la Muuzaji kabla ya kukamilisha mauzo.</span>
-                    </p>
-                  )}
-                </div>
-              )}
-
-              <div>
-                <span className="block text-[10px] sm:text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
-                  Njia ya Malipo
-                </span>
-                <div className="grid grid-cols-4 gap-1">
-                  {[
-                    { id: 'CASH', label: 'Cash', icon: DollarSign },
-                    { id: 'MOBILE_MONEY', label: 'M-Pesa', icon: Smartphone },
-                    { id: 'CARD', label: 'Card', icon: CreditCard },
-                    { id: 'BANK', label: 'Bank', icon: Landmark },
-                  ].map(m => {
-                    const Icon = m.icon;
-                    const active = paymentMethod === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        id={`pay-method-${m.id}`}
-                        type="button"
-                        onClick={() => setPaymentMethod(m.id as PaymentMethod)}
-                        className={`flex flex-col items-center justify-center py-2 rounded-lg text-[10px] font-semibold border transition active:scale-95 ${
-                          active
-                            ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
-                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+            <div
+              className={`p-3 sm:p-3.5 bg-slate-950 border-t border-slate-800 space-y-2.5 safe-bottom ${isSearchingInCart ? 'hidden lg:block' : ''}`}
+            >
+              <div
+                className={
+                  isCustomerDetailsEnabled
+                    ? 'max-h-[48vh] overflow-y-auto pr-0.5 space-y-2.5'
+                    : 'space-y-2.5'
+                }
+              >
+                {isAssistantEnabled && (
+                  <div ref={assistantFieldRef}>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="pos-assistant-name-select"
+                        className={`block text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider ${
+                          assistantNameError && isAssistantMissing ? 'text-rose-400' : 'text-slate-400'
                         }`}
                       >
-                        <Icon className="w-3.5 h-3.5 mb-0.5" />
-                        <span className="truncate">{m.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {paymentMethod === 'CASH' && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400 text-[11px]">Pesa Iliyopokelewa</span>
-                    <span className="text-slate-500 text-[9px]">Auto-filled with total</span>
-                  </div>
-
-                  <input
-                    id="tender-amount-input"
-                    type="number"
-                    step="any"
-                    min="0"
-                    value={amountReceived}
-                    onChange={e => setAmountReceived(e.target.value)}
-                    className={`w-full bg-slate-900 border rounded-lg px-3 py-2 text-sm font-mono font-bold text-white focus:outline-none focus:ring-1 ${
-                      isTenderBelowTotal
-                        ? 'border-amber-500/60 focus:ring-amber-500'
-                        : 'border-slate-800 focus:ring-blue-500'
-                    }`}
-                  />
-
-                  {isTenderBelowTotal && (
-                    <div className="flex items-center gap-1.5 text-[10px] font-semibold text-amber-300 bg-amber-500/10 px-2 py-1 rounded border border-amber-500/30">
-                      <AlertTriangle className="w-3 h-3 shrink-0" />
-                      <span>Pesa iliyopokelewa ipo chini ya jumla — mauzo yatakubaliwa.</span>
+                        Jina la Muuzaji <span className="text-rose-400">*</span>
+                      </label>
+                      {assistantName && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400 truncate max-w-[60%]">
+                          <CheckCircle className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{assistantName}</span>
+                        </span>
+                      )}
                     </div>
-                  )}
-                </div>
-              )}
 
-              <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 space-y-1 text-xs">
-                <div className="flex justify-between text-slate-400 text-[11px]">
-                  <span>Jumla Ndogo (Subtotal)</span>
-                  <span className="font-mono">{formatCurrency(subtotal, settings.currencySymbol)}</span>
-                </div>
-                {overallDiscount > 0 && (
-                  <div className="flex justify-between text-amber-400 text-[11px]">
-                    <span>Punguzo (Discount)</span>
-                    <span className="font-mono">-{formatCurrency(overallDiscount, settings.currencySymbol)}</span>
+                    <div className="relative">
+                      <UserIcon
+                        className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${
+                          assistantName ? 'text-blue-400' : 'text-slate-400'
+                        }`}
+                      />
+                      <select
+                        ref={assistantSelectRef}
+                        id="pos-assistant-name-select"
+                        value={assistantName}
+                        disabled={shopAssistants.length === 0}
+                        onChange={e => {
+                          setAssistantName(e.target.value);
+                          if (assistantNameError && e.target.value.trim()) {
+                            setAssistantNameError(false);
+                          }
+                        }}
+                        className={`w-full appearance-none rounded-lg pl-8 pr-8 py-2 text-xs font-semibold focus:outline-none transition ${
+                          shopAssistants.length === 0
+                            ? 'bg-slate-900/70 border border-amber-500/40 text-amber-300/80 cursor-not-allowed'
+                            : assistantNameError && isAssistantMissing
+                              ? 'bg-rose-950/30 border border-rose-500 ring-2 ring-rose-500/40 text-rose-200 focus:ring-rose-500 cursor-pointer'
+                              : assistantName
+                                ? 'bg-slate-900 border border-blue-500/60 text-white focus:ring-1 focus:ring-blue-500 cursor-pointer'
+                                : 'bg-slate-900 border border-slate-800 text-slate-400 focus:ring-1 focus:ring-blue-500 cursor-pointer'
+                        }`}
+                      >
+                        <option value="" className="bg-slate-900 text-slate-400">
+                          {shopAssistants.length > 0
+                            ? 'Select...'
+                            : 'Hakuna majina (Ongeza kwenye Shops)'}
+                        </option>
+                        {shopAssistants.map(name => (
+                          <option key={name} value={name} className="bg-slate-900 text-white">
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    </div>
+
+                    {shopAssistants.length === 0 && (
+                      <p className="mt-1 text-[10px] text-amber-400/90">
+                        Shop Admin anapaswa kuongeza majina ya Shop Assistants kwenye Shops ili uchague hapa.
+                      </p>
+                    )}
+
+                    {assistantNameError && isAssistantMissing && shopAssistants.length > 0 && (
+                      <p className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-rose-400">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Tafadhali chagua Jina la Muuzaji kabla ya kukamilisha mauzo.</span>
+                      </p>
+                    )}
                   </div>
                 )}
-                <div className="flex justify-between text-sm sm:text-base font-extrabold text-white pt-1.5 border-t border-slate-800">
-                  <span>JUMLA KUU</span>
-                  <span className="text-emerald-400 font-mono">
-                    {formatCurrency(totalAmount, settings.currencySymbol)}
+
+                <div>
+                  <span className="block text-[10px] sm:text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
+                    Njia ya Malipo
                   </span>
+                  <div className="grid grid-cols-4 gap-1">
+                    {[
+                      { id: 'CASH', label: 'Cash', icon: DollarSign },
+                      { id: 'MOBILE_MONEY', label: 'M-Pesa', icon: Smartphone },
+                      { id: 'CARD', label: 'Card', icon: CreditCard },
+                      { id: 'BANK', label: 'Bank', icon: Landmark },
+                    ].map(m => {
+                      const Icon = m.icon;
+                      const active = paymentMethod === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          id={`pay-method-${m.id}`}
+                          type="button"
+                          onClick={() => setPaymentMethod(m.id as PaymentMethod)}
+                          className={`flex flex-col items-center justify-center py-2 rounded-lg text-[10px] font-semibold border transition active:scale-95 ${
+                            active
+                              ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
+                              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5 mb-0.5" />
+                          <span className="truncate">{m.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Taarifa za Mteja (Enabled from Admin Settings — required after Njia ya Malipo) */}
+                {isCustomerDetailsEnabled && (
+                  <div
+                    ref={customerPhotosBoxRef}
+                    className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] sm:text-[11px] font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
+                        <UserIcon className="w-3.5 h-3.5" />
+                        <span>Taarifa za Mteja</span>
+                        <span className="text-rose-400">*</span>
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
+                          customerPhotos.length > 0 || hasImeiEntered
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-slate-950 text-slate-400 border-slate-800'
+                        }`}
+                      >
+                        {customerVerifyMode === 'IMEI' && customerPhotos.length === 0
+                          ? hasImeiEntered
+                            ? 'IMEI Imewekwa'
+                            : 'IMEI (Hiari)'
+                          : `Picha ${customerPhotos.length}/${
+                              cart.length > 0
+                                ? Math.min(MAX_TOTAL_CUSTOMER_PHOTOS, cart.length * MAX_PHOTOS_PER_PRODUCT)
+                                : MAX_PHOTOS_PER_PRODUCT
+                            } (Hiari)`}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label
+                          htmlFor="pos-customer-name-input"
+                          className={`block text-[10px] font-semibold mb-1 ${
+                            customerFieldErrors.name && isCustomerNameMissing
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          Jina la Mteja <span className="text-rose-400">*</span>
+                        </label>
+                        <div className="relative">
+                          <UserIcon className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            ref={customerNameInputRef}
+                            id="pos-customer-name-input"
+                            type="text"
+                            value={customerName}
+                            onChange={e => {
+                              setCustomerName(e.target.value);
+                              if (customerFieldErrors.name && e.target.value.trim()) {
+                                setCustomerFieldErrors(prev => ({ ...prev, name: false }));
+                              }
+                            }}
+                            placeholder="Jina la mteja..."
+                            autoComplete="off"
+                            className={`w-full rounded-lg pl-8 pr-2.5 py-2 text-xs text-white focus:outline-none transition ${
+                              customerFieldErrors.name && isCustomerNameMissing
+                                ? 'bg-rose-950/30 border border-rose-500 ring-2 ring-rose-500/40 placeholder-rose-300/70'
+                                : 'bg-slate-950 border border-slate-800 placeholder-slate-500 focus:ring-1 focus:ring-emerald-500'
+                            }`}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="pos-customer-phone-input"
+                          className={`block text-[10px] font-semibold mb-1 ${
+                            customerFieldErrors.phone && isCustomerPhoneMissing
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          Namba ya Simu <span className="text-rose-400">*</span>
+                        </label>
+                        <div className="relative">
+                          <Phone className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            ref={customerPhoneInputRef}
+                            id="pos-customer-phone-input"
+                            type="tel"
+                            inputMode="tel"
+                            value={customerPhone}
+                            onChange={e => {
+                              setCustomerPhone(e.target.value);
+                              if (customerFieldErrors.phone && e.target.value.trim()) {
+                                setCustomerFieldErrors(prev => ({ ...prev, phone: false }));
+                              }
+                            }}
+                            placeholder="0712 345 678"
+                            autoComplete="off"
+                            className={`w-full rounded-lg pl-8 pr-2.5 py-2 text-xs text-white font-mono focus:outline-none transition ${
+                              customerFieldErrors.phone && isCustomerPhoneMissing
+                                ? 'bg-rose-950/30 border border-rose-500 ring-2 ring-rose-500/40 placeholder-rose-300/70'
+                                : 'bg-slate-950 border border-slate-800 placeholder-slate-500 focus:ring-1 focus:ring-emerald-500'
+                            }`}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Verification Mode Switcher: Piga Picha OR Andika IMEI */}
+                    <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-950 border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setCustomerVerifyMode('PHOTO')}
+                        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-[11px] font-semibold transition ${
+                          customerVerifyMode === 'PHOTO'
+                            ? 'bg-emerald-600 text-white shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Camera className="w-3.5 h-3.5 shrink-0" />
+                        <span>Piga Picha</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCustomerVerifyMode('IMEI')}
+                        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-[11px] font-semibold transition ${
+                          customerVerifyMode === 'IMEI'
+                            ? 'bg-emerald-600 text-white shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Hash className="w-3.5 h-3.5 shrink-0" />
+                        <span>Andika IMEI</span>
+                      </button>
+                    </div>
+
+                    {customerVerifyMode === 'IMEI' ? (
+                      <div className="space-y-2">
+                        {cart.length <= 1 ? (
+                          <div>
+                            <label
+                              htmlFor="pos-customer-imei-input"
+                              className="block text-[10px] font-semibold mb-1 text-slate-400"
+                            >
+                              Namba ya IMEI / Serial {cart[0] ? `(${cart[0].product.name})` : ''}{' '}
+                              <span className="text-slate-500 font-normal">(Hiari)</span>
+                            </label>
+                            <div className="relative">
+                              <Hash className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                              <input
+                                ref={customerImeiInputRef}
+                                id="pos-customer-imei-input"
+                                type="text"
+                                value={
+                                  cart[0]
+                                    ? (productImeis[cart[0].product.id] ?? customerImei)
+                                    : customerImei
+                                }
+                                onChange={e => {
+                                  const val = e.target.value;
+                                  setCustomerImei(val);
+                                  if (cart[0]) {
+                                    setProductImeis(prev => ({
+                                      ...prev,
+                                      [cart[0].product.id]: val,
+                                    }));
+                                  }
+                                }}
+                                placeholder="Mfano: 356938035643809 (Hiari)"
+                                autoComplete="off"
+                                className="w-full rounded-lg pl-8 pr-2.5 py-2 text-xs text-white font-mono focus:outline-none transition bg-slate-950 border border-slate-800 placeholder-slate-500 focus:ring-1 focus:ring-emerald-500"
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <div className="text-[10px] font-semibold text-slate-400">
+                              Andika IMEI / Serial kwa kila bidhaa (Hiari):
+                            </div>
+                            {cart.map((ci, idx) => (
+                              <div key={ci.product.id} className="space-y-0.5">
+                                <label className="block text-[10px] font-medium text-slate-300 truncate">
+                                  {idx + 1}. {ci.product.name}
+                                </label>
+                                <div className="relative">
+                                  <Hash className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                  <input
+                                    ref={idx === 0 ? customerImeiInputRef : undefined}
+                                    type="text"
+                                    value={productImeis[ci.product.id] || ''}
+                                    onChange={e => {
+                                      const val = e.target.value;
+                                      setProductImeis(prev => ({
+                                        ...prev,
+                                        [ci.product.id]: val,
+                                      }));
+                                    }}
+                                    placeholder={`IMEI ya ${ci.product.name} (Hiari)...`}
+                                    autoComplete="off"
+                                    className="w-full rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-white font-mono focus:outline-none transition bg-slate-950 border border-slate-800 placeholder-slate-500 focus:ring-1 focus:ring-emerald-500"
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      /* In-App Camera Trigger (uploads exact original image — NO compression) */
+                      <div>
+                        {(() => {
+                          const maxAllowedForCart = Math.min(
+                            MAX_TOTAL_CUSTOMER_PHOTOS,
+                            Math.max(1, cart.length) * MAX_PHOTOS_PER_PRODUCT
+                          );
+                          const allSlotsFull = customerPhotos.length >= maxAllowedForCart;
+                          return (
+                            <>
+                              <button
+                                id="pos-customer-camera-btn"
+                                type="button"
+                                disabled={allSlotsFull || isLoadingPhoto || isProcessing}
+                                onClick={() => openCameraForProduct()}
+                                className={`w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold border transition active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed ${
+                                  allSlotsFull
+                                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                                    : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-200'
+                                }`}
+                              >
+                                {isLoadingPhoto ? (
+                                  <>
+                                    <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+                                    <span>Inapakia picha...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Camera className="w-4 h-4 text-emerald-400 shrink-0" />
+                                    <span>
+                                      {allSlotsFull
+                                        ? `Picha ${customerPhotos.length}/${maxAllowedForCart} Zimekamilika`
+                                        : customerPhotos.length === 0
+                                          ? `Piga Picha ya Bidhaa (Hiari · hadi ${MAX_PHOTOS_PER_PRODUCT}/bidhaa)`
+                                          : `Piga Picha Nyingine (${customerPhotos.length}/${maxAllowedForCart})`}
+                                    </span>
+                                  </>
+                                )}
+                              </button>
+
+                              {cart.length > 1 && (
+                                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                  {cart.map(ci => {
+                                    const count = getProductPhotos(ci.product.id).length;
+                                    const full = count >= MAX_PHOTOS_PER_PRODUCT;
+                                    return (
+                                      <button
+                                        key={ci.product.id}
+                                        type="button"
+                                        disabled={full || isLoadingPhoto || isProcessing}
+                                        onClick={() =>
+                                          openCameraForProduct({
+                                            id: ci.product.id,
+                                            name: ci.product.name,
+                                          })
+                                        }
+                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-semibold transition max-w-full disabled:opacity-50 ${
+                                          count > 0
+                                            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-emerald-500/40'
+                                        }`}
+                                      >
+                                        <Camera className="w-3 h-3 shrink-0 text-emerald-400" />
+                                        <span className="truncate max-w-[115px]">{ci.product.name}</span>
+                                        <span className="font-mono opacity-80">
+                                          ({count}/{MAX_PHOTOS_PER_PRODUCT})
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
+
+                    {/* Captured original product pictures arranged vertically down */}
+                    {customerPhotos.length > 0 && (
+                      <div className="mt-2 space-y-1.5">
+                        {customerPhotos.map((photo, index) => (
+                          <div
+                            key={photo.id}
+                            className="flex items-center justify-between gap-2.5 p-1.5 rounded-lg bg-slate-950 border border-slate-800"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setPreviewPhotoIndex(index)}
+                              className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                              title="Bonyeza kuona picha kubwa (Full Screen)"
+                            >
+                              <img
+                                src={photo.previewUrl}
+                                alt={
+                                  photo.productName
+                                    ? `${photo.productName} - Picha ${index + 1}`
+                                    : `Picha ya ${index + 1}`
+                                }
+                                className="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-white truncate">
+                                  {photo.productName ? photo.productName : `Picha ya ${index + 1}`}
+                                </div>
+                                <div className="text-[10px] text-slate-400 flex items-center gap-1.5">
+                                  <span>Picha #{index + 1}</span>
+                                  <span>·</span>
+                                  <span className="font-mono">{formatPhotoSizeKb(photo.sizeKb)}</span>
+                                  <span className="text-emerald-400 font-semibold">· Original</span>
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCustomerPhoto(photo.id)}
+                              disabled={isProcessing}
+                              aria-label={`Ondoa picha ya ${index + 1}`}
+                              className="p-1.5 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition shrink-0 disabled:opacity-40"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {paymentMethod === 'CASH' && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400 text-[11px]">Pesa Iliyopokelewa</span>
+                      <span className="text-slate-500 text-[9px]">Auto-filled with total</span>
+                    </div>
+
+                    <input
+                      id="tender-amount-input"
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={amountReceived}
+                      onChange={e => setAmountReceived(e.target.value)}
+                      className={`w-full bg-slate-900 border rounded-lg px-3 py-2 text-sm font-mono font-bold text-white focus:outline-none focus:ring-1 ${
+                        isTenderBelowTotal
+                          ? 'border-amber-500/60 focus:ring-amber-500'
+                          : 'border-slate-800 focus:ring-blue-500'
+                      }`}
+                    />
+
+                    {isTenderBelowTotal && (
+                      <div className="flex items-center gap-1.5 text-[10px] font-semibold text-amber-300 bg-amber-500/10 px-2 py-1 rounded border border-amber-500/30">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Pesa iliyopokelewa ipo chini ya jumla — mauzo yatakubaliwa.</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 space-y-1 text-xs">
+                  <div className="flex justify-between text-slate-400 text-[11px]">
+                    <span>Jumla Ndogo (Subtotal)</span>
+                    <span className="font-mono">{formatCurrency(subtotal, settings.currencySymbol)}</span>
+                  </div>
+                  {overallDiscount > 0 && (
+                    <div className="flex justify-between text-amber-400 text-[11px]">
+                      <span>Punguzo (Discount)</span>
+                      <span className="font-mono">
+                        -{formatCurrency(overallDiscount, settings.currencySymbol)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-sm sm:text-base font-extrabold text-white pt-1.5 border-t border-slate-800">
+                    <span>JUMLA KUU</span>
+                    <span className="text-emerald-400 font-mono">
+                      {formatCurrency(totalAmount, settings.currencySymbol)}
+                    </span>
+                  </div>
                 </div>
               </div>
+
+              {!isOnline && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <WifiOff className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span className="truncate font-semibold">
+                      Hakuna intaneti — Mauzo mapya yamefungwa.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => verifyInternetConnection(true)}
+                    disabled={isCheckingConnection}
+                    className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-100 text-[11px] font-semibold transition disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isCheckingConnection ? 'animate-spin' : ''}`} />
+                    <span>Jaribu Tena</span>
+                  </button>
+                </div>
+              )}
 
               <button
                 id="complete-sale-btn"
                 onClick={handleCompleteSale}
-                disabled={cart.length === 0 || isProcessing}
+                disabled={!isOnline || cart.length === 0 || isProcessing}
                 title="Kamilisha Mauzo (Ctrl+Enter)"
                 className={`w-full py-3 rounded-xl font-bold text-sm shadow-xl transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 ${
-                  isCheckoutReady
-                    ? isBackdatedSale
-                      ? 'bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white shadow-amber-600/25'
-                      : 'bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white shadow-blue-600/25'
-                    : assistantNameError && isAssistantMissing
-                      ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-rose-600/25'
-                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'
+                  !isOnline
+                    ? 'bg-slate-800 text-rose-300 border border-rose-500/40'
+                    : isCheckoutReady
+                      ? isBackdatedSale
+                        ? 'bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white shadow-amber-600/25'
+                        : 'bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white shadow-blue-600/25'
+                      : (assistantNameError && isAssistantMissing) || hasCustomerFieldError
+                        ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-rose-600/25'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'
                 }`}
               >
-                <CheckCircle className="w-5 h-5" />
+                {!isOnline ? (
+                  <WifiOff className="w-5 h-5 text-rose-400" />
+                ) : isProcessing ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <CheckCircle className="w-5 h-5" />
+                )}
                 <span>
-                  {isBackdatedSale
-                    ? `Kamilisha Mauzo (${formatSaleDateChip(saleDate)} • ${formatCurrency(totalAmount, settings.currencySymbol)})`
-                    : `Kamilisha Mauzo (${formatCurrency(totalAmount, settings.currencySymbol)})`}
+                  {!isOnline
+                    ? 'Hakuna Intaneti — Washa Intaneti Kufanya Mauzo'
+                    : isProcessing && processingLabel
+                      ? processingLabel
+                      : isBackdatedSale
+                        ? `Kamilisha Mauzo (${formatSaleDateChip(saleDate)} • ${formatCurrency(totalAmount, settings.currencySymbol)})`
+                        : `Kamilisha Mauzo (${formatCurrency(totalAmount, settings.currencySymbol)})`}
                 </span>
               </button>
             </div>
@@ -1447,7 +2672,10 @@ export const NewSalePOS: React.FC = () => {
   };
 
   return (
-    <div id="pos-terminal" className="flex-1 flex flex-col lg:flex-row overflow-hidden bg-slate-950 text-slate-100 select-none relative">
+    <div
+      id="pos-terminal"
+      className="flex-1 flex flex-col lg:flex-row overflow-hidden bg-slate-950 text-slate-100 select-none relative"
+    >
       {/* Left / Main: Product Catalog & Search */}
       <div className="flex-1 flex flex-col border-r border-slate-800 overflow-hidden">
         <div className="p-2.5 sm:p-3.5 bg-slate-900 border-b border-slate-800 space-y-2">
@@ -1465,8 +2693,8 @@ export const NewSalePOS: React.FC = () => {
               />
             </div>
 
-            {/* Sale Date Calendar Picker (Admins only; defaults to Today) */}
-            {canSelectSaleDate && (
+            {/* Sale Date Calendar Picker (Admin / Shop Admin only — hidden for regular sellers) */}
+            {canBackdateSale && (
               <label
                 id="pos-sale-date-picker"
                 title={
@@ -1480,7 +2708,9 @@ export const NewSalePOS: React.FC = () => {
                     : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
                 }`}
               >
-                <Calendar className={`w-4 h-4 shrink-0 ${isBackdatedSale ? 'text-amber-300' : 'text-blue-400'}`} />
+                <Calendar
+                  className={`w-4 h-4 shrink-0 ${isBackdatedSale ? 'text-amber-300' : 'text-blue-400'}`}
+                />
                 <span className="hidden sm:inline whitespace-nowrap">
                   {isBackdatedSale ? formatSaleDateChip(saleDate) : 'Today'}
                 </span>
@@ -1511,8 +2741,14 @@ export const NewSalePOS: React.FC = () => {
             <button
               type="button"
               onClick={isRecording ? stopVoiceRecording : startVoiceRecording}
-              disabled={isParsingVoice}
-              title={isRecording ? 'Stop recording (F2)' : 'Speak the sale (F2)'}
+              disabled={isParsingVoice || (!isRecording && !isOnline)}
+              title={
+                !isOnline
+                  ? 'Hakuna intaneti — washa intaneti ili kuuza'
+                  : isRecording
+                    ? 'Stop recording (F2)'
+                    : 'Speak the sale (F2)'
+              }
               className={`p-2 rounded-xl border transition active:scale-95 disabled:opacity-50 shrink-0 ${
                 isRecording
                   ? 'bg-blue-500 border-blue-300 text-white animate-pulse ring-2 ring-blue-400/50 shadow-lg shadow-blue-500/30'
@@ -1550,6 +2786,31 @@ export const NewSalePOS: React.FC = () => {
             </form>
           </div>
 
+          {/* Offline Sales Lock Banner */}
+          {!isOnline && (
+            <div
+              id="pos-offline-lock-banner"
+              className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs animate-in fade-in"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <WifiOff className="w-4 h-4 text-rose-400 shrink-0" />
+                <span className="truncate">
+                  <strong className="text-rose-100">Hakuna Intaneti:</strong> Mauzo mapya yamefungwa.
+                  Washa intaneti (Data/Wi-Fi) ili kuuza.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => verifyInternetConnection(true)}
+                disabled={isCheckingConnection}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-100 text-[11px] font-semibold transition disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingConnection ? 'animate-spin' : ''}`} />
+                <span>{isCheckingConnection ? 'Inakagua...' : 'Angalia Tena'}</span>
+              </button>
+            </div>
+          )}
+
           {/* Backdated Sale Notice Banner */}
           {isBackdatedSale && (
             <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs animate-in fade-in">
@@ -1571,7 +2832,10 @@ export const NewSalePOS: React.FC = () => {
           )}
 
           {showMobileBarcode && (
-            <form onSubmit={handleBarcodeSubmit} className="lg:hidden flex items-center gap-2 animate-in fade-in">
+            <form
+              onSubmit={handleBarcodeSubmit}
+              className="lg:hidden flex items-center gap-2 animate-in fade-in"
+            >
               <div className="relative flex-1">
                 <Barcode className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                 <input
@@ -1583,7 +2847,10 @@ export const NewSalePOS: React.FC = () => {
                   autoFocus
                 />
               </div>
-              <button type="submit" className="px-3 py-2 bg-emerald-600 text-white text-xs font-semibold rounded-xl">
+              <button
+                type="submit"
+                className="px-3 py-2 bg-emerald-600 text-white text-xs font-semibold rounded-xl"
+              >
                 Scan
               </button>
             </form>
@@ -1638,7 +2905,8 @@ export const NewSalePOS: React.FC = () => {
               <TrendingUp className="w-3 h-3 text-emerald-400 shrink-0" />
               <span className="truncate">
                 Found{' '}
-                <span className="text-slate-300 font-semibold">{filteredProducts.length}</span> matches for "{searchQuery}"
+                <span className="text-slate-300 font-semibold">{filteredProducts.length}</span>{' '}
+                matches for "{searchQuery}"
               </span>
             </div>
           )}
@@ -1665,7 +2933,8 @@ export const NewSalePOS: React.FC = () => {
               <div className="space-y-2 w-full">
                 {visibleProducts.map(product => {
                   const isOutOfStock = product.currentStock <= 0;
-                  const isLowStock = product.currentStock > 0 && product.currentStock <= product.minStock;
+                  const isLowStock =
+                    product.currentStock > 0 && product.currentStock <= product.minStock;
                   const unitsSold = salesCountMap.get(product.id) || 0;
                   const decimalUnit = isDecimalUnit(product.unit);
 
@@ -1684,11 +2953,16 @@ export const NewSalePOS: React.FC = () => {
                         <ProductThumbnail
                           product={product}
                           size="sm"
-                          onClick={() => { setViewingProduct(product); setIsViewerOpen(true); }}
+                          onClick={() => {
+                            setViewingProduct(product);
+                            setIsViewerOpen(true);
+                          }}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <h4 className="text-sm font-semibold text-white truncate">{product.name}</h4>
+                            <h4 className="text-sm font-semibold text-white truncate">
+                              {product.name}
+                            </h4>
                             {unitsSold > 0 && (
                               <span
                                 className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 font-bold shrink-0"
@@ -1701,8 +2975,18 @@ export const NewSalePOS: React.FC = () => {
                           <div className="flex items-center gap-3 text-xs text-slate-400 mt-1 flex-wrap">
                             <span className="font-mono">{product.sku}</span>
                             <span className="text-slate-600">•</span>
-                            <span className={isOutOfStock ? 'text-rose-400 font-bold' : isLowStock ? 'text-amber-400 font-bold' : ''}>
-                              {isOutOfStock ? 'Out of Stock' : `${product.currentStock} ${product.unit} left`}
+                            <span
+                              className={
+                                isOutOfStock
+                                  ? 'text-rose-400 font-bold'
+                                  : isLowStock
+                                    ? 'text-amber-400 font-bold'
+                                    : ''
+                              }
+                            >
+                              {isOutOfStock
+                                ? 'Out of Stock'
+                                : `${product.currentStock} ${product.unit} left`}
                             </span>
                           </div>
                         </div>
@@ -1714,7 +2998,9 @@ export const NewSalePOS: React.FC = () => {
                             {formatCurrency(product.sellingPrice, settings.currencySymbol)}
                           </span>
                           {decimalUnit && (
-                            <div className="text-[9px] text-slate-500 font-normal">per {product.unit}</div>
+                            <div className="text-[9px] text-slate-500 font-normal">
+                              per {product.unit}
+                            </div>
                           )}
                         </div>
                         <div className="w-8 h-8 rounded-lg bg-blue-600/20 group-hover:bg-blue-600 flex items-center justify-center text-blue-300 group-hover:text-white transition">
@@ -1730,7 +3016,8 @@ export const NewSalePOS: React.FC = () => {
               {filteredProducts.length > PAGE_SIZE && (
                 <div className="mt-4 pt-4 border-t border-slate-800/60 w-full flex items-center justify-between">
                   <div className="text-[11px] text-slate-500">
-                    Showing {Math.min(visibleCount, filteredProducts.length)} of {filteredProducts.length}
+                    Showing {Math.min(visibleCount, filteredProducts.length)} of{' '}
+                    {filteredProducts.length}
                   </div>
                   <div className="flex items-center gap-2">
                     {visibleCount > PAGE_SIZE && (
@@ -1747,7 +3034,11 @@ export const NewSalePOS: React.FC = () => {
                         disabled={isLoadingMore}
                         className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow transition disabled:opacity-60"
                       >
-                        {isLoadingMore ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        {isLoadingMore ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
                         <span>More</span>
                       </button>
                     )}
@@ -1823,81 +3114,179 @@ export const NewSalePOS: React.FC = () => {
           result={voiceDraft}
           defaultPaymentMethod={paymentMethod}
           currencySymbol={settings.currencySymbol}
+          isOnline={isOnline}
           onCancel={() => setVoiceDraft(null)}
           onConfirm={async payload => {
             if (!currentUser) return;
-            if (Boolean(settings.enableSalesAssistant) && !assistantName.trim()) {
-              addDraftToCart(
-                payload.items.map(i => ({
-                  productId: i.productId,
-                  productName: null,
-                  quantity: i.quantity,
-                  unit: null,
-                  unitPrice: i.unitPrice,
-                  inStock: true,
-                  stockQty: 0,
-                  attributes: {},
-                }))
-              );
+            if (!CloudflareApi.isOnline() || !isOnline) {
+              setIsOnline(false);
+              addToast({
+                type: 'error',
+                title: 'Hakuna Intaneti',
+                description:
+                  'Huwezi kukamilisha mauzo mapya bila intaneti. Washa intaneti kwanza.',
+              });
+              return;
+            }
+            if (isSalesAssistantRequired && !assistantName.trim()) {
+              addDraftToCart(mapPreviewItemsToDraft(payload.items));
               setPaymentMethod(payload.paymentMethod as PaymentMethod);
               setVoiceDraft(null);
               if (window.innerWidth < 1024) setIsMobileCartOpen(true);
               setAssistantNameError(true);
               window.setTimeout(() => {
-                assistantInputRef.current?.focus();
-                assistantInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                assistantSelectRef.current?.focus();
+                (assistantFieldRef.current || assistantSelectRef.current)?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'center',
+                });
               }, 120);
               addToast({
                 type: 'error',
                 title: 'Jina la Muuzaji Linahitajika',
-                description: 'Tafadhali jaza Jina la Muuzaji kabla ya kukamilisha mauzo.',
+                description:
+                  shopAssistants.length > 0
+                    ? 'Tafadhali chagua Jina la Muuzaji kabla ya kukamilisha mauzo.'
+                    : 'Hakuna Shop Assistants waliosajiliwa kwenye duka hili. Muombe Shop Admin awaongeze kwenye Shops.',
               });
               return;
             }
 
-            const salePayload = {
-              shopId: targetShopId === 'ALL' ? (dbState.shops[0]?.id || '') : (targetShopId || dbState.shops[0]?.id || ''),
-              items: payload.items.map(i => ({
-                productId: i.productId,
-                quantity: i.quantity,
-                unitPrice: i.unitPrice,
-                discount: 0,
-              })),
-              paymentMethod: payload.paymentMethod as PaymentMethod,
-              discount: 0,
-              amountReceived: payload.items.reduce((sum, i) => sum + (i.unitPrice * i.quantity), 0),
-              notes: 'Voice AI Sale',
-              assistantName: settings.enableSalesAssistant
-                ? assistantName.trim() || undefined
-                : undefined,
-              saleDate: effectiveSaleDate,
-            };
+            if (
+              isCustomerDetailsActive &&
+              (!customerName.trim() || !customerPhone.trim())
+            ) {
+              addDraftToCart(mapPreviewItemsToDraft(payload.items));
+              setPaymentMethod(payload.paymentMethod as PaymentMethod);
+              setVoiceDraft(null);
+              if (window.innerWidth < 1024) setIsMobileCartOpen(true);
+              window.setTimeout(() => {
+                validateCustomerDetailsIfEnabled();
+              }, 120);
+              return;
+            }
 
             setIsProcessing(true);
+            setProcessingLabel('Inahakikisha intaneti...');
 
-            const result = await SalesService.createSale(salePayload, currentUser);
+            try {
+              const hasLiveInternet = await verifyInternetConnection(false);
+              if (!hasLiveInternet) {
+                addToast({
+                  type: 'error',
+                  title: 'Hakuna Intaneti',
+                  description:
+                    'Imeshindwa kuunganisha na intaneti. Mauzo mapya hayawezi kufanywa bila intaneti.',
+                });
+                return;
+              }
 
-            setIsProcessing(false);
-            setVoiceDraft(null);
+              const customerRecordId = isCustomerDetailsActive ? generateUUID() : '';
+              const uploadedEntries = customerRecordId
+                ? await uploadCustomerPhotosToR2(customerRecordId)
+                : [];
+              setProcessingLabel('Inakamilisha mauzo...');
 
-            if (result.success && result.sale) {
-              addToast({
-                type: 'success',
-                title: isBackdatedSale
-                  ? `Sale Recorded (${formatSaleDateFull(effectiveSaleDate)})`
-                  : 'Sale Completed Successfully',
-                description: `Receipt #${result.sale.receiptNumber} generated via Voice AI.`,
-              });
-              showReceipt(result.sale);
-              clearCart();
-            } else {
+              const effectiveDate = canBackdateSale ? saleDate || todayYMD : todayYMD;
+
+              // Customer info is NEVER added to sale notes or All Sales Reports
+              const salePayload = {
+                shopId:
+                  targetShopId === 'ALL'
+                    ? dbState.shops[0]?.id || ''
+                    : targetShopId || dbState.shops[0]?.id || '',
+                items: payload.items.map(i => ({
+                  productId: i.productId,
+                  quantity: i.quantity,
+                  unitPrice: i.unitPrice,
+                  discount: 0,
+                })),
+                paymentMethod: payload.paymentMethod as PaymentMethod,
+                discount: 0,
+                amountReceived: payload.items.reduce(
+                  (sum, i) => sum + i.unitPrice * i.quantity,
+                  0
+                ),
+                notes: 'Voice AI Sale',
+                assistantName: isSalesAssistantRequired
+                  ? assistantName.trim() || undefined
+                  : undefined,
+                saleDate: effectiveDate,
+              };
+
+              const result = await SalesService.createSale(salePayload, currentUser);
+              setVoiceDraft(null);
+
+              if (result.success && result.sale) {
+                if (customerRecordId) {
+                  await persistCustomerRecordForSale(
+                    customerRecordId,
+                    uploadedEntries,
+                    result.sale
+                  );
+                }
+                addToast({
+                  type: 'success',
+                  title: isBackdatedSale
+                    ? `Sale Recorded (${formatSaleDateFull(effectiveDate)})`
+                    : 'Sale Completed Successfully',
+                  description: `Receipt #${result.sale.receiptNumber} generated via Voice AI.`,
+                });
+                showReceipt(result.sale);
+                clearCart();
+              } else {
+                addToast({
+                  type: 'error',
+                  title: 'Voice Sale Failed',
+                  description: result.error || 'Could not complete transaction.',
+                });
+              }
+            } catch (err: any) {
               addToast({
                 type: 'error',
-                title: 'Voice Sale Failed',
-                description: result.error || 'Could not complete transaction.',
+                title: 'Imeshindwa Kuhifadhi Taarifa za Mteja',
+                description:
+                  err?.message ||
+                  'Imeshindwa kupakia picha za mteja kabla ya kukamilisha mauzo.',
               });
+            } finally {
+              setIsProcessing(false);
+              setProcessingLabel('');
             }
           }}
+        />
+      )}
+
+      {/* In-App Multi-Photo Live Camera Modal */}
+      <InAppCameraModal
+        isOpen={isCameraModalOpen}
+        productName={cameraTarget?.productName}
+        maxPhotos={MAX_PHOTOS_PER_PRODUCT}
+        existingPhotos={
+          cameraTarget?.productId
+            ? customerPhotos.filter(p => p.productId === cameraTarget.productId)
+            : customerPhotos.filter(p => !p.productId)
+        }
+        onCapture={handleInAppCameraCapture}
+        onRemovePhoto={handleRemoveCustomerPhoto}
+        onFallbackFilePick={handleFallbackPhotoFiles}
+        onClose={() => {
+          setIsCameraModalOpen(false);
+          setCameraTarget(null);
+        }}
+      />
+
+      {/* Full-screen Zoomable Customer Photo Preview */}
+      {previewPhotoIndex !== null && customerPhotos.length > 0 && (
+        <FullScreenImageLightbox
+          images={customerPhotos.map((p, idx) => ({
+            url: p.previewUrl,
+            caption: p.productName
+              ? `${p.productName} · Picha #${idx + 1} (${formatPhotoSizeKb(p.sizeKb)} Original)`
+              : `Picha ya Bidhaa #${idx + 1} (${formatPhotoSizeKb(p.sizeKb)} Original)`,
+          }))}
+          initialIndex={previewPhotoIndex}
+          onClose={() => setPreviewPhotoIndex(null)}
         />
       )}
     </div>

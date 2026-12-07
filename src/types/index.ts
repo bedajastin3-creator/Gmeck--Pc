@@ -49,6 +49,7 @@ export interface Shop {
   phone?: string;
   status: ShopStatus;
   color?: string;
+  assistants?: string[];
   createdAt: string;
   updatedAt: string;
 }

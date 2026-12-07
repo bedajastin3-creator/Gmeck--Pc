@@ -18,13 +18,21 @@ import {
   UserX,
   Trash2,
   ArrowLeft,
+  UserPlus,
+  Check,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ShopService } from '../../services/shopService';
 import { CloudflareApi } from '../../services/cloudflareApi';
 import { Shop, ShopStatus, User } from '../../types';
 import { formatCurrency } from '../../utils/formatters';
-import { getShopAdminShopIds, isPlatformAdmin, isShopAdmin } from '../../utils/permissions';
+import {
+  canAccessShopAsAdmin,
+  getShopAdminShopIds,
+  isPlatformAdmin,
+  isShopAdmin,
+} from '../../utils/permissions';
 
 export const AdminShops: React.FC = () => {
   const {
@@ -51,6 +59,12 @@ export const AdminShops: React.FC = () => {
   const [isDeletingShop, setIsDeletingShop] = useState(false);
   const [shopAdminModalShop, setShopAdminModalShop] = useState<Shop | null>(null);
   const [selectedAdminSellerId, setSelectedAdminSellerId] = useState<string>('');
+  const [assistantsModalShopId, setAssistantsModalShopId] = useState<string | null>(null);
+  const [newAssistantName, setNewAssistantName] = useState('');
+  const [assistantInputError, setAssistantInputError] = useState('');
+  const [editingAssistantIdx, setEditingAssistantIdx] = useState<number | null>(null);
+  const [editingAssistantValue, setEditingAssistantValue] = useState('');
+  const [isSavingAssistants, setIsSavingAssistants] = useState(false);
 
   const platformAdmin = isPlatformAdmin(currentUser);
   const shopAdm = isShopAdmin(currentUser);
@@ -162,6 +176,11 @@ export const AdminShops: React.FC = () => {
         (u.assignedShopIds || []).includes(shopAdminModalShop.id)
     );
   }, [dbState.users, shopAdminModalShop]);
+
+  const assistantsModalShop: Shop | null = useMemo(() => {
+    if (!assistantsModalShopId) return null;
+    return (dbState.shops || []).find(s => s.id === assistantsModalShopId) || null;
+  }, [dbState.shops, assistantsModalShopId]);
 
   if (!currentUser || (!platformAdmin && !shopAdm && !currentUser.permissions?.canManageShops)) {
     return null;
@@ -339,6 +358,147 @@ export const AdminShops: React.FC = () => {
   const handleSelectAndJump = (shopId: string, tab: string) => {
     setSelectedShopId(shopId);
     setActiveTab(tab);
+  };
+
+  const handleOpenAssistantsModal = (shop: Shop) => {
+    setAssistantsModalShopId(shop.id);
+    setNewAssistantName('');
+    setAssistantInputError('');
+    setEditingAssistantIdx(null);
+    setEditingAssistantValue('');
+  };
+
+  const handleCloseAssistantsModal = () => {
+    if (isSavingAssistants) return;
+    setAssistantsModalShopId(null);
+    setNewAssistantName('');
+    setAssistantInputError('');
+    setEditingAssistantIdx(null);
+    setEditingAssistantValue('');
+  };
+
+  const handleAddShopAssistant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || !assistantsModalShop || isSavingAssistants) return;
+    setAssistantInputError('');
+
+    const cleanedName = newAssistantName.replace(/\s+/g, ' ').trim();
+    if (!cleanedName) {
+      setAssistantInputError('Please enter the assistant name.');
+      return;
+    }
+    if (cleanedName.length > 80) {
+      setAssistantInputError('Name is too long (maximum 80 characters).');
+      return;
+    }
+
+    const existingList = assistantsModalShop.assistants || [];
+    if (existingList.some(n => n.trim().toLowerCase() === cleanedName.toLowerCase())) {
+      setAssistantInputError(`"${cleanedName}" is already in this shop's assistants list.`);
+      return;
+    }
+
+    const nextList = [...existingList, cleanedName];
+    setIsSavingAssistants(true);
+    try {
+      const res = await ShopService.setShopAssistants(
+        assistantsModalShop.id,
+        nextList,
+        currentUser
+      );
+      if (res.success) {
+        setNewAssistantName('');
+        addToast({
+          type: 'success',
+          title: 'Assistant Added',
+          description: `"${cleanedName}" added to ${assistantsModalShop.name}. Sellers can now select this name on the cart.`,
+        });
+      } else {
+        setAssistantInputError(res.error || 'Could not add shop assistant.');
+      }
+    } finally {
+      setIsSavingAssistants(false);
+    }
+  };
+
+  const handleSaveRenameAssistant = async (idx: number) => {
+    if (!currentUser || !assistantsModalShop || isSavingAssistants) return;
+    setAssistantInputError('');
+    const cleanedName = editingAssistantValue.replace(/\s+/g, ' ').trim();
+    if (!cleanedName) {
+      setAssistantInputError('Assistant name cannot be empty.');
+      return;
+    }
+    if (cleanedName.length > 80) {
+      setAssistantInputError('Name is too long (maximum 80 characters).');
+      return;
+    }
+    const existingList = assistantsModalShop.assistants || [];
+    if (
+      existingList.some(
+        (n, i) => i !== idx && n.trim().toLowerCase() === cleanedName.toLowerCase()
+      )
+    ) {
+      setAssistantInputError(`"${cleanedName}" is already in this shop's assistants list.`);
+      return;
+    }
+
+    const nextList = existingList.map((n, i) => (i === idx ? cleanedName : n));
+    setIsSavingAssistants(true);
+    try {
+      const res = await ShopService.setShopAssistants(
+        assistantsModalShop.id,
+        nextList,
+        currentUser
+      );
+      if (res.success) {
+        setEditingAssistantIdx(null);
+        setEditingAssistantValue('');
+        addToast({
+          type: 'success',
+          title: 'Assistant Updated',
+          description: `Renamed assistant to "${cleanedName}".`,
+        });
+      } else {
+        setAssistantInputError(res.error || 'Could not update assistant name.');
+      }
+    } finally {
+      setIsSavingAssistants(false);
+    }
+  };
+
+  const handleRemoveShopAssistant = async (nameToRemove: string) => {
+    if (!currentUser || !assistantsModalShop || isSavingAssistants) return;
+    setAssistantInputError('');
+    const existingList = assistantsModalShop.assistants || [];
+    const nextList = existingList.filter(
+      n => n.trim().toLowerCase() !== nameToRemove.trim().toLowerCase()
+    );
+    setIsSavingAssistants(true);
+    try {
+      const res = await ShopService.setShopAssistants(
+        assistantsModalShop.id,
+        nextList,
+        currentUser
+      );
+      if (res.success) {
+        setEditingAssistantIdx(null);
+        setEditingAssistantValue('');
+        addToast({
+          type: 'info',
+          title: 'Assistant Removed',
+          description: `"${nameToRemove}" was removed from ${assistantsModalShop.name}.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Remove Failed',
+          description: res.error || 'Could not remove shop assistant.',
+        });
+      }
+    } finally {
+      setIsSavingAssistants(false);
+    }
   };
 
   if (shopsSubTab === 'add' && (platformAdmin || editingShop)) {
@@ -682,6 +842,75 @@ export const AdminShops: React.FC = () => {
                       </button>
                     )}
                   </div>
+
+                  {/* Shop Assistants Row (manageable by Platform Admin & Shop Admin) */}
+                  {(() => {
+                    const assistants = shop.assistants || [];
+                    const canManageAssistants = canAccessShopAsAdmin(currentUser, shop.id);
+                    return (
+                      <div className="mt-2.5 pt-2.5 border-t border-slate-800/50 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <UserPlus
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                assistants.length > 0 ? 'text-sky-400' : 'text-slate-500'
+                              }`}
+                            />
+                            <div className="min-w-0">
+                              <div className="text-[10px] text-slate-400 font-medium leading-none mb-0.5 flex items-center gap-1.5">
+                                <span>Shop Assistants</span>
+                                {assistants.length > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[9px] font-bold leading-none">
+                                    {assistants.length}
+                                  </span>
+                                )}
+                              </div>
+                              {assistants.length === 0 && (
+                                <span className="text-[11px] text-slate-500 italic">
+                                  No shop assistants added
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {canManageAssistants && (
+                            <button
+                              id={`btn-manage-assistants-${shop.id}`}
+                              type="button"
+                              onClick={() => handleOpenAssistantsModal(shop)}
+                              className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition flex items-center gap-1 ${
+                                assistants.length > 0
+                                  ? 'bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 border-sky-500/30'
+                                  : 'bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border-indigo-500/30'
+                              }`}
+                            >
+                              <UserPlus className="w-3 h-3" />
+                              <span>{assistants.length > 0 ? 'Manage' : 'Add Assistants'}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {assistants.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {assistants.slice(0, 4).map(name => (
+                              <span
+                                key={name}
+                                className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-[10px] font-medium text-slate-200 max-w-[140px] truncate"
+                                title={name}
+                              >
+                                {name}
+                              </span>
+                            ))}
+                            {assistants.length > 4 && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/25 text-[10px] font-semibold text-sky-300">
+                                +{assistants.length - 4} more
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Card Metrics Summary */}
@@ -1161,6 +1390,211 @@ export const AdminShops: React.FC = () => {
                     </button>
                   )}
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* MANAGE SHOP ASSISTANTS MODAL (Name-only, accessible by Platform Admin & Shop Admin) */}
+        {assistantsModalShop && canAccessShopAsAdmin(currentUser, assistantsModalShop.id) && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3.5 sm:p-4 backdrop-blur-xs">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-150 max-h-[92vh] flex flex-col">
+              <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-800 bg-slate-950 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <UserPlus className="w-5 h-5 text-sky-400 shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-xs sm:text-sm text-white truncate">
+                      Shop Assistants — {assistantsModalShop.name}
+                    </h3>
+                    <p className="text-[10px] text-slate-400">
+                      {(assistantsModalShop.assistants || []).length} assistant
+                      {(assistantsModalShop.assistants || []).length === 1 ? '' : 's'} registered
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSavingAssistants}
+                  onClick={handleCloseAssistantsModal}
+                  className="text-slate-400 hover:text-white p-1 rounded-lg disabled:opacity-50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 sm:p-5 space-y-4 overflow-y-auto text-xs">
+                <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-sky-200/90 leading-relaxed">
+                  Add assistant names for <strong className="text-white">{assistantsModalShop.name}</strong>. Sellers will simply <strong className="text-white">select</strong> from these names on the POS cart instead of typing <em>Jina la Muuzaji</em> every time.
+                </div>
+
+                {/* Quick Add Assistant Form (Name Only) */}
+                <form onSubmit={handleAddShopAssistant} className="space-y-2">
+                  <label
+                    htmlFor="shop-assistant-name-input"
+                    className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+                  >
+                    Add Shop Assistant (Name Only)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="shop-assistant-name-input"
+                      type="text"
+                      value={newAssistantName}
+                      disabled={isSavingAssistants}
+                      onChange={e => {
+                        setNewAssistantName(e.target.value);
+                        if (assistantInputError) setAssistantInputError('');
+                      }}
+                      placeholder="e.g. Asha Juma, Baraka..."
+                      maxLength={80}
+                      autoComplete="off"
+                      className="flex-1 bg-slate-950 text-xs text-white px-3.5 py-2.5 rounded-xl border border-slate-800 placeholder-slate-500 focus:outline-none focus:border-sky-500 disabled:opacity-60"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingAssistants}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 active:bg-sky-700 disabled:opacity-50 text-white text-xs font-bold shadow transition shrink-0"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{isSavingAssistants ? 'Saving...' : 'Add'}</span>
+                    </button>
+                  </div>
+                  {assistantInputError && (
+                    <p className="text-[11px] font-medium text-rose-400 flex items-center gap-1">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{assistantInputError}</span>
+                    </p>
+                  )}
+                </form>
+
+                {/* Registered Shop Assistants List */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Registered Assistants
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">
+                      {(assistantsModalShop.assistants || []).length} total
+                    </span>
+                  </div>
+
+                  {(assistantsModalShop.assistants || []).length === 0 ? (
+                    <div className="p-5 rounded-xl bg-slate-950/70 border border-slate-800 text-center space-y-1.5">
+                      <Users className="w-7 h-7 text-slate-600 mx-auto" />
+                      <p className="text-slate-300 font-semibold">No Assistants Added Yet</p>
+                      <p className="text-[11px] text-slate-500">
+                        Type an assistant&apos;s name above and click Add to get started.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                      {(assistantsModalShop.assistants || []).map((name, idx) => {
+                        const isEditingRow = editingAssistantIdx === idx;
+                        const initials = name
+                          .split(' ')
+                          .filter(Boolean)
+                          .slice(0, 2)
+                          .map(part => part[0]?.toUpperCase())
+                          .join('');
+
+                        return (
+                          <div
+                            key={`${name}-${idx}`}
+                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800"
+                          >
+                            {isEditingRow ? (
+                              <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                                <input
+                                  type="text"
+                                  value={editingAssistantValue}
+                                  disabled={isSavingAssistants}
+                                  onChange={e => setEditingAssistantValue(e.target.value)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleSaveRenameAssistant(idx);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingAssistantIdx(null);
+                                      setEditingAssistantValue('');
+                                    }
+                                  }}
+                                  maxLength={80}
+                                  autoFocus
+                                  className="flex-1 bg-slate-900 border border-sky-500/60 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none disabled:opacity-60"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isSavingAssistants}
+                                  onClick={() => handleSaveRenameAssistant(idx)}
+                                  className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white transition"
+                                  title="Save Name"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingAssistants}
+                                  onClick={() => {
+                                    setEditingAssistantIdx(null);
+                                    setEditingAssistantValue('');
+                                  }}
+                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 transition"
+                                  title="Cancel"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div className="w-7 h-7 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 flex items-center justify-center text-[10px] font-bold shrink-0">
+                                    {initials || '?'}
+                                  </div>
+                                  <span className="font-semibold text-white truncate">{name}</span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isSavingAssistants}
+                                    onClick={() => {
+                                      setEditingAssistantIdx(idx);
+                                      setEditingAssistantValue(name);
+                                      setAssistantInputError('');
+                                    }}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800 disabled:opacity-50 transition"
+                                    title="Rename Assistant"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingAssistants}
+                                    onClick={() => handleRemoveShopAssistant(name)}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 disabled:opacity-50 transition"
+                                    title="Remove Assistant"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="px-4 sm:px-5 py-3 border-t border-slate-800 bg-slate-950/60 flex items-center justify-end shrink-0">
+                <button
+                  type="button"
+                  disabled={isSavingAssistants}
+                  onClick={handleCloseAssistantsModal}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold transition"
+                >
+                  Done
+                </button>
               </div>
             </div>
           </div>

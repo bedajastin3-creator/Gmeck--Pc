@@ -1,5 +1,9 @@
 // functions/api/sync/push.ts
 import { bumpSyncRevision, recordSyncTombstones } from '../../../shared/syncWatermark';
+import {
+  ensureShopsAssistantsColumn,
+  serializeShopAssistants,
+} from '../../../shared/shopAssistants';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -407,11 +411,21 @@ async function deleteStore(db: any, payload: any) {
 // ──────────────────────────────────────────────────────────
 
 async function upsertShop(db: any, shop: any) {
+  await ensureShopsAssistantsColumn(db);
+  const existing = await db.prepare('SELECT * FROM shops WHERE id = ?').bind(shop.id).first();
+  const resolvedName =
+    shop.name !== undefined && shop.name !== null ? shop.name : existing?.name || '';
+  const hasAssistantsField =
+    shop?.assistants !== undefined || shop?.assistants_json !== undefined;
+  const assistantsJson = hasAssistantsField
+    ? serializeShopAssistants(shop.assistants ?? shop.assistants_json)
+    : existing?.assistants ?? existing?.assistants_json ?? '[]';
+
   await db
     .prepare(
       `
-    INSERT INTO shops (id, name, code, description, address, phone, status, color, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO shops (id, name, code, description, address, phone, status, color, assistants, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       code = excluded.code,
@@ -420,19 +434,21 @@ async function upsertShop(db: any, shop: any) {
       phone = excluded.phone,
       status = excluded.status,
       color = excluded.color,
+      assistants = excluded.assistants,
       updated_at = excluded.updated_at
   `
     )
     .bind(
       shop.id,
-      shop.name,
-      shop.code || null,
-      shop.description || null,
-      shop.address || null,
-      shop.phone || null,
-      shop.status || 'ACTIVE',
-      shop.color || null,
-      shop.createdAt || new Date().toISOString(),
+      resolvedName,
+      shop.code !== undefined ? shop.code || null : existing?.code ?? null,
+      shop.description !== undefined ? shop.description || null : existing?.description ?? null,
+      shop.address !== undefined ? shop.address || null : existing?.address ?? null,
+      shop.phone !== undefined ? shop.phone || null : existing?.phone ?? null,
+      shop.status || existing?.status || 'ACTIVE',
+      shop.color !== undefined ? shop.color || null : existing?.color ?? null,
+      assistantsJson,
+      shop.createdAt || existing?.created_at || new Date().toISOString(),
       shop.updatedAt || new Date().toISOString()
     )
     .run();

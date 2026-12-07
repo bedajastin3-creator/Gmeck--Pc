@@ -1,5 +1,6 @@
 // functions/api/sync/pull.ts
 import { getSyncWatermark } from '../../../shared/syncWatermark';
+import { ensureShopsAssistantsColumn, hydrateShopRow } from '../../../shared/shopAssistants';
 
 export async function onRequestOptions() {
   return new Response(null, {
@@ -57,6 +58,7 @@ export async function onRequestGet(context: any) {
     // ═══════════════════════════════════════════════════════
     // SHOPS
     // ═══════════════════════════════════════════════════════
+    await ensureShopsAssistantsColumn(env.DB);
     const shopsResult = hasSince
       ? await env.DB.prepare(
           'SELECT * FROM shops WHERE updated_at >= ? OR created_at >= ?'
@@ -64,7 +66,7 @@ export async function onRequestGet(context: any) {
           .bind(since, since)
           .all()
       : await env.DB.prepare('SELECT * FROM shops ORDER BY created_at DESC').all();
-    state.shops = shopsResult.results || [];
+    state.shops = (shopsResult.results || []).map(hydrateShopRow);
 
     // ═══════════════════════════════════════════════════════
     // STORES (WAREHOUSES)

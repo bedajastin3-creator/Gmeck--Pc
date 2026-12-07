@@ -4,6 +4,7 @@ import { SaleEditRequest, SyncQueueItem, User } from '../types';
 import { generateUUID } from '../utils/crypto';
 import { CloudflareApi } from './cloudflareApi';
 import { PersistentCacheService } from './persistentCacheService';
+import { normalizeShopAssistants } from '../../shared/shopAssistants';
 
 export type SyncState = 'OFFLINE_LOCAL' | 'PENDING_SYNC' | 'SYNCING' | 'SYNCED';
 
@@ -470,6 +471,11 @@ export class SyncService {
       const index = merged.findIndex(s => s.id === cloudShop.id);
       const existing = index !== -1 ? merged[index] : undefined;
       const rawStatus = String(cloudShop.status || existing?.status || 'ACTIVE').toUpperCase();
+      const hasCloudAssistants =
+        cloudShop.assistants !== undefined || cloudShop.assistants_json !== undefined;
+      const assistants = hasCloudAssistants
+        ? normalizeShopAssistants(cloudShop.assistants ?? cloudShop.assistants_json)
+        : existing?.assistants || [];
       const shopData = {
         id: cloudShop.id,
         name: cloudShop.name ?? existing?.name ?? '',
@@ -479,6 +485,7 @@ export class SyncService {
         phone: cloudShop.phone ?? existing?.phone,
         status: (rawStatus === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE') as 'ACTIVE' | 'INACTIVE',
         color: cloudShop.color ?? existing?.color,
+        assistants,
         createdAt:
           cloudShop.created_at ||
           cloudShop.createdAt ||

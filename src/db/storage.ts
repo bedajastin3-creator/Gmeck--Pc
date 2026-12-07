@@ -312,6 +312,14 @@ class MemoryDatabase {
     this.notify();
   }
 
+  public addCustomerRecord(record: CustomerRecord): void {
+    if (!this.memoryCache) this.init();
+    const existing = this.memoryCache!.customerRecords || [];
+    const filtered = existing.filter(r => r.id !== record.id);
+    this.memoryCache!.customerRecords = [record, ...filtered];
+    this.notify();
+  }
+
   // --- Expenses ---
   public getExpenses(): Expense[] {
     return this.getState().expenses || [];
