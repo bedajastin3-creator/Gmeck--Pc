@@ -1,6 +1,7 @@
 import { db } from '../db/storage';
 import { BusinessSettings, Sale, Shop, User } from '../types';
 import { getAdminManagedShops, hasAdminAccess, isPlatformAdmin } from '../utils/permissions';
+import { getSupplierWanatudaiSummary } from '../utils/supplierMetrics';
 import { ReportService } from './reportService';
 
 const HOME_CACHE_STORAGE_KEY = 'gmeck_home_cache_v1';
@@ -55,6 +56,8 @@ export interface CachedHomeSnapshot {
     string,
     {
       lowStockCount: number;
+      supplierOwed?: number;
+      supplierDebtCount?: number;
       periods: Record<HomeTimeFilter, CachedAdminHomeSummary>;
     }
   >;
@@ -188,8 +191,12 @@ export class HomeCacheService {
             };
           });
 
+          const supplierSummary = getSupplierWanatudaiSummary(currentUser, shopKey);
+
           adminByShop[shopKey] = {
             lowStockCount,
+            supplierOwed: supplierSummary.totalOwedToSuppliers,
+            supplierDebtCount: supplierSummary.suppliersWithDebtCount,
             periods,
           };
         }
