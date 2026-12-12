@@ -197,7 +197,10 @@ export class CloudflareApi {
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-      throw new Error(error.error || `API Error: ${response.status}`);
+      const err: any = new Error(error?.error || `API Error: ${response.status}`);
+      err.status = response.status;
+      err.code = error?.code;
+      throw err;
     }
 
     return await response.json();
@@ -281,14 +284,14 @@ export class CloudflareApi {
   // AUTH ENDPOINTS
   // ==========================================
   public static async login(username: string, password: string): Promise<any> {
-    return this.request('/auth/login', {
+    return this.request('/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username: username.trim(), password }),
     });
   }
 
   public static async logout(userId: string): Promise<any> {
-    return this.request('/auth/logout', {
+    return this.request('/logout', {
       method: 'POST',
       body: JSON.stringify({ userId }),
     });

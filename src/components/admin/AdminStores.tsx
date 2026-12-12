@@ -2180,13 +2180,14 @@ export const AdminStores: React.FC = () => {
         removeTransferDraftById(draft.id);
         setTransferListMode('transferred');
         const t = res.transfer;
+        const downloadedPdf = await downloadStockTransferVoucher(t, settings);
         addToast({
           type: 'success',
           title:
             t.status === 'COMPLETED'
               ? `Draft Transferred (${t.items.length} Product${t.items.length === 1 ? '' : 's'})`
               : 'Draft Saved as Incomplete Transfer',
-          description: `${t.sourceName} → ${t.destName} (${t.totalUnits.toLocaleString()} units · ${formatCurrency(t.totalAmount, settings.currencySymbol)})`,
+          description: `${t.sourceName} → ${t.destName} (${t.totalUnits.toLocaleString()} units · ${formatCurrency(t.totalAmount, settings.currencySymbol)})${downloadedPdf ? ' · PDF downloaded' : ''}`,
         });
       } else {
         addToast({
@@ -2331,6 +2332,9 @@ export const AdminStores: React.FC = () => {
       }
 
       const t = res.transfer;
+      const wasEditing = Boolean(editingTransferId);
+      const downloadedPdf = !wasEditing ? await downloadStockTransferVoucher(t, settings) : false;
+
       addToast({
         type: 'success',
         title: editingTransferId
@@ -2340,10 +2344,9 @@ export const AdminStores: React.FC = () => {
             : t.status === 'COMPLETED'
               ? `${t.items.length.toLocaleString()} Product${t.items.length === 1 ? '' : 's'} Transferred`
               : 'Incomplete Transfer Saved',
-        description: `${t.sourceName} → ${t.destName} (${t.totalUnits.toLocaleString()} units · ${formatCurrency(t.totalAmount, settings.currencySymbol)})`,
+        description: `${t.sourceName} → ${t.destName} (${t.totalUnits.toLocaleString()} units · ${formatCurrency(t.totalAmount, settings.currencySymbol)})${downloadedPdf ? ' · PDF downloaded' : ''}`,
       });
 
-      const wasEditing = Boolean(editingTransferId);
       if (!wasEditing) {
         clearTransferWip();
       }

@@ -38,7 +38,6 @@ import {
   printSoldProductsSummaryPdf,
   SoldProductSummaryRow,
 } from '../../utils/pdfExport';
-import { saveTextFileCrossPlatform } from '../../utils/nativeDownload';
 import {
   getAdminManagedShops,
   getShopAdminShopIds,
@@ -186,6 +185,7 @@ export const AdminSales: React.FC = () => {
   const [startDate, setStartDate] = useState<string>(() => initialTodayRange.start);
   const [endDate, setEndDate] = useState<string>(() => initialTodayRange.end);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [isPrintingNoProfit, setIsPrintingNoProfit] = useState(false);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [isDownloadingSoldProductsPdf, setIsDownloadingSoldProductsPdf] = useState(false);
   const [isPrintingSoldProductsPdf, setIsPrintingSoldProductsPdf] = useState(false);
@@ -978,31 +978,35 @@ export const AdminSales: React.FC = () => {
     }
   };
 
-  const handleExportCSV = async () => {
-    let csv = `${activePeriodMeta.periodTitle} - ${selectedShopName}\n`;
-    csv += `Period: ${activePeriodMeta.periodLabel} (${activePeriodMeta.dateRangeText})\n`;
-    csv += `Generated: ${new Date().toLocaleString()}\n\n`;
-    csv += `Receipt #,Sale Date,Created At,Shop,Seller,Products,Payment,Status,Total,Profit\n`;
-
-    sales.forEach(sale => {
-      const prodList = (sale.items || []).map(i => `${i.quantity}x ${i.productName}`).join('; ');
-      csv += `"${sale.receiptNumber}","${getSaleAccountingDate(sale)}","${formatDateTime(sale.createdAt)}","${sale.shopName || ''}","${sale.sellerName}","${prodList}","${sale.paymentMethod}","${sale.status}",${sale.total},${sale.status === 'COMPLETED' ? sale.grossProfit : 0}\n`;
-    });
-
-    const dateTag =
-      effectiveStartDate && effectiveEndDate
-        ? effectiveStartDate === effectiveEndDate
-          ? effectiveStartDate
-          : `${effectiveStartDate}_to_${effectiveEndDate}`
-        : new Date().toISOString().slice(0, 10);
-    const fileName = `sales_report_${activePeriodMeta.periodKey}_${selectedShopName
-      .toLowerCase()
-      .replace(/\s+/g, '_')}_${dateTag}.csv`;
-    const res = await saveTextFileCrossPlatform(csv, fileName, 'text/csv;charset=utf-8');
-    if (res.ok) {
-      addToast({ type: 'success', title: 'CSV Downloaded', description: `Saved ${res.location || fileName}.` });
-    } else {
-      addToast({ type: 'error', title: 'CSV Export Failed', description: res.error || 'Could not save CSV file.' });
+  const handlePrintNoProfit = async () => {
+    if (isPrintingNoProfit) return;
+    setIsPrintingNoProfit(true);
+    try {
+      const res = await printSalesReportPdf(sales, settings, {
+        ...buildSalesPdfMeta(),
+        hideProfit: true,
+      });
+      if (res.ok) {
+        addToast({
+          type: 'success',
+          title:
+            res.mode === 'fallback_download'
+              ? 'Opened Sales PDF (No Profit)'
+              : 'Print Dialog Opened',
+          description:
+            res.mode === 'fallback_download'
+              ? 'Use the printer option in your PDF viewer to print.'
+              : `Ready to print ${sales.length} transaction(s) without profit.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Print Failed',
+          description: res.error || 'Could not open print dialog on this device.',
+        });
+      }
+    } finally {
+      setIsPrintingNoProfit(false);
     }
   };
 
@@ -1605,12 +1609,23 @@ export const AdminSales: React.FC = () => {
             </span>
           </button>
           <button
+            id="sales-print-no-profit-btn"
             type="button"
-            onClick={handleExportCSV}
-            className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 border border-slate-700 text-xs font-semibold transition"
+            onClick={handlePrintNoProfit}
+            disabled={isPrintingNoProfit}
+            title="Print sales document showing sold products and prices without profit"
+            className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/35 text-xs font-semibold shadow transition disabled:opacity-50"
           >
-            <Download className="w-3.5 h-3.5 shrink-0" />
-            <span>CSV</span>
+            {isPrintingNoProfit ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <Printer className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="truncate">
+              {isPrintingNoProfit
+                ? 'Printing...'
+                : `Print No Profit (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
+            </span>
           </button>
         </div>
 

@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Palette, KeyRound, Check, Lock, ShieldCheck, User, Camera, Upload, UserCheck, Store } from 'lucide-react';
+import { Palette, KeyRound, Check, Lock, ShieldCheck, User, Camera, Upload, UserCheck, Store, Eye, EyeOff } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SellerService } from '../../services/sellerService';
 import { AuthService } from '../../services/authService';
@@ -12,6 +12,7 @@ import {
   hasAdminAccess,
   isCustomerDetailsEnabledForShop,
 } from '../../utils/permissions';
+import { useBrowserHideDashboard } from '../../utils/dashboardVisibility';
 
 export const SellerSettings: React.FC = () => {
   const {
@@ -33,6 +34,8 @@ export const SellerSettings: React.FC = () => {
     managedShops.every(sh => isCustomerDetailsEnabledForShop(dbState.settings, sh.id));
   const [isTogglingAssistant, setIsTogglingAssistant] = useState(false);
   const [isTogglingCustomer, setIsTogglingCustomer] = useState(false);
+  const [isDashboardHidden, setIsDashboardHidden] = useBrowserHideDashboard();
+  const showDashboardData = !isDashboardHidden;
 
   useEffect(() => {
     void refreshSettingsFromCloud();
@@ -179,6 +182,19 @@ export const SellerSettings: React.FC = () => {
       description: nextValue
         ? 'Sehemu ya Jina la Muuzaji sasa inaonekana kwenye New Sale.'
         : 'Sehemu ya Jina la Muuzaji imezimwa kwenye New Sale.',
+    });
+  };
+
+  const handleToggleHideDashboard = () => {
+    if (!isAdminUser) return;
+    const nextShow = !showDashboardData;
+    setIsDashboardHidden(!nextShow);
+    addToast({
+      type: nextShow ? 'success' : 'info',
+      title: nextShow ? 'Dashboard Data Shown' : 'Dashboard Data Hidden',
+      description: nextShow
+        ? 'Home dashboard data is now visible in this browser.'
+        : 'Home dashboard data is now hidden in this browser until you turn it back ON.',
     });
   };
 
@@ -379,6 +395,66 @@ export const SellerSettings: React.FC = () => {
               </button>
             </div>
           </>
+        )}
+
+        {/* Hide Dashboard (Browser-Only Toggle) — Shop Admins only */}
+        {isAdminUser && (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xl">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                    showDashboardData
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                      : 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+                  }`}
+                >
+                  {showDashboardData ? <Eye className="w-5 h-5" /> : <EyeOff className="w-5 h-5" />}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-xs sm:text-sm font-bold text-white uppercase tracking-wider">
+                      Hide Dashboard
+                    </h3>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                        showDashboardData
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      }`}
+                    >
+                      {showDashboardData ? 'ON (Showing)' : 'OFF (Hidden)'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">
+                      This Browser Only
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                    Turn <span className="text-slate-200 font-medium">OFF</span> to hide Home dashboard figures and transactions on this browser. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show dashboard data again.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                id="shop-admin-toggle-hide-dashboard-btn"
+                type="button"
+                role="switch"
+                aria-checked={showDashboardData}
+                onClick={handleToggleHideDashboard}
+                className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50 self-end sm:self-center ${
+                  showDashboardData
+                    ? 'bg-emerald-600 border-emerald-500'
+                    : 'bg-slate-800 border-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform ${
+                    showDashboardData ? 'translate-x-7' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
         )}
 
         {/* Sales Assistant (Jina la Muuzaji) Toggle — Visible to Sellers */}

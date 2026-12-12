@@ -2,7 +2,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   Search,
-  Barcode,
   ShoppingCart,
   Plus,
   Minus,
@@ -124,8 +123,6 @@ export const NewSalePOS: React.FC = () => {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
-  const [barcodeInput, setBarcodeInput] = useState('');
-  const [showMobileBarcode, setShowMobileBarcode] = useState(false);
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
@@ -262,7 +259,6 @@ export const NewSalePOS: React.FC = () => {
   const customerImeiInputRef = useRef<HTMLInputElement>(null);
   const customerPhotosBoxRef = useRef<HTMLDivElement>(null);
 
-  const barcodeInputRef = useRef<HTMLInputElement>(null);
   const settings = dbState.settings;
 
   const targetShopId =
@@ -479,7 +475,6 @@ export const NewSalePOS: React.FC = () => {
       const matchesSearch =
         p.name.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
-        p.barcode.toLowerCase().includes(q) ||
         (p.variation && p.variation.toLowerCase().includes(q));
       return matchesCategory && matchesSearch;
     });
@@ -507,7 +502,6 @@ export const NewSalePOS: React.FC = () => {
       return (
         p.name.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
-        p.barcode.toLowerCase().includes(q) ||
         (p.variation && p.variation.toLowerCase().includes(q))
       );
     });
@@ -844,12 +838,29 @@ export const NewSalePOS: React.FC = () => {
   };
 
   const handlePriceBlur = (productId: string) => {
+    const targetItem = cart.find(i => i.product.id === productId);
+    if (targetItem) {
+      const n = priceNum(targetItem.unitPrice);
+      const minSellingPrice = Number(targetItem.product.sellingPrice || 0);
+      if (targetItem.unitPrice !== '' && n > 0 && minSellingPrice > 0 && n < minSellingPrice) {
+        addToast({
+          type: 'warning',
+          title: 'Bei ya Chini Hairuhusiwi',
+          description: `Huwezi kuuza ${targetItem.product.name} chini ya ${formatCurrency(minSellingPrice, settings.currencySymbol)}. Bei imerejeshwa.`,
+        });
+      }
+    }
+
     setCart(prev =>
       prev.map(i => {
         if (i.product.id !== productId) return i;
         const n = priceNum(i.unitPrice);
+        const minSellingPrice = Number(i.product.sellingPrice || 0);
         if (i.unitPrice === '' || n <= 0) {
           return { ...i, unitPrice: i.product.sellingPrice };
+        }
+        if (minSellingPrice > 0 && n < minSellingPrice) {
+          return { ...i, unitPrice: minSellingPrice };
         }
         return { ...i, unitPrice: n };
       })
@@ -1299,9 +1310,7 @@ export const NewSalePOS: React.FC = () => {
       e.preventDefault();
       const q = cartSearchQuery.trim().toLowerCase();
       const exact = products.find(
-        p =>
-          p.currentStock > 0 &&
-          (p.barcode.toLowerCase() === q || p.sku.toLowerCase() === q)
+        p => p.currentStock > 0 && p.sku.toLowerCase() === q
       );
       if (exact) {
         addToCart(exact);
@@ -1311,33 +1320,6 @@ export const NewSalePOS: React.FC = () => {
       if (inStockMatches.length === 1) {
         addToCart(inStockMatches[0]);
       }
-    }
-  };
-
-  const handleBarcodeSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!barcodeInput.trim()) return;
-
-    const scanned = products.find(
-      p =>
-        p.barcode === barcodeInput.trim() ||
-        p.sku.toLowerCase() === barcodeInput.trim().toLowerCase()
-    );
-
-    if (scanned) {
-      addToCart(scanned);
-      setBarcodeInput('');
-      addToast({
-        type: 'info',
-        title: 'Item Added',
-        description: `${scanned.name} added to cart.`,
-      });
-    } else {
-      addToast({
-        type: 'error',
-        title: 'Barcode Not Found',
-        description: `No active product found for barcode '${barcodeInput}'.`,
-      });
     }
   };
 
@@ -1407,6 +1389,19 @@ export const NewSalePOS: React.FC = () => {
         type: 'error',
         title: 'Invalid Price',
         description: `Please set a price greater than 0 for ${invalidPrice.product.name}.`,
+      });
+      return;
+    }
+
+    const belowSellingPriceItem = cart.find(i => {
+      const minSellingPrice = Number(i.product.sellingPrice || 0);
+      return minSellingPrice > 0 && priceNum(i.unitPrice) < minSellingPrice;
+    });
+    if (belowSellingPriceItem) {
+      addToast({
+        type: 'error',
+        title: 'Bei Hairuhusiwi',
+        description: `Huwezi kuuza ${belowSellingPriceItem.product.name} chini ya bei ya kuuzia (${formatCurrency(belowSellingPriceItem.product.sellingPrice, settings.currencySymbol)}).`,
       });
       return;
     }
@@ -1533,13 +1528,6 @@ export const NewSalePOS: React.FC = () => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         searchInputRef.current?.focus();
-        return;
-      }
-
-      // Ctrl/Cmd + B — focus barcode
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
-        e.preventDefault();
-        barcodeInputRef.current?.focus();
         return;
       }
 
@@ -1763,7 +1751,7 @@ export const NewSalePOS: React.FC = () => {
                 <Layers className="w-9 h-9 mb-2 opacity-40" />
                 <p className="text-xs font-semibold text-slate-300">Hakuna bidhaa inayolingana</p>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Jaribu jina lingine, SKU au barcode.
+                  Jaribu jina lingine au SKU.
                 </p>
               </div>
             ) : (
@@ -1862,19 +1850,21 @@ export const NewSalePOS: React.FC = () => {
                 <ShoppingCart className="w-12 h-12 mb-3 text-slate-700" />
                 <p className="text-sm font-semibold text-slate-400">Cart is Empty</p>
                 <p className="text-xs text-slate-600 mt-1">
-                  Search or scan products above to begin.
+                  Tafuta bidhaa hapo juu ili kuanza.
                 </p>
               </div>
             ) : (
               cart.map(item => {
-                const referencePrice =
-                  item.product.proposedSellingPrice || item.product.sellingPrice || 0;
-                const sellingRef = item.product.sellingPrice || 0;
+                const sellingRef = Number(item.product.sellingPrice || 0);
+                const referencePrice = Number(item.product.proposedSellingPrice || 0);
                 const unitPriceNum = priceNum(item.unitPrice);
-                const isBelowReference =
+                const isBelowSellingPrice =
+                  sellingRef > 0 && (item.unitPrice === '' || unitPriceNum < sellingRef);
+                const isBelowProposedOnly =
+                  !isBelowSellingPrice &&
+                  referencePrice > sellingRef &&
                   unitPriceNum > 0 &&
-                  ((referencePrice > 0 && unitPriceNum < referencePrice) ||
-                    (sellingRef > 0 && unitPriceNum < sellingRef));
+                  unitPriceNum < referencePrice;
                 const decimalUnit = isDecimalUnit(item.product.unit);
                 const itemPhotos = getProductPhotos(item.product.id);
                 const showProductCamera = isCustomerDetailsActive;
@@ -1966,9 +1956,11 @@ export const NewSalePOS: React.FC = () => {
                           onBlur={() => handlePriceBlur(item.product.id)}
                           onFocus={e => e.target.select()}
                           className={`w-20 bg-slate-900 border rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:ring-1 ${
-                            isBelowReference
-                              ? 'border-rose-500/60 focus:ring-rose-500'
-                              : 'border-slate-800 focus:ring-blue-500'
+                            isBelowSellingPrice
+                              ? 'border-rose-500/80 focus:ring-rose-500'
+                              : isBelowProposedOnly
+                                ? 'border-amber-500/60 focus:ring-amber-500'
+                                : 'border-slate-800 focus:ring-blue-500'
                           }`}
                         />
                       </div>
@@ -2061,10 +2053,20 @@ export const NewSalePOS: React.FC = () => {
                       </div>
                     )}
 
-                    {isBelowReference && (
+                    {isBelowSellingPrice && (
                       <div className="flex items-center gap-1.5 text-[10px] font-semibold text-rose-400 bg-rose-500/10 px-2 py-1 rounded border border-rose-500/25 mt-1">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
-                        <span>Unauza chini ya Bei elekezi</span>
+                        <span>
+                          Huwezi kuuza chini ya bei ya kuuzia (Bei ya chini:{' '}
+                          {formatCurrency(sellingRef, settings.currencySymbol)})
+                        </span>
+                      </div>
+                    )}
+
+                    {isBelowProposedOnly && (
+                      <div className="flex items-center gap-1.5 text-[10px] font-semibold text-amber-300 bg-amber-500/10 px-2 py-1 rounded border border-amber-500/25 mt-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Chini ya bei elekezi</span>
                       </div>
                     )}
                   </div>
@@ -2089,11 +2091,16 @@ export const NewSalePOS: React.FC = () => {
           );
           const hasValidItems =
             cart.length > 0 &&
-            cart.every(
-              i =>
-                qtyNum(i.quantity) >= minQtyForUnit(i.product.unit) &&
-                priceNum(i.unitPrice) > 0
-            );
+            cart.every(i => {
+              const q = qtyNum(i.quantity);
+              const p = priceNum(i.unitPrice);
+              const minSellingPrice = Number(i.product.sellingPrice || 0);
+              return (
+                q >= minQtyForUnit(i.product.unit) &&
+                p > 0 &&
+                (minSellingPrice <= 0 || p >= minSellingPrice)
+              );
+            });
           const isCheckoutReady =
             isOnline &&
             hasValidItems &&
@@ -2763,27 +2770,6 @@ export const NewSalePOS: React.FC = () => {
                 <Mic className="w-4 h-4" />
               )}
             </button>
-
-            <button
-              onClick={() => setShowMobileBarcode(!showMobileBarcode)}
-              className="lg:hidden p-2 rounded-xl bg-slate-800 text-slate-300 border border-slate-700 hover:text-white"
-              title="Barcode Scanner"
-            >
-              <Barcode className="w-4 h-4" />
-            </button>
-
-            <form onSubmit={handleBarcodeSubmit} className="hidden lg:flex relative w-48">
-              <Barcode className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                ref={barcodeInputRef}
-                id="pos-barcode-input"
-                type="text"
-                value={barcodeInput}
-                onChange={e => setBarcodeInput(e.target.value)}
-                placeholder="Scan barcode [Enter]"
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-              />
-            </form>
           </div>
 
           {/* Offline Sales Lock Banner */}
@@ -2829,31 +2815,6 @@ export const NewSalePOS: React.FC = () => {
                 Back to Today
               </button>
             </div>
-          )}
-
-          {showMobileBarcode && (
-            <form
-              onSubmit={handleBarcodeSubmit}
-              className="lg:hidden flex items-center gap-2 animate-in fade-in"
-            >
-              <div className="relative flex-1">
-                <Barcode className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                <input
-                  type="text"
-                  value={barcodeInput}
-                  onChange={e => setBarcodeInput(e.target.value)}
-                  placeholder="Andika au scan barcode..."
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-white"
-                  autoFocus
-                />
-              </div>
-              <button
-                type="submit"
-                className="px-3 py-2 bg-emerald-600 text-white text-xs font-semibold rounded-xl"
-              >
-                Scan
-              </button>
-            </form>
           )}
 
           {/* Voice warning banner */}
@@ -2926,7 +2887,7 @@ export const NewSalePOS: React.FC = () => {
             <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500">
               <Layers className="w-10 h-10 mb-2 opacity-40" />
               <p className="text-sm font-medium text-slate-400">Hakuna bidhaa inayolingana</p>
-              <p className="text-xs text-slate-600 mt-1">Jaribu neno lingine au tumia barcode.</p>
+              <p className="text-xs text-slate-600 mt-1">Jaribu neno lingine au SKU.</p>
             </div>
           ) : (
             <>
@@ -3163,6 +3124,21 @@ export const NewSalePOS: React.FC = () => {
               window.setTimeout(() => {
                 validateCustomerDetailsIfEnabled();
               }, 120);
+              return;
+            }
+
+            const belowSellingVoiceItem = payload.items.find(i => {
+              const matchedProd = products.find(p => p.id === i.productId);
+              const minPrice = Number(matchedProd?.sellingPrice || 0);
+              return minPrice > 0 && Number(i.unitPrice) < minPrice;
+            });
+            if (belowSellingVoiceItem) {
+              const matchedProd = products.find(p => p.id === belowSellingVoiceItem.productId);
+              addToast({
+                type: 'error',
+                title: 'Bei Hairuhusiwi',
+                description: `Huwezi kuuza ${matchedProd?.name || 'bidhaa'} chini ya bei ya kuuzia (${formatCurrency(matchedProd?.sellingPrice || 0, settings.currencySymbol)}).`,
+              });
               return;
             }
 

@@ -37,69 +37,132 @@ export class AuthService {
       return { success: false, error: CloudflareApi.OFFLINE_ERROR_MESSAGE };
     }
 
-    const trimmedUsername = username.trim().toLowerCase();
+    const trimmedInputUsername = username.trim();
+    const trimmedUsername = trimmedInputUsername.toLowerCase();
 
+    if (!trimmedInputUsername || !plainPassword) {
+      return { success: false, error: 'Please enter both username and password.' };
+    }
+
+    const findMatchingUser = () =>
+      db
+        .getUsers()
+        .find(u => (u.username || '').trim().toLowerCase() === trimmedUsername);
+
+    const buildUserFromCloud = async (rawUser: any): Promise<User> => {
+      const parsedPermissions = AuthService.parsePermissions(rawUser.permissions);
+      let parsedShopIds: string[] = [];
+      try {
+        const rawIds = rawUser.assignedShopIds ?? rawUser.assigned_shop_ids ?? [];
+        parsedShopIds =
+          typeof rawIds === 'string' ? JSON.parse(rawIds || '[]') : Array.isArray(rawIds) ? rawIds : [];
+      } catch {
+        parsedShopIds = [];
+      }
+      const serverHash = String(rawUser.passwordHash || rawUser.password_hash || '').trim();
+      return {
+        id: rawUser.id,
+        username: String(rawUser.username || trimmedInputUsername).trim(),
+        name: rawUser.name,
+        role: rawUser.role,
+        passwordHash: serverHash || (await hashPassword(plainPassword)),
+        color: rawUser.color || 'blue',
+        status: rawUser.status || 'ACTIVE',
+        assignedShopIds: parsedShopIds,
+        avatarUrl: rawUser.avatarUrl || rawUser.avatar_url || null,
+        permissions: parsedPermissions,
+        createdAt: rawUser.created_at || rawUser.createdAt || new Date().toISOString(),
+        updatedAt: rawUser.updated_at || rawUser.updatedAt || new Date().toISOString(),
+      };
+    };
+
+    let pullResult: Awaited<ReturnType<typeof SyncService.pullFromCloud>> | null = null;
     try {
       if (!db.isCloudLoaded()) {
         await PersistentCacheService.hydrateMemoryDb();
       }
       // Pull incremental updates (or full on first-ever login on an empty cache)
       // so roles/permissions/passwords stay authoritative without re-downloading cached history.
-      const pullResult = await SyncService.pullFromCloud({ forceFull: false });
-      if (!pullResult?.success) {
+      pullResult = await SyncService.pullFromCloud({ forceFull: false });
+    } catch (err: any) {
+      if (CloudflareApi.isNetworkError(err)) {
         return {
           success: false,
-          error: pullResult?.error || 'Could not reach cloud database. Wait for internet connection.',
+          error: CloudflareApi.formatError(err, CloudflareApi.OFFLINE_ERROR_MESSAGE),
         };
       }
-    } catch (err: any) {
-      return {
-        success: false,
-        error: CloudflareApi.formatError(err, CloudflareApi.OFFLINE_ERROR_MESSAGE),
-      };
+      pullResult = null;
     }
 
-    const users = db.getUsers();
-    let user = users.find(u => u.username.toLowerCase() === trimmedUsername);
+    let user = findMatchingUser();
+    let obtainedToken: string | null = null;
+    let verifiedByServer = false;
 
-    // Fallback to /auth/login endpoint if user wasn't matched or to obtain an API token
+    // If user wasn't found in cached/incremental state (for example created on mobile
+    // without bumping sync_watermark, or stale local cache), verify directly via /api/login
+    // and force a full pull so the user's shops/settings/products are fresh.
     if (!user) {
       try {
-        const cloudResult = await CloudflareApi.login(username, plainPassword);
+        const cloudResult = await CloudflareApi.login(trimmedInputUsername, plainPassword);
         if (cloudResult?.success && cloudResult.user) {
-          const parsedPermissions = AuthService.parsePermissions(cloudResult.user.permissions);
-          const cloudUser: User = {
-            id: cloudResult.user.id,
-            username: cloudResult.user.username,
-            name: cloudResult.user.name,
-            role: cloudResult.user.role,
-            passwordHash: await hashPassword(plainPassword),
-            color: cloudResult.user.color || 'blue',
-            status: cloudResult.user.status || 'ACTIVE',
-            assignedShopIds: cloudResult.user.assignedShopIds || [],
-            avatarUrl: cloudResult.user.avatarUrl || cloudResult.user.avatar_url || null,
-            permissions: parsedPermissions,
-            createdAt: cloudResult.user.created_at || new Date().toISOString(),
-            updatedAt: cloudResult.user.updated_at || new Date().toISOString(),
-          };
-          db.saveUsers([...db.getUsers().filter(u => u.id !== cloudUser.id), cloudUser]);
+          verifiedByServer = true;
           if (cloudResult.token) {
+            obtainedToken = cloudResult.token;
             CloudflareApi.setToken(cloudResult.token);
           }
-          user = cloudUser;
+
+          // Refresh full cloud data so shops, settings, and authoritative user row are cached
+          try {
+            await SyncService.pullFromCloud({ forceFull: true });
+          } catch {
+            // Non-fatal if full pull hiccups; we still have the verified cloud user
+          }
+
+          user = findMatchingUser();
+          if (!user) {
+            const cloudUser = await buildUserFromCloud(cloudResult.user);
+            db.saveUsers([...db.getUsers().filter(u => u.id !== cloudUser.id), cloudUser]);
+            if (!db.isCloudLoaded()) {
+              db.setCloudLoaded(true);
+            }
+            user = cloudUser;
+          }
         }
       } catch (err: any) {
         if (CloudflareApi.isNetworkError(err)) {
           return { success: false, error: CloudflareApi.OFFLINE_ERROR_MESSAGE };
         }
+        if (
+          err?.status === 401 ||
+          err?.status === 403 ||
+          err?.code === 'INVALID_PASSWORD' ||
+          err?.code === 'ACCOUNT_INACTIVE'
+        ) {
+          return { success: false, error: err.message };
+        }
+        // On 404 or transient fallback failure, try one authoritative full pull before failing
+        if (!pullResult?.success || pullResult.unchanged || pullResult.isDelta) {
+          try {
+            await SyncService.pullFromCloud({ forceFull: true });
+            user = findMatchingUser();
+          } catch {
+            // keep user undefined and fall through to ACCOUNT_NOT_FOUND
+          }
+        }
       }
     }
 
     if (!user) {
-      return { success: false, error: 'Account not found. Please check your username.' };
+      return {
+        success: false,
+        error:
+          pullResult && !pullResult.success && pullResult.error
+            ? pullResult.error
+            : 'Account not found. Please check your username.',
+      };
     }
 
-    if (user.status !== 'ACTIVE') {
+    if (String(user.status || '').toUpperCase() !== 'ACTIVE') {
       return {
         success: false,
         error: 'This account is currently inactive. Please contact the administrator.',
@@ -113,9 +176,41 @@ export class AuthService {
       };
     }
 
-    const isValid = await verifyPassword(plainPassword, user.passwordHash);
-    if (!isValid) {
-      return { success: false, error: 'Incorrect password. Please try again.' };
+    if (!verifiedByServer) {
+      const isValid = await verifyPassword(plainPassword, user.passwordHash);
+      if (!isValid) {
+        // Password could have been changed on mobile without bumping sync_watermark — verify live against D1
+        try {
+          const cloudResult = await CloudflareApi.login(trimmedInputUsername, plainPassword);
+          if (cloudResult?.success && cloudResult.user) {
+            verifiedByServer = true;
+            if (cloudResult.token) {
+              obtainedToken = cloudResult.token;
+              CloudflareApi.setToken(cloudResult.token);
+            }
+            const refreshedUser = await buildUserFromCloud(cloudResult.user);
+            db.saveUsers(
+              db.getUsers().map(u => (u.id === refreshedUser.id ? refreshedUser : u))
+            );
+            user = refreshedUser;
+            void SyncService.pullFromCloud({ forceFull: true }).catch(() => {});
+          } else {
+            return { success: false, error: 'Incorrect password. Please try again.' };
+          }
+        } catch (err: any) {
+          if (CloudflareApi.isNetworkError(err)) {
+            return { success: false, error: CloudflareApi.OFFLINE_ERROR_MESSAGE };
+          }
+          if (err?.status === 404 || err?.code === 'ACCOUNT_NOT_FOUND') {
+            void SyncService.pullFromCloud({ forceFull: true }).catch(() => {});
+            return { success: false, error: 'Account not found. Please check your username.' };
+          }
+          if (err?.status === 403 || err?.code === 'ACCOUNT_INACTIVE') {
+            return { success: false, error: err.message };
+          }
+          return { success: false, error: 'Incorrect password. Please try again.' };
+        }
+      }
     }
 
     if (user.permissions && typeof user.permissions === 'string') {
@@ -123,14 +218,16 @@ export class AuthService {
       db.saveUsers(db.getUsers().map(u => (u.id === user!.id ? user! : u)));
     }
 
-    // Obtain/refresh API token online without blocking if /auth/login returns extra metadata
-    try {
-      const result = await CloudflareApi.login(username, plainPassword);
-      if (result?.success && result.token) {
-        CloudflareApi.setToken(result.token);
+    // Obtain/refresh API token online if not already obtained above
+    if (!obtainedToken) {
+      try {
+        const result = await CloudflareApi.login(trimmedInputUsername, plainPassword);
+        if (result?.success && result.token) {
+          CloudflareApi.setToken(result.token);
+        }
+      } catch {
+        // Token fetch optional if pullSync already authenticated
       }
-    } catch {
-      // Token fetch optional if pullSync already authenticated
     }
 
     AuthService.setActiveUser(user);

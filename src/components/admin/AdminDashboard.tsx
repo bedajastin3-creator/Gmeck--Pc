@@ -13,11 +13,13 @@ import {
   Shield,
   CreditCard,
   RefreshCw,
+  EyeOff,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ReportService } from '../../services/reportService';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import { hasAdminAccess } from '../../utils/permissions';
+import { useBrowserHideDashboard } from '../../utils/dashboardVisibility';
 
 function toLocalYMD(d: Date): string {
   const y = d.getFullYear();
@@ -43,6 +45,7 @@ export const AdminDashboard: React.FC = () => {
   const [timeFilter, setTimeFilter] = useState<'today' | 'week' | 'month' | 'all'>('today');
   const [todayKey, setTodayKey] = useState<string>(() => toLocalYMD(new Date()));
   const [isRefreshingLive, setIsRefreshingLive] = useState(false);
+  const [isDashboardHidden] = useBrowserHideDashboard();
 
   const usingCachedHome = !isCloudLoaded;
 
@@ -78,7 +81,7 @@ export const AdminDashboard: React.FC = () => {
   const canAccessDashboard = Boolean(currentUser && hasAdminAccess(currentUser));
 
   const liveSummary = useMemo(() => {
-    if (!canAccessDashboard || !currentUser || usingCachedHome) {
+    if (!canAccessDashboard || !currentUser || usingCachedHome || isDashboardHidden) {
       return null;
     }
     return ReportService.getFinancialSummary(
@@ -86,7 +89,7 @@ export const AdminDashboard: React.FC = () => {
       { shopId: selectedShopId },
       currentUser
     );
-  }, [canAccessDashboard, dateRange, selectedShopId, currentUser, dbState, usingCachedHome]);
+  }, [canAccessDashboard, dateRange, selectedShopId, currentUser, dbState, usingCachedHome, isDashboardHidden]);
 
   const cachedShopEntry = useMemo(() => {
     if (!cachedHome?.adminByShop) return null;
@@ -97,7 +100,25 @@ export const AdminDashboard: React.FC = () => {
     ? cachedShopEntry?.periods?.[timeFilter] || null
     : liveSummary;
 
-  if (!canAccessDashboard || !currentUser || !summary) return null;
+  if (!canAccessDashboard || !currentUser) return null;
+
+  if (isDashboardHidden) {
+    return (
+      <div
+        id="admin-dashboard-hidden-view"
+        className="flex-1 p-6 bg-slate-950 text-slate-100 flex items-center justify-center"
+      >
+        <div className="max-w-sm w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center shadow-xl">
+          <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center mx-auto mb-4">
+            <EyeOff className="w-6 h-6" />
+          </div>
+          <h2 className="text-base font-bold text-white">The dashboard is hidden</h2>
+        </div>
+      </div>
+    );
+  }
+
+  if (!summary) return null;
 
   const settings = !isCloudLoaded && cachedHome?.settings ? cachedHome.settings : dbState.settings;
 

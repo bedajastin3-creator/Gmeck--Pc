@@ -982,10 +982,12 @@ function buildSalesReportDoc(
     totalRevenue: number;
     totalProfit: number;
     products?: Product[];
+    hideProfit?: boolean;
   }
 ) {
   const doc = createPdfBuilder();
   const cur = settings.currencySymbol || 'TSh';
+  const hideProfit = Boolean(meta.hideProfit);
 
   doc.drawBanner(
     settings,
@@ -1137,28 +1139,32 @@ function buildSalesReportDoc(
   doc.drawRightText(
     `Total Sales: ${formatCurrency(displayTotalRevenue, cur)}`,
     doc.pageWidth - doc.marginRight - 10,
-    y0 - 12,
-    8.8,
+    hideProfit ? y0 - 19 : y0 - 12,
+    hideProfit ? 9.4 : 8.8,
     true,
     [0.12, 0.25, 0.5]
   );
-  doc.drawRightText(
-    `Gross Profit: ${formatCurrency(displayTotalProfit, cur)}`,
-    doc.pageWidth - doc.marginRight - 10,
-    y0 - 27,
-    8.5,
-    true,
-    displayTotalProfit >= 0 ? [0.02, 0.52, 0.35] : [0.75, 0.15, 0.22]
-  );
+  if (!hideProfit) {
+    doc.drawRightText(
+      `Gross Profit: ${formatCurrency(displayTotalProfit, cur)}`,
+      doc.pageWidth - doc.marginRight - 10,
+      y0 - 27,
+      8.5,
+      true,
+      displayTotalProfit >= 0 ? [0.02, 0.52, 0.35] : [0.75, 0.15, 0.22]
+    );
+  }
   doc.advanceY(54);
 
   const tableLeftX = doc.marginLeft;
   const colNumEnd = doc.marginLeft + 26;
-  const colProdEnd = doc.marginLeft + 258;
-  const colQtyEnd = doc.marginLeft + 342;
-  const colSalesEnd = doc.marginLeft + 434;
+  const colProdEnd = hideProfit ? doc.marginLeft + 320 : doc.marginLeft + 258;
+  const colQtyEnd = hideProfit ? doc.marginLeft + 412 : doc.marginLeft + 342;
   const tableRightX = doc.pageWidth - doc.marginRight;
-  const colDividers = [tableLeftX, colNumEnd, colProdEnd, colQtyEnd, colSalesEnd, tableRightX];
+  const colSalesEnd = hideProfit ? tableRightX : doc.marginLeft + 434;
+  const colDividers = hideProfit
+    ? [tableLeftX, colNumEnd, colProdEnd, colQtyEnd, tableRightX]
+    : [tableLeftX, colNumEnd, colProdEnd, colQtyEnd, colSalesEnd, tableRightX];
 
   const drawHeader = () => {
     const headerTop = doc.getY() + 3;
@@ -1172,7 +1178,9 @@ function buildSalesReportDoc(
     doc.drawText('PRODUCT NAME', colNumEnd + 8, yH, 7.5, true, [1, 1, 1]);
     doc.drawRightText('QTY SOLD', colQtyEnd - 8, yH, 7.5, true, [1, 1, 1]);
     doc.drawRightText('TOTAL SALES', colSalesEnd - 8, yH, 7.5, true, [1, 1, 1]);
-    doc.drawRightText('PROFIT', tableRightX - 8, yH, 7.5, true, [1, 1, 1]);
+    if (!hideProfit) {
+      doc.drawRightText('PROFIT', tableRightX - 8, yH, 7.5, true, [1, 1, 1]);
+    }
     doc.advanceY(22);
   };
 
@@ -1204,7 +1212,7 @@ function buildSalesReportDoc(
 
       doc.drawText(String(idx + 1), tableLeftX + 6, y, 8, false, [0.4, 0.45, 0.55]);
       doc.drawText(
-        truncate(row.productName || 'Unnamed Product', 40),
+        truncate(row.productName || 'Unnamed Product', hideProfit ? 52 : 40),
         colNumEnd + 8,
         y,
         8.2,
@@ -1218,14 +1226,16 @@ function buildSalesReportDoc(
         8.2,
         true
       );
-      doc.drawRightText(
-        `${row.totalProfit >= 0 ? '+' : ''}${formatCurrency(row.totalProfit, cur)}`,
-        tableRightX - 8,
-        y,
-        8.2,
-        true,
-        row.totalProfit >= 0 ? [0.02, 0.52, 0.35] : [0.75, 0.15, 0.22]
-      );
+      if (!hideProfit) {
+        doc.drawRightText(
+          `${row.totalProfit >= 0 ? '+' : ''}${formatCurrency(row.totalProfit, cur)}`,
+          tableRightX - 8,
+          y,
+          8.2,
+          true,
+          row.totalProfit >= 0 ? [0.02, 0.52, 0.35] : [0.75, 0.15, 0.22]
+        );
+      }
 
       doc.advanceY(15);
       const rowBottom = doc.getY() + 3;
@@ -1264,7 +1274,9 @@ function buildSalesReportDoc(
       const dayProf = daySales.reduce((sum, s) => sum + Number(s.grossProfit || 0), 0);
       drawGroupBar(
         formatDayHeader(ymd),
-        `Sales: ${formatCurrency(dayRev, cur)}  |  Profit: ${dayProf >= 0 ? '+' : ''}${formatCurrency(dayProf, cur)}`,
+        hideProfit
+          ? `Sales: ${formatCurrency(dayRev, cur)}`
+          : `Sales: ${formatCurrency(dayRev, cur)}  |  Profit: ${dayProf >= 0 ? '+' : ''}${formatCurrency(dayProf, cur)}`,
         [0.9, 0.94, 0.99],
         [0.1, 0.25, 0.52]
       );
@@ -1291,7 +1303,9 @@ function buildSalesReportDoc(
       const weekProf = wb.sales.reduce((sum, s) => sum + Number(s.grossProfit || 0), 0);
       drawGroupBar(
         wb.label.toUpperCase(),
-        `Week Sales: ${formatCurrency(weekRev, cur)}  |  Profit: ${weekProf >= 0 ? '+' : ''}${formatCurrency(weekProf, cur)}`,
+        hideProfit
+          ? `Week Sales: ${formatCurrency(weekRev, cur)}`
+          : `Week Sales: ${formatCurrency(weekRev, cur)}  |  Profit: ${weekProf >= 0 ? '+' : ''}${formatCurrency(weekProf, cur)}`,
         [0.86, 0.9, 0.98],
         [0.12, 0.18, 0.45]
       );
@@ -1303,7 +1317,9 @@ function buildSalesReportDoc(
         const dayProf = daySales.reduce((sum, s) => sum + Number(s.grossProfit || 0), 0);
         drawGroupBar(
           `  ${formatDayHeader(ymd)}`,
-          `${formatCurrency(dayRev, cur)}  |  ${dayProf >= 0 ? '+' : ''}${formatCurrency(dayProf, cur)}`,
+          hideProfit
+            ? formatCurrency(dayRev, cur)
+            : `${formatCurrency(dayRev, cur)}  |  ${dayProf >= 0 ? '+' : ''}${formatCurrency(dayProf, cur)}`,
           [0.95, 0.97, 0.99],
           [0.25, 0.32, 0.45]
         );
@@ -1320,7 +1336,8 @@ function buildSalesReportDoc(
         ? meta.startDate
         : `${meta.startDate}_to_${meta.endDate}`
       : new Date().toISOString().slice(0, 10);
-  const fileName = `sales_report_${meta.periodKey}_${meta.shopLabel
+  const filePrefix = hideProfit ? 'sales_report_no_profit' : 'sales_report';
+  const fileName = `${filePrefix}_${meta.periodKey}_${meta.shopLabel
     .toLowerCase()
     .replace(/\s+/g, '_')}_${dateTag}.pdf`;
   return { doc, fileName };

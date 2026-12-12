@@ -110,6 +110,14 @@ export class SalesService {
         return { success: false, error: `Product '${product.name}' is inactive and cannot be sold.` };
       }
 
+      const minSellingPrice = Number(product.sellingPrice || 0);
+      if (minSellingPrice > 0 && Number(itemInput.unitPrice) < minSellingPrice - 0.0001) {
+        return {
+          success: false,
+          error: `Huwezi kuuza '${product.name}' chini ya bei ya kuuzia (${minSellingPrice}).`,
+        };
+      }
+
       const itemTotal = itemInput.quantity * itemInput.unitPrice - (itemInput.discount || 0);
       subtotal += itemTotal;
       totalCostOfGoods += itemInput.quantity * product.purchasePrice;
