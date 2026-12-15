@@ -14,6 +14,7 @@ export const ALL_SHOP_ADMIN_PERMISSIONS: Omit<SellerPermissions, 'shopAdminShopI
   canManageSellers: true,
   canRecordPurchases: true,
   canViewPurchases: true,
+  canSell: true,
 };
 
 export function isPlatformAdmin(user?: User | null): boolean {
@@ -54,6 +55,12 @@ export function canAccessShopAsAdmin(user: User | null | undefined, shopId?: str
   if (isPlatformAdmin(user)) return true;
   if (!shopId) return false;
   return isShopAdmin(user, shopId);
+}
+
+export function canUserSell(user?: User | null): boolean {
+  if (!user) return false;
+  if (hasAdminAccess(user)) return true;
+  return user.permissions?.canSell !== false;
 }
 
 export function getAdminManagedShops(user: User | null | undefined, allShops: Shop[]): Shop[] {

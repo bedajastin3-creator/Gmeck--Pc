@@ -21,6 +21,7 @@ import {
   FileSpreadsheet,
   Download,
   Pencil,
+  Tag,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { InventoryService } from '../../services/inventoryService';
@@ -113,6 +114,9 @@ export const AdminInventory: React.FC = () => {
     Record<string, ShopLocationFilter>
   >({});
 
+  // Per-shop category filter ('ALL' | 'UNCATEGORIZED' | categoryId)
+  const [shopCategoryFilters, setShopCategoryFilters] = useState<Record<string, string>>({});
+
   // Full-screen Movements filters (default: Month, expand step: 10)
   const [movementPeriod, setMovementPeriod] = useState<MovementPeriod>('MONTH');
   const [movementStartDate, setMovementStartDate] = useState(
@@ -180,6 +184,7 @@ export const AdminInventory: React.FC = () => {
   // Reset per-shop overrides and open stock view whenever user selects All / Shop / Store Products from menu
   useEffect(() => {
     setShopLocationFilters({});
+    setShopCategoryFilters({});
     setVisibleCounts({});
     setActiveTabState('stock');
     if (keepAuditProductRef.current) {
@@ -232,6 +237,13 @@ export const AdminInventory: React.FC = () => {
     inventoryFilter === 'SHOP' || inventoryFilter === 'STORE' ? inventoryFilter : 'ALL';
 
   const settings = dbState.settings;
+  const allCategories = dbState.categories || [];
+  const categoryNameById = new Map<string, string>();
+  for (const cat of allCategories) {
+    if (cat?.id && cat?.name) {
+      categoryNameById.set(cat.id, cat.name);
+    }
+  }
   const visibleShopIdSet = new Set(shops.map(s => s.id));
   const visibleProducts = (dbState.products || []).filter(
     p => platformAdmin || (!!p.shopId && visibleShopIdSet.has(p.shopId))
@@ -458,6 +470,34 @@ export const AdminInventory: React.FC = () => {
       ...prev,
       [shopId]: PAGE_SIZE,
     }));
+  };
+
+  const getShopCategoryFilter = (shopId: string): string =>
+    shopCategoryFilters[shopId] ?? 'ALL';
+
+  const handleSetShopCategoryFilter = (shopId: string, nextCategoryId: string) => {
+    setShopCategoryFilters(prev => ({
+      ...prev,
+      [shopId]: nextCategoryId,
+    }));
+    setVisibleCounts(prev => ({
+      ...prev,
+      [shopId]: PAGE_SIZE,
+    }));
+  };
+
+  const matchesShopCategoryFilter = (p: Product, catFilter: string): boolean => {
+    if (!catFilter || catFilter === 'ALL') return true;
+    const hasValidCat = Boolean(p.categoryId && categoryNameById.has(p.categoryId));
+    if (catFilter === 'UNCATEGORIZED') return !hasValidCat;
+    return p.categoryId === catFilter;
+  };
+
+  const getCategoryFilterLabel = (shopId: string): string | undefined => {
+    const catFilter = getShopCategoryFilter(shopId);
+    if (!catFilter || catFilter === 'ALL') return undefined;
+    if (catFilter === 'UNCATEGORIZED') return 'Uncategorized';
+    return categoryNameById.get(catFilter) || undefined;
   };
 
   const handleSetGlobalInventoryScope = (next: ShopLocationFilter) => {
@@ -991,9 +1031,12 @@ export const AdminInventory: React.FC = () => {
       }
 
       scopesUsed.add(mode);
+      const categoryName =
+        (p.categoryId && categoryNameById.get(p.categoryId)) || 'Uncategorized';
       rows.push({
         shopName,
         productName: p.name || 'Unnamed Product',
+        categoryName,
         variation: p.variation || '',
         sku: p.sku || '',
         unit: p.unit || 'pcs',
@@ -1017,10 +1060,14 @@ export const AdminInventory: React.FC = () => {
       const targetGroup = groupedByShop.find(g => g.shop.id === targetShopId);
       const shopObj = targetGroup?.shop || shops.find(s => s.id === targetShopId);
       const mode = getShopLocationFilter(targetShopId);
+      const catFilter = getShopCategoryFilter(targetShopId);
+      const categoryLabel = getCategoryFilterLabel(targetShopId);
       scopesUsed.add(mode);
 
       if (targetGroup) {
-        targetGroup.products.forEach(p => appendProductRow(p, targetGroup.shop.name, mode));
+        targetGroup.products
+          .filter(p => matchesShopCategoryFilter(p, catFilter))
+          .forEach(p => appendProductRow(p, targetGroup.shop.name, mode));
       }
 
       return {
@@ -1028,17 +1075,21 @@ export const AdminInventory: React.FC = () => {
         meta: {
           scope: mode,
           shopLabel: shopObj?.name || 'Shop',
+          categoryLabel,
           searchQuery,
           lowStockOnly: showLowStockOnly,
         },
       };
     }
 
-    // Global export across all currently visible shops (respecting selectedShopId + per-shop All/Shop/Store)
+    // Global export across all currently visible shops (respecting selectedShopId + per-shop All/Shop/Store + Category)
     groupedByShop.forEach(({ shop, products: shopProducts }) => {
       const mode = getShopLocationFilter(shop.id);
+      const catFilter = getShopCategoryFilter(shop.id);
       scopesUsed.add(mode);
-      shopProducts.forEach(p => appendProductRow(p, shop.name, mode));
+      shopProducts
+        .filter(p => matchesShopCategoryFilter(p, catFilter))
+        .forEach(p => appendProductRow(p, shop.name, mode));
     });
 
     if (productsWithNoShop.length > 0) {
@@ -1063,11 +1114,18 @@ export const AdminInventory: React.FC = () => {
           : 'Managed Shops'
         : 'All Shops';
 
+    const globalCategoryLabel = selectedShopObj
+      ? getCategoryFilterLabel(selectedShopObj.id)
+      : groupedByShop.length === 1
+        ? getCategoryFilterLabel(groupedByShop[0].shop.id)
+        : undefined;
+
     return {
       rows,
       meta: {
         scope: resolvedScope,
         shopLabel,
+        categoryLabel: globalCategoryLabel,
         searchQuery,
         lowStockOnly: showLowStockOnly,
       },
@@ -1447,6 +1505,12 @@ export const AdminInventory: React.FC = () => {
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="font-semibold text-white truncate">{p.name}</span>
+                {p.categoryId && categoryNameById.get(p.categoryId) && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[9px] font-semibold inline-flex items-center gap-0.5">
+                    <Tag className="w-2.5 h-2.5 text-blue-400" />
+                    {categoryNameById.get(p.categoryId)}
+                  </span>
+                )}
                 {p.variation && (
                   <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25 text-[9px] font-semibold inline-flex items-center gap-0.5">
                     <Layers className="w-2.5 h-2.5" />
@@ -1589,6 +1653,12 @@ export const AdminInventory: React.FC = () => {
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <h4 className="font-bold text-xs text-white truncate">{p.name}</h4>
+                {p.categoryId && categoryNameById.get(p.categoryId) && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[9px] font-semibold inline-flex items-center gap-0.5">
+                    <Tag className="w-2.5 h-2.5 text-blue-400" />
+                    {categoryNameById.get(p.categoryId)}
+                  </span>
+                )}
                 {p.variation && (
                   <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25 text-[9px] font-semibold inline-flex items-center gap-0.5">
                     <Layers className="w-2.5 h-2.5" />
@@ -2032,14 +2102,36 @@ export const AdminInventory: React.FC = () => {
               {groupedByShop.map(({ shop, products: shopProducts }) => {
                 const isCollapsed = collapsedShops.has(shop.id);
                 const locationFilter = getShopLocationFilter(shop.id);
+                const categoryFilter = getShopCategoryFilter(shop.id);
+                const activeCategoryLabel = getCategoryFilterLabel(shop.id);
 
-                // Filter per shop: ALL (default), SHOP (shop inventory only), STORE (store inventory only)
-                const filteredShopProducts = shopProducts.filter(p => {
-                  if (locationFilter === 'SHOP') {
-                    return hasAssignedShopFloor(p);
+                // Collect categories for this shop (plus any referenced by its products)
+                const shopCategoriesMap = new Map<string, string>();
+                for (const cat of allCategories) {
+                  if (cat.shopId === shop.id && cat.name) {
+                    shopCategoriesMap.set(cat.id, cat.name);
                   }
-                  if (locationFilter === 'STORE') {
-                    return hasAssignedWarehouseStore(p);
+                }
+                for (const sp of shopProducts) {
+                  if (sp.categoryId && !shopCategoriesMap.has(sp.categoryId)) {
+                    const matchedName = categoryNameById.get(sp.categoryId);
+                    if (matchedName) shopCategoriesMap.set(sp.categoryId, matchedName);
+                  }
+                }
+                const shopCategoryOptions = Array.from(shopCategoriesMap.entries())
+                  .map(([id, name]) => ({ id, name }))
+                  .sort((a, b) => a.name.localeCompare(b.name));
+
+                // Filter per shop: location (ALL / SHOP / STORE) + Category
+                const filteredShopProducts = shopProducts.filter(p => {
+                  if (locationFilter === 'SHOP' && !hasAssignedShopFloor(p)) {
+                    return false;
+                  }
+                  if (locationFilter === 'STORE' && !hasAssignedWarehouseStore(p)) {
+                    return false;
+                  }
+                  if (!matchesShopCategoryFilter(p, categoryFilter)) {
+                    return false;
                   }
                   return true;
                 });
@@ -2156,7 +2248,7 @@ export const AdminInventory: React.FC = () => {
 
                     {!isCollapsed && (
                       <>
-                        {/* Per-Shop Location Filter (All / Shop / Store) + Per-Shop PDF & Excel Downloads */}
+                        {/* Per-Shop Location & Category Filters + Per-Shop Print, PDF & Excel Downloads */}
                         <div className="px-3.5 sm:px-5 py-2.5 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -2199,6 +2291,28 @@ export const AdminInventory: React.FC = () => {
                                 <span>Store</span>
                               </button>
                             </div>
+
+                            <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1">
+                              <Tag className="w-3 h-3 text-blue-400 shrink-0" />
+                              <select
+                                aria-label={`Category filter for ${shop.name}`}
+                                value={categoryFilter}
+                                onChange={e => handleSetShopCategoryFilter(shop.id, e.target.value)}
+                                className="bg-transparent text-[11px] font-semibold text-slate-200 focus:outline-none cursor-pointer pr-1 max-w-[160px]"
+                              >
+                                <option value="ALL" className="bg-slate-900 text-white">
+                                  All Categories
+                                </option>
+                                {shopCategoryOptions.map(cat => (
+                                  <option key={cat.id} value={cat.id} className="bg-slate-900 text-white">
+                                    {cat.name}
+                                  </option>
+                                ))}
+                                <option value="UNCATEGORIZED" className="bg-slate-900 text-slate-300">
+                                  Uncategorized
+                                </option>
+                              </select>
+                            </div>
                           </div>
 
                           <div className="flex items-center gap-1.5">
@@ -2206,7 +2320,7 @@ export const AdminInventory: React.FC = () => {
                               type="button"
                               disabled={exportingKey !== null || filteredShopProducts.length === 0}
                               onClick={() => handlePrintInventoryPdf(shop.id)}
-                              title={`Print ${shop.name} (${getScopeShortText(locationFilter)}) PDF`}
+                              title={`Print ${shop.name} (${getScopeShortText(locationFilter)}${activeCategoryLabel ? ` · ${activeCategoryLabel}` : ''}) PDF`}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 disabled:opacity-40 text-[11px] font-semibold transition"
                             >
                               {exportingKey === `print:${shop.id}` ? (
@@ -2220,7 +2334,7 @@ export const AdminInventory: React.FC = () => {
                               type="button"
                               disabled={exportingKey !== null || filteredShopProducts.length === 0}
                               onClick={() => handleDownloadInventoryPdf(shop.id)}
-                              title={`Download ${shop.name} (${getScopeShortText(locationFilter)}) PDF`}
+                              title={`Download ${shop.name} (${getScopeShortText(locationFilter)}${activeCategoryLabel ? ` · ${activeCategoryLabel}` : ''}) PDF`}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 disabled:opacity-40 text-[11px] font-semibold transition"
                             >
                               {exportingKey === `pdf:${shop.id}` ? (
@@ -2234,7 +2348,7 @@ export const AdminInventory: React.FC = () => {
                               type="button"
                               disabled={exportingKey !== null || filteredShopProducts.length === 0}
                               onClick={() => handleDownloadInventoryExcel(shop.id)}
-                              title={`Download ${shop.name} (${getScopeShortText(locationFilter)}) Excel`}
+                              title={`Download ${shop.name} (${getScopeShortText(locationFilter)}${activeCategoryLabel ? ` · ${activeCategoryLabel}` : ''}) Excel`}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 disabled:opacity-40 text-[11px] font-semibold transition"
                             >
                               {exportingKey === `excel:${shop.id}` ? (
@@ -2251,11 +2365,13 @@ export const AdminInventory: React.FC = () => {
                           <div className="py-8 px-4 text-center text-xs text-slate-500">
                             No{' '}
                             {locationFilter === 'SHOP'
-                              ? 'shop'
+                              ? 'shop '
                               : locationFilter === 'STORE'
-                                ? 'store'
-                                : ''}{' '}
-                            inventory items found in {shop.name}.
+                                ? 'store '
+                                : ''}
+                            inventory items found
+                            {activeCategoryLabel ? ` in category "${activeCategoryLabel}"` : ''}{' '}
+                            for {shop.name}.
                           </div>
                         ) : (
                           <>

@@ -27,7 +27,7 @@ import { SyncService } from '../../services/syncService';
 import { User, SellerPermissions } from '../../types';
 import { SELLER_COLORS, getSellerColorById } from '../../utils/colors';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
-import { getShopAdminShopIds, hasAdminAccess, isPlatformAdmin, isShopAdmin } from '../../utils/permissions';
+import { canUserSell, getShopAdminShopIds, hasAdminAccess, isPlatformAdmin, isShopAdmin } from '../../utils/permissions';
 
 export const AdminSellers: React.FC = () => {
   const { currentUser, dbState, addToast, refreshUser, sellersSubTab, setSellersSubTab, sellersNavTick } = useApp();
@@ -212,7 +212,7 @@ export const AdminSellers: React.FC = () => {
     } else {
       setAssignedShopIds([]);
     }
-    setSellerPermissions({});
+    setSellerPermissions({ canSell: true });
     setFormError('');
     setIsAddModalOpen(true);
   };
@@ -256,8 +256,37 @@ export const AdminSellers: React.FC = () => {
   const togglePermission = (key: keyof SellerPermissions) => {
     setSellerPermissions(prev => ({
       ...prev,
-      [key]: !prev[key],
+      [key]: key === 'canSell' ? prev.canSell === false : !prev[key],
     }));
+  };
+
+  const handleQuickToggleSellerSelling = async (seller: User) => {
+    const nextAllowed = !canUserSell(seller);
+    const res = await SellerService.updateSeller(
+      seller.id,
+      {
+        permissions: {
+          ...(seller.permissions || {}),
+          canSell: nextAllowed,
+        },
+      },
+      currentUser
+    );
+    if (res.success) {
+      addToast({
+        type: nextAllowed ? 'success' : 'info',
+        title: nextAllowed ? 'Selling Enabled' : 'Selling Disabled',
+        description: nextAllowed
+          ? `${seller.name} can now make POS sales.`
+          : `Selling has been disabled for ${seller.name}.`,
+      });
+    } else {
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || 'Could not update selling permission.',
+      });
+    }
   };
 
   const handleQuickToggleSellerExpenses = async (seller: User) => {
@@ -311,9 +340,19 @@ export const AdminSellers: React.FC = () => {
         color: selectedColor,
         assignedShopIds,
         ...(platformAdmin
-          ? { permissions: sellerPermissions }
+          ? {
+              permissions: {
+                ...sellerPermissions,
+                canSell: sellerPermissions.canSell !== false,
+              },
+            }
           : shopAdm
-            ? { permissions: { canRecordExpenses: !!sellerPermissions.canRecordExpenses } }
+            ? {
+                permissions: {
+                  canRecordExpenses: !!sellerPermissions.canRecordExpenses,
+                  canSell: sellerPermissions.canSell !== false,
+                },
+              }
             : {}),
       },
       currentUser
@@ -348,9 +387,19 @@ export const AdminSellers: React.FC = () => {
         color: selectedColor,
         assignedShopIds,
         ...(platformAdmin
-          ? { permissions: sellerPermissions }
+          ? {
+              permissions: {
+                ...sellerPermissions,
+                canSell: sellerPermissions.canSell !== false,
+              },
+            }
           : shopAdm
-            ? { permissions: { canRecordExpenses: !!sellerPermissions.canRecordExpenses } }
+            ? {
+                permissions: {
+                  canRecordExpenses: !!sellerPermissions.canRecordExpenses,
+                  canSell: sellerPermissions.canSell !== false,
+                },
+              }
             : {}),
       },
       currentUser
@@ -575,9 +624,73 @@ export const AdminSellers: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Permissions Badges — Full list for Platform Admin, Add Expenses toggle for Shop Admin */}
-                {platformAdmin ? (
-                  permissionCount > 0 && (
+                {/* Quick Toggles (Allow Selling & Add Shop Expenses) for regular sellers */}
+                {(platformAdmin || shopAdm) && !isShopAdmin(seller) && (
+                  <div className="mb-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800/90">
+                      <div className="min-w-0">
+                        <span className="block text-[11px] font-semibold text-slate-200 leading-tight">
+                          Allow Selling (POS)
+                        </span>
+                        <span
+                          className={`block text-[10px] leading-tight mt-0.5 ${
+                            canUserSell(seller) ? 'text-emerald-400/90' : 'text-rose-400'
+                          }`}
+                        >
+                          {canUserSell(seller)
+                            ? 'Allowed to make POS sales'
+                            : 'Selling disabled — POS blocked'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleQuickToggleSellerSelling(seller)}
+                        aria-label={`Toggle selling access for ${seller.name}`}
+                        className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                          canUserSell(seller) ? 'bg-emerald-600' : 'bg-rose-600/80'
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                            canUserSell(seller) ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {shopAdm && !platformAdmin && (
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800/90">
+                        <div className="min-w-0">
+                          <span className="block text-[11px] font-semibold text-slate-200 leading-tight">
+                            Add Shop Expenses
+                          </span>
+                          <span className="block text-[10px] text-slate-500 leading-tight mt-0.5">
+                            {seller.permissions?.canRecordExpenses
+                              ? 'Allowed to record shop expenses'
+                              : 'Expense recording disabled'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickToggleSellerExpenses(seller)}
+                          aria-label={`Toggle expense access for ${seller.name}`}
+                          className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                            seller.permissions?.canRecordExpenses ? 'bg-emerald-600' : 'bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              seller.permissions?.canRecordExpenses ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Permissions Badges — Full list for Platform Admin */}
+                {platformAdmin && permissionCount > 0 && (
                     <div className="mb-3">
                       <span className="text-[10px] text-slate-400 font-medium uppercase tracking-wider block mb-1.5 flex items-center gap-1">
                         <Shield className="w-3 h-3 text-blue-400" />
@@ -646,35 +759,7 @@ export const AdminSellers: React.FC = () => {
                         )}
                       </div>
                     </div>
-                  )
-                ) : shopAdm && !isShopAdmin(seller) ? (
-                  <div className="mb-3 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800/90">
-                    <div className="min-w-0">
-                      <span className="block text-[11px] font-semibold text-slate-200 leading-tight">
-                        Add Shop Expenses
-                      </span>
-                      <span className="block text-[10px] text-slate-500 leading-tight mt-0.5">
-                        {seller.permissions?.canRecordExpenses
-                          ? 'Allowed to record shop expenses'
-                          : 'POS & Settings only'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleQuickToggleSellerExpenses(seller)}
-                      aria-label={`Toggle expense access for ${seller.name}`}
-                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
-                        seller.permissions?.canRecordExpenses ? 'bg-emerald-600' : 'bg-slate-700'
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                          seller.permissions?.canRecordExpenses ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                ) : null}
+                )}
 
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800/80 space-y-1.5 text-xs mb-4">
                   <div className="flex justify-between text-slate-400">
@@ -886,13 +971,44 @@ export const AdminSellers: React.FC = () => {
                 </div>
               </div>
 
-              {/* Permissions Section — Full selector for Platform Admin, Expense-only toggle for Shop Admin */}
+              {/* Permissions Section — Allow Selling (POS) + Full selector for Platform Admin, Expense toggle for Shop Admin */}
               {platformAdmin ? (
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1.5 flex items-center gap-1">
-                    <Shield className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Permissions Granted</span>
+                <div className="space-y-2.5">
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs font-semibold text-slate-100">
+                        Allow Selling (POS)
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5">
+                        {sellerPermissions.canSell !== false
+                          ? 'Seller can access POS and record sales.'
+                          : 'Selling is disabled — POS is hidden and blocked.'}
+                      </span>
+                    </span>
+                    <span
+                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                        sellerPermissions.canSell !== false ? 'bg-emerald-600' : 'bg-rose-600/80'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sellerPermissions.canSell !== false}
+                        onChange={() => togglePermission('canSell')}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          sellerPermissions.canSell !== false ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
                   </label>
+
+                  <div>
+                    <label className="block text-slate-300 font-semibold mb-1.5 flex items-center gap-1">
+                      <Shield className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Permissions Granted</span>
+                    </label>
                   <div className="space-y-1.5 max-h-48 overflow-y-auto p-2 rounded-lg bg-slate-950 border border-slate-800">
                     <label className="flex items-center justify-between cursor-pointer p-1.5 rounded hover:bg-slate-900">
                       <span className="text-xs text-slate-200">Edit Products (Modify existing)</span>
@@ -1015,34 +1131,67 @@ export const AdminSellers: React.FC = () => {
                     </label>
                   </div>
                 </div>
+                </div>
               ) : shopAdm ? (
-                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
-                  <span className="flex-1 min-w-0">
-                    <span className="block text-xs font-semibold text-slate-100">
-                      Allow Adding Shop Expenses
+                <div className="space-y-2">
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs font-semibold text-slate-100">
+                        Allow Selling (POS)
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5">
+                        {sellerPermissions.canSell !== false
+                          ? 'Seller can access POS and record sales.'
+                          : 'Selling is disabled — POS is hidden and blocked.'}
+                      </span>
                     </span>
-                    <span className="block text-[10px] text-slate-400 mt-0.5">
-                      Grants this seller access to record expenses for their assigned shop.
-                    </span>
-                  </span>
-                  <span
-                    className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
-                      sellerPermissions.canRecordExpenses ? 'bg-emerald-600' : 'bg-slate-700'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={!!sellerPermissions.canRecordExpenses}
-                      onChange={() => togglePermission('canRecordExpenses')}
-                      className="sr-only"
-                    />
                     <span
-                      className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                        sellerPermissions.canRecordExpenses ? 'translate-x-5' : 'translate-x-0'
+                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                        sellerPermissions.canSell !== false ? 'bg-emerald-600' : 'bg-rose-600/80'
                       }`}
-                    />
-                  </span>
-                </label>
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sellerPermissions.canSell !== false}
+                        onChange={() => togglePermission('canSell')}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          sellerPermissions.canSell !== false ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs font-semibold text-slate-100">
+                        Allow Adding Shop Expenses
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5">
+                        Grants this seller access to record expenses for their assigned shop.
+                      </span>
+                    </span>
+                    <span
+                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                        sellerPermissions.canRecordExpenses ? 'bg-emerald-600' : 'bg-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!!sellerPermissions.canRecordExpenses}
+                        onChange={() => togglePermission('canRecordExpenses')}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          sellerPermissions.canRecordExpenses ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </label>
+                </div>
               ) : null}
 
               <div>
@@ -1161,13 +1310,44 @@ export const AdminSellers: React.FC = () => {
                   )}
               </div>
 
-              {/* Permissions Section — Full selector for Platform Admin, Expense-only toggle for Shop Admin */}
+              {/* Permissions Section — Allow Selling (POS) + Full selector for Platform Admin, Expense toggle for Shop Admin */}
               {platformAdmin ? (
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1.5 flex items-center gap-1">
-                    <Shield className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Permissions Granted</span>
+                <div className="space-y-2.5">
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs font-semibold text-slate-100">
+                        Allow Selling (POS)
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5">
+                        {sellerPermissions.canSell !== false
+                          ? 'Seller can access POS and record sales.'
+                          : 'Selling is disabled — POS is hidden and blocked.'}
+                      </span>
+                    </span>
+                    <span
+                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                        sellerPermissions.canSell !== false ? 'bg-emerald-600' : 'bg-rose-600/80'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sellerPermissions.canSell !== false}
+                        onChange={() => togglePermission('canSell')}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          sellerPermissions.canSell !== false ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
                   </label>
+
+                  <div>
+                    <label className="block text-slate-300 font-semibold mb-1.5 flex items-center gap-1">
+                      <Shield className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Permissions Granted</span>
+                    </label>
                   <div className="space-y-1.5 max-h-48 overflow-y-auto p-2 rounded-lg bg-slate-950 border border-slate-800">
                     <label className="flex items-center justify-between cursor-pointer p-1.5 rounded hover:bg-slate-900">
                       <span className="text-xs text-slate-200">Edit Products (Modify existing)</span>
@@ -1290,34 +1470,67 @@ export const AdminSellers: React.FC = () => {
                     </label>
                   </div>
                 </div>
+                </div>
               ) : shopAdm ? (
-                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
-                  <span className="flex-1 min-w-0">
-                    <span className="block text-xs font-semibold text-slate-100">
-                      Allow Adding Shop Expenses
+                <div className="space-y-2">
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs font-semibold text-slate-100">
+                        Allow Selling (POS)
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5">
+                        {sellerPermissions.canSell !== false
+                          ? 'Seller can access POS and record sales.'
+                          : 'Selling is disabled — POS is hidden and blocked.'}
+                      </span>
                     </span>
-                    <span className="block text-[10px] text-slate-400 mt-0.5">
-                      Grants this seller access to record expenses for their assigned shop.
-                    </span>
-                  </span>
-                  <span
-                    className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
-                      sellerPermissions.canRecordExpenses ? 'bg-emerald-600' : 'bg-slate-700'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={!!sellerPermissions.canRecordExpenses}
-                      onChange={() => togglePermission('canRecordExpenses')}
-                      className="sr-only"
-                    />
                     <span
-                      className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                        sellerPermissions.canRecordExpenses ? 'translate-x-5' : 'translate-x-0'
+                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                        sellerPermissions.canSell !== false ? 'bg-emerald-600' : 'bg-rose-600/80'
                       }`}
-                    />
-                  </span>
-                </label>
+                    >
+                      <input
+                        type="checkbox"
+                        checked={sellerPermissions.canSell !== false}
+                        onChange={() => togglePermission('canSell')}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          sellerPermissions.canSell !== false ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition">
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs font-semibold text-slate-100">
+                        Allow Adding Shop Expenses
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5">
+                        Grants this seller access to record expenses for their assigned shop.
+                      </span>
+                    </span>
+                    <span
+                      className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
+                        sellerPermissions.canRecordExpenses ? 'bg-emerald-600' : 'bg-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!!sellerPermissions.canRecordExpenses}
+                        onChange={() => togglePermission('canRecordExpenses')}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          sellerPermissions.canRecordExpenses ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </label>
+                </div>
               ) : null}
 
               <div>

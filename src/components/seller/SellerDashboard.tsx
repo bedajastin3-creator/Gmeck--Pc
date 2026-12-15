@@ -12,6 +12,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { ReportService } from '../../services/reportService';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import { canUserSell } from '../../utils/permissions';
 
 export const SellerDashboard: React.FC = () => {
   const {
@@ -74,18 +75,20 @@ export const SellerDashboard: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            id="start-new-sale-btn"
-            onClick={() => setActiveTab('new_sale')}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-xs text-white shadow-lg transition-all cursor-pointer"
-            style={{ backgroundColor: sellerColor.primary }}
-          >
-            <ShoppingCart className="w-4 h-4" />
-            <span>Start New Sale</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        {canUserSell(currentUser) && (
+          <div className="flex items-center gap-2">
+            <button
+              id="start-new-sale-btn"
+              onClick={() => setActiveTab('new_sale')}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-xs text-white shadow-lg transition-all cursor-pointer"
+              style={{ backgroundColor: sellerColor.primary }}
+            >
+              <ShoppingCart className="w-4 h-4" />
+              <span>Start New Sale</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* KPI Cards */}
@@ -184,12 +187,14 @@ export const SellerDashboard: React.FC = () => {
           <div className="p-8 text-center text-slate-500">
             <Receipt className="w-10 h-10 mx-auto mb-2 opacity-40" />
             <p className="text-sm font-medium text-slate-400">No sales recorded yet today</p>
-            <button
-              onClick={() => setActiveTab('new_sale')}
-              className="mt-3 px-4 py-2 rounded-lg text-xs font-semibold text-white transition inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500"
-            >
-              <span>Start First Sale</span>
-            </button>
+            {canUserSell(currentUser) && (
+              <button
+                onClick={() => setActiveTab('new_sale')}
+                className="mt-3 px-4 py-2 rounded-lg text-xs font-semibold text-white transition inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500"
+              >
+                <span>Start First Sale</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">

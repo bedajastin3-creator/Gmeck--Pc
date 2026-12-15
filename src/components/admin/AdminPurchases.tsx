@@ -177,8 +177,16 @@ function toLocalYMD(date: Date): string {
 }
 
 function getPurchaseLocalYMD(purchase: Purchase): string {
-  if (purchase.date && /^\d{4}-\d{2}-\d{2}$/.test(purchase.date.trim())) {
-    return purchase.date.trim();
+  const rawDate = typeof purchase.date === 'string' ? purchase.date.trim() : '';
+  const exactOrPrefix = /^(\d{4}-\d{2}-\d{2})/.exec(rawDate);
+  if (exactOrPrefix) {
+    return exactOrPrefix[1];
+  }
+  if (rawDate) {
+    const parsedDate = new Date(rawDate);
+    if (!Number.isNaN(parsedDate.getTime())) {
+      return toLocalYMD(parsedDate);
+    }
   }
   const d = new Date(purchase.createdAt);
   if (!Number.isNaN(d.getTime())) {
@@ -397,8 +405,14 @@ export const AdminPurchases: React.FC = () => {
 
   // List search, period filter & pagination
   const todayYMD = toLocalYMD(new Date());
+  const yesterdayYMD = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    return toLocalYMD(d);
+  })();
   const [searchQuery, setSearchQuery] = useState('');
   const [periodFilter, setPeriodFilter] = useState<PurchasePeriodFilter>('all');
+  const [selectedDayDate, setSelectedDayDate] = useState(() => toLocalYMD(new Date()));
   const [customStartDate, setCustomStartDate] = useState(() => {
     const d = new Date();
     d.setDate(1);
@@ -511,6 +525,7 @@ export const AdminPurchases: React.FC = () => {
   const settings = dbState.settings;
   const platformAdmin = currentUser ? isPlatformAdmin(currentUser) : false;
   const shopAdmin = currentUser ? isShopAdmin(currentUser) : false;
+  const canSelectPurchaseDate = platformAdmin || shopAdmin;
   const isSeller = currentUser ? !hasAdminAccess(currentUser) : false;
 
   const availableShops = useMemo(() => {
@@ -570,12 +585,13 @@ export const AdminPurchases: React.FC = () => {
     const now = new Date();
     const today = toLocalYMD(now);
     if (periodFilter === 'day') {
+      const targetDay = selectedDayDate && selectedDayDate <= today ? selectedDayDate : today;
       return {
-        startDate: today,
-        endDate: today,
+        startDate: targetDay,
+        endDate: targetDay,
         periodTitle: 'Daily Purchases Report',
-        periodLabel: 'Day (Today)',
-        dateRangeText: formatReadableYMD(today),
+        periodLabel: targetDay === today ? 'Day (Today)' : formatReadableYMD(targetDay),
+        dateRangeText: formatReadableYMD(targetDay),
       };
     }
     if (periodFilter === 'week') {
@@ -622,7 +638,7 @@ export const AdminPurchases: React.FC = () => {
       periodLabel: 'All Dates',
       dateRangeText: 'All Recorded Dates',
     };
-  }, [periodFilter, customStartDate, customEndDate]);
+  }, [periodFilter, selectedDayDate, customStartDate, customEndDate]);
 
   const storeNameMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -833,7 +849,15 @@ export const AdminPurchases: React.FC = () => {
   // Reset pagination on search, period, or shop change
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [searchQuery, periodFilter, customStartDate, customEndDate, searchPeriodOnly, selectedShopId]);
+  }, [
+    searchQuery,
+    periodFilter,
+    selectedDayDate,
+    customStartDate,
+    customEndDate,
+    searchPeriodOnly,
+    selectedShopId,
+  ]);
 
   useEffect(() => {
     setVisibleReturnsCount(PAGE_SIZE);
@@ -1782,7 +1806,9 @@ export const AdminPurchases: React.FC = () => {
     );
     setDestinationType(draft.destinationType || (draft.storeId ? 'STORE' : 'SHOP_FLOOR'));
     setPurchaseStoreId(draft.storeId || '');
-    setPurchaseDate(draft.date || toLocalYMD(new Date()));
+    setPurchaseDate(
+      canSelectPurchaseDate ? draft.date || toLocalYMD(new Date()) : toLocalYMD(new Date())
+    );
     setSupplierName(
       draft.supplierName && draft.supplierName.toLowerCase() !== 'walk-in supplier'
         ? draft.supplierName
@@ -2201,6 +2227,24 @@ export const AdminPurchases: React.FC = () => {
     });
   };
 
+  const focusPurchaseListOnDateIfHidden = (targetYmd: string) => {
+    if (periodFilter === 'all') return;
+    if (periodFilter === 'day') {
+      if (selectedDayDate !== targetYmd) {
+        setSelectedDayDate(targetYmd);
+      }
+      return;
+    }
+    if (
+      periodRange.startDate &&
+      periodRange.endDate &&
+      (targetYmd < periodRange.startDate || targetYmd > periodRange.endDate)
+    ) {
+      setPeriodFilter('day');
+      setSelectedDayDate(targetYmd);
+    }
+  };
+
   const handleSaveDraft = () => {
     if (isSavingPurchaseRef.current || editingPurchase) return;
     setFormError('');
@@ -2211,7 +2255,9 @@ export const AdminPurchases: React.FC = () => {
       return;
     }
 
-    const effectiveDate = purchaseDate.trim() || toLocalYMD(new Date());
+    const effectiveDate = canSelectPurchaseDate
+      ? purchaseDate.trim() || toLocalYMD(new Date())
+      : toLocalYMD(new Date());
     if (effectiveDate > toLocalYMD(new Date())) {
       setFormError('Purchase date cannot be in the future. Choose today or a previous date.');
       return;
@@ -2398,10 +2444,16 @@ export const AdminPurchases: React.FC = () => {
       });
     }
 
-    const effectiveDate =
-      draft.date && draft.date <= toLocalYMD(new Date())
-        ? draft.date
-        : toLocalYMD(new Date());
+    const effectiveDate = canSelectPurchaseDate
+      ? (draft.date || '').trim() || toLocalYMD(new Date())
+      : toLocalYMD(new Date());
+    if (effectiveDate > toLocalYMD(new Date())) {
+      openEditDraft(
+        draft,
+        'Purchase date cannot be in the future. Choose today or a previous date.'
+      );
+      return;
+    }
     const finalSupplierName = draft.supplierName?.trim() || 'Walk-in Supplier';
     const parsedDraftPaid =
       draft.paymentStatus === 'PARTIAL' && draft.initialPaidAmount
@@ -2430,6 +2482,7 @@ export const AdminPurchases: React.FC = () => {
       if (res.success) {
         removeLocalDraftById(draft.id);
         setPurchaseListMode('submitted');
+        focusPurchaseListOnDateIfHidden(effectiveDate);
         addToast({
           type: 'success',
           title: res.createdDebt
@@ -2474,7 +2527,11 @@ export const AdminPurchases: React.FC = () => {
     if (isSavingPurchaseRef.current) return;
     setFormError('');
 
-    const effectiveDate = purchaseDate.trim() || toLocalYMD(new Date());
+    const effectiveDate = canSelectPurchaseDate
+      ? purchaseDate.trim() || toLocalYMD(new Date())
+      : editingPurchase
+        ? getPurchaseLocalYMD(editingPurchase)
+        : toLocalYMD(new Date());
     if (effectiveDate > toLocalYMD(new Date())) {
       setFormError('Purchase date cannot be in the future. Choose today or a previous date.');
       return;
@@ -2679,6 +2736,7 @@ export const AdminPurchases: React.FC = () => {
           setCreditDueDate('');
           setInitialPaidAmount('');
           setPurchaseListMode('submitted');
+          focusPurchaseListOnDateIfHidden(effectiveDate);
           setPurchasesSubTab('list');
         } else {
           setFormError(res.error || 'Failed to update purchase.');
@@ -2739,6 +2797,7 @@ export const AdminPurchases: React.FC = () => {
                 : `Order from ${finalSupplierName} recorded for ${effectiveDate}. Shop floor inventories were restocked.`,
           });
           setPurchaseListMode('submitted');
+          focusPurchaseListOnDateIfHidden(effectiveDate);
           setPurchasesSubTab('list');
         } else {
           setFormError(res.error || 'Failed to record purchase.');
@@ -2766,7 +2825,11 @@ export const AdminPurchases: React.FC = () => {
       setBusinessLocationKey(savedWip?.businessLocationKey || '');
       setDestinationType(savedWip?.destinationType || 'SHOP_FLOOR');
       setPurchaseStoreId(savedWip?.purchaseStoreId || '');
-      setPurchaseDate(savedWip?.purchaseDate || toLocalYMD(new Date()));
+      setPurchaseDate(
+        canSelectPurchaseDate
+          ? savedWip?.purchaseDate || toLocalYMD(new Date())
+          : toLocalYMD(new Date())
+      );
       setSupplierName(savedWip?.supplierName || '');
       setSupplierPhone(savedWip?.supplierPhone || '');
       setInvoiceNumber(savedWip?.invoiceNumber || '');
@@ -3694,73 +3757,85 @@ export const AdminPurchases: React.FC = () => {
               </div>
             )}
 
-            {/* Purchase Date Calendar */}
-            <div
-              className={`p-3.5 rounded-xl border space-y-2 transition ${
-                purchaseDate < todayYMD
-                  ? 'bg-amber-500/10 border-amber-500/35'
-                  : 'bg-slate-950/80 border-slate-800'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-slate-200 font-semibold flex items-center gap-1.5">
-                  <Calendar
-                    className={`w-4 h-4 ${
-                      purchaseDate < todayYMD ? 'text-amber-400' : 'text-blue-400'
-                    }`}
-                  />
-                  <span>Purchase Date</span>
-                  {purchaseDate === todayYMD ? (
-                    <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-blue-300 text-[10px] font-bold">
-                      Today
-                    </span>
-                  ) : (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
-                      Past Date ({formatReadableYMD(purchaseDate)})
-                    </span>
-                  )}
-                </label>
-
-                <div className="flex items-center gap-2">
-                  <input
-                    type="date"
-                    value={purchaseDate}
-                    max={todayYMD}
-                    onChange={e => {
-                      const val = e.target.value;
-                      if (!val) {
-                        setPurchaseDate(todayYMD);
-                        return;
-                      }
-                      setPurchaseDate(val > todayYMD ? todayYMD : val);
-                    }}
-                    className={`bg-slate-900 border rounded-lg px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 ${
-                      purchaseDate < todayYMD
-                        ? 'border-amber-500/50 focus:ring-amber-500'
-                        : 'border-slate-700 focus:ring-blue-500'
-                    }`}
-                  />
-                  {purchaseDate !== todayYMD && (
-                    <button
-                      type="button"
-                      onClick={() => setPurchaseDate(todayYMD)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 text-[11px] font-semibold transition"
-                    >
-                      Back to Today
-                    </button>
-                  )}
-                </div>
-              </div>
-              <p
-                className={`text-[11px] ${
-                  purchaseDate < todayYMD ? 'text-amber-300/90' : 'text-slate-500'
+            {/* Purchase Date Calendar — Visible ONLY to Platform Admin and Shop Admin */}
+            {canSelectPurchaseDate && (
+              <div
+                className={`p-3.5 rounded-xl border space-y-2.5 transition ${
+                  purchaseDate < todayYMD
+                    ? 'bg-amber-500/10 border-amber-500/35'
+                    : 'bg-slate-950/80 border-slate-800'
                 }`}
               >
-                {purchaseDate < todayYMD
-                  ? `This purchase will be listed and filtered under ${formatReadableYMD(purchaseDate)}.`
-                  : 'Defaults to today. Pick an earlier calendar date to record a past purchase.'}
-              </p>
-            </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-slate-200 font-semibold flex items-center gap-1.5">
+                    <Calendar
+                      className={`w-4 h-4 ${
+                        purchaseDate < todayYMD ? 'text-amber-400' : 'text-blue-400'
+                      }`}
+                    />
+                    <span>Purchase Date</span>
+                    {purchaseDate === todayYMD ? (
+                      <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-blue-300 text-[10px] font-bold">
+                        Today
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+                        Past Date ({formatReadableYMD(purchaseDate)})
+                      </span>
+                    )}
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      id="purchase-date-calendar"
+                      type="date"
+                      value={purchaseDate}
+                      max={todayYMD}
+                      onChange={e => {
+                        const val = e.target.value;
+                        if (!val) {
+                          setPurchaseDate(todayYMD);
+                          return;
+                        }
+                        setPurchaseDate(val > todayYMD ? todayYMD : val);
+                      }}
+                      className={`bg-slate-900 border rounded-lg px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 ${
+                        purchaseDate < todayYMD
+                          ? 'border-amber-500/50 focus:ring-amber-500'
+                          : 'border-slate-700 focus:ring-blue-500'
+                      }`}
+                    />
+                    {purchaseDate !== yesterdayYMD && (
+                      <button
+                        type="button"
+                        onClick={() => setPurchaseDate(yesterdayYMD)}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold transition"
+                      >
+                        Yesterday
+                      </button>
+                    )}
+                    {purchaseDate !== todayYMD && (
+                      <button
+                        type="button"
+                        onClick={() => setPurchaseDate(todayYMD)}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 text-[11px] font-semibold transition"
+                      >
+                        Today
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p
+                  className={`text-[11px] ${
+                    purchaseDate < todayYMD ? 'text-amber-300/90' : 'text-slate-500'
+                  }`}
+                >
+                  {purchaseDate < todayYMD
+                    ? `This purchase will be saved and listed under ${formatReadableYMD(purchaseDate)}.`
+                    : 'Defaults to today. Select a previous calendar date to record a past purchase.'}
+                </p>
+              </div>
+            )}
 
             {/* Supplier Selector (+ New Supplier), Supplier Phone Number, Vendor Invoice # */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
@@ -6291,6 +6366,44 @@ export const AdminPurchases: React.FC = () => {
           )}
         </div>
 
+        {/* Single Day Calendar Selector */}
+        {purchaseListMode === 'submitted' && periodFilter === 'day' && (
+          <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-800/80">
+            <div className="flex items-center gap-2">
+              <Calendar className="w-3.5 h-3.5 text-blue-400" />
+              <label className="text-[11px] text-slate-400 font-medium">Selected Date</label>
+              <input
+                type="date"
+                value={selectedDayDate}
+                max={todayYMD}
+                onChange={e => {
+                  const val = e.target.value;
+                  setSelectedDayDate(!val || val > todayYMD ? todayYMD : val);
+                }}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
+            {selectedDayDate !== yesterdayYMD && (
+              <button
+                type="button"
+                onClick={() => setSelectedDayDate(yesterdayYMD)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold transition"
+              >
+                Yesterday
+              </button>
+            )}
+            {selectedDayDate !== todayYMD && (
+              <button
+                type="button"
+                onClick={() => setSelectedDayDate(todayYMD)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-blue-300 text-[11px] font-semibold transition"
+              >
+                Today
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Custom Date Range Inputs */}
         {purchaseListMode === 'submitted' && periodFilter === 'custom' && (
           <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-800/80">
@@ -6664,8 +6777,20 @@ export const AdminPurchases: React.FC = () => {
                             <span>{purchase.supplierPhone}</span>
                           </div>
                         )}
-                        <p className="text-[10px] font-mono text-slate-400 mt-0.5">
-                          {formatReadableYMD(purchaseYmd)} · {formatDateTime(purchase.createdAt)}
+                        <p className="text-[10px] font-mono text-slate-400 mt-0.5 flex items-center gap-1">
+                          <Calendar className="w-3 h-3 text-blue-400 shrink-0" />
+                          <span className="text-slate-200 font-semibold">
+                            {formatReadableYMD(purchaseYmd)}
+                          </span>
+                          {purchase.createdAt && !Number.isNaN(new Date(purchase.createdAt).getTime()) && (
+                            <span className="text-slate-500">
+                              ·{' '}
+                              {new Date(purchase.createdAt).toLocaleTimeString(undefined, {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
                         </p>
                       </div>
                       <div className="text-right shrink-0">

@@ -5,7 +5,7 @@ import { SyncService, SyncState } from '../services/syncService';
 import { CloudflareApi } from '../services/cloudflareApi';
 import { User, Sale, ToastMessage, Shop } from '../types';
 import { getColorOption } from '../utils/colors';
-import { hasAdminAccess } from '../utils/permissions';
+import { canUserSell, hasAdminAccess } from '../utils/permissions';
 import { CachedHomeSnapshot, HomeCacheService } from '../services/homeCacheService';
 import { PersistentCacheService } from '../services/persistentCacheService';
 
@@ -124,7 +124,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
   const [activeTab, setActiveTabState] = useState<string>(() => {
     const u = AuthService.getActiveUser();
-    if (u && !hasAdminAccess(u)) return 'new_sale';
+    if (u && !hasAdminAccess(u)) {
+      if (canUserSell(u)) return 'new_sale';
+      const canExpense = Boolean(u.permissions?.canViewExpenses || u.permissions?.canRecordExpenses);
+      return canExpense ? 'expenses' : 'settings';
+    }
     return 'dashboard';
   });
   const [storesSubTab, setStoresSubTab] = useState<StoresSubTab>('stores');
@@ -184,14 +188,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     currentUserRef.current = currentUser;
     if (currentUser && !hasAdminAccess(currentUser)) {
+      const canSell = canUserSell(currentUser);
       const canExpense = Boolean(
         currentUser.permissions?.canViewExpenses || currentUser.permissions?.canRecordExpenses
       );
       setActiveTabState(prev => {
-        if (prev === 'new_sale' || prev === 'settings') return prev;
+        if (prev === 'settings' || prev === 'assistant_ranking') return prev;
         if (prev === 'expenses' && canExpense) return prev;
-        return 'new_sale';
+        if (prev === 'new_sale' && canSell) return prev;
+        if (canSell) return 'new_sale';
+        if (canExpense) return 'expenses';
+        return 'settings';
       });
+    } else if (currentUser && hasAdminAccess(currentUser)) {
+      setActiveTabState(prev => (prev === 'assistant_ranking' ? 'dashboard' : prev));
     }
   }, [currentUser]);
 
@@ -200,8 +210,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       void pullCloudData(true, true);
     }
     if (currentUserRef.current && !hasAdminAccess(currentUserRef.current)) {
+      const canSell = canUserSell(currentUserRef.current);
       if (tab === 'settings') {
         setActiveTabState('settings');
+        return;
+      }
+      if (tab === 'assistant_ranking') {
+        setActiveTabState('assistant_ranking');
         return;
       }
       const canExpense = Boolean(
@@ -212,7 +227,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActiveTabState('expenses');
         return;
       }
-      setActiveTabState('new_sale');
+      if (canSell) {
+        setActiveTabState('new_sale');
+      } else {
+        setActiveTabState(canExpense ? 'expenses' : 'settings');
+      }
+      return;
+    }
+    if (tab === 'assistant_ranking') {
+      setActiveTabState('dashboard');
       return;
     }
     setActiveTabState(tab);
@@ -622,7 +645,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (freshUser.role === 'ADMIN') {
       setActiveTab('dashboard');
     } else {
-      setActiveTab('new_sale');
+      const canExpense = Boolean(
+        freshUser.permissions?.canViewExpenses || freshUser.permissions?.canRecordExpenses
+      );
+      setActiveTab(
+        hasAdminAccess(freshUser)
+          ? 'dashboard'
+          : canUserSell(freshUser)
+            ? 'new_sale'
+            : canExpense
+              ? 'expenses'
+              : 'settings'
+      );
       const sellerShops = (dbState.shops || []).filter(
         s => s.status === 'ACTIVE' && (freshUser.assignedShopIds || []).includes(s.id)
       );

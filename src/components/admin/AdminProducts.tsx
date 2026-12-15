@@ -19,10 +19,19 @@ import {
   Layers,
   History,
   ArrowLeft,
+  Printer,
+  FileSpreadsheet,
+  FileText,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ProductService } from '../../services/productService';
 import { CategoryService } from '../../services/categoryService';
+import { ExcelExportService } from '../../services/excelExportService';
+import {
+  downloadProductsCatalogPdf,
+  printProductsCatalogPdf,
+  ProductsExportMeta,
+} from '../../utils/pdfExport';
 import { Product, Category, ProductImage } from '../../types';
 import { formatCurrency } from '../../utils/formatters';
 import { ProductThumbnail } from '../common/ProductThumbnail';
@@ -37,6 +46,7 @@ import {
 } from '../../utils/permissions';
 
 const PAGE_SIZE = 5;
+const CATEGORY_PAGE_SIZE = 6;
 
 export const AdminProducts: React.FC = () => {
   const {
@@ -53,13 +63,16 @@ export const AdminProducts: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [shopFilter, setShopFilter] = useState('ALL');
   const [categoryShopFilter, setCategoryShopFilter] = useState('ALL');
+  const [categorySearchQuery, setCategorySearchQuery] = useState('');
 
   // Collapse state per shop
   const [collapsedShops, setCollapsedShops] = useState<Set<string>>(new Set());
 
-  // Pagination state per shop
+  // Pagination state per shop (local in-memory slicing — zero DB calls)
   const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>({});
+  const [catVisibleCounts, setCatVisibleCounts] = useState<Record<string, number>>({});
   const [loadingShops, setLoadingShops] = useState<Set<string>>(new Set());
+  const [exportingMode, setExportingMode] = useState<'print' | 'pdf' | 'excel' | null>(null);
 
   // Product edit / delete state
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -142,17 +155,23 @@ export const AdminProducts: React.FC = () => {
     );
   }
 
+  const categoryNameById = new Map<string, string>(
+    categories.map(c => [c.id, c.name || ''] as [string, string])
+  );
+
   const products = allProducts.filter(p => {
     if (shopFilter !== 'ALL' && p.shopId !== shopFilter) return false;
     if (categoryFilter !== 'ALL' && p.categoryId !== categoryFilter) return false;
     if (statusFilter !== 'ALL' && p.status !== statusFilter) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
+      const catName = p.categoryId ? categoryNameById.get(p.categoryId) || '' : '';
       return (
         p.name.toLowerCase().includes(q) ||
         (p.variation || '').toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
-        p.barcode.toLowerCase().includes(q)
+        p.barcode.toLowerCase().includes(q) ||
+        catName.toLowerCase().includes(q)
       );
     }
     return true;
@@ -178,25 +197,30 @@ export const AdminProducts: React.FC = () => {
   };
 
   // ==============================
-  // PAGINATION HELPERS
+  // PAGINATION & FILTER HELPERS (Local in-memory — zero DB cost)
   // ==============================
+  useEffect(() => {
+    setVisibleCounts({});
+  }, [searchQuery, shopFilter, categoryFilter, statusFilter]);
+
+  useEffect(() => {
+    setCatVisibleCounts({});
+  }, [categorySearchQuery, categoryShopFilter]);
+
   const getVisibleCount = (shopId: string): number => {
     return visibleCounts[shopId] ?? PAGE_SIZE;
   };
 
   const handleSeeMore = (shopId: string) => {
-    setLoadingShops(prev => new Set(prev).add(shopId));
-    setTimeout(() => {
-      setVisibleCounts(prev => ({
-        ...prev,
-        [shopId]: (prev[shopId] ?? PAGE_SIZE) + PAGE_SIZE,
-      }));
-      setLoadingShops(prev => {
-        const next = new Set(prev);
-        next.delete(shopId);
-        return next;
-      });
-    }, 300);
+    setLoadingShops(prev => {
+      const next = new Set(prev);
+      next.delete(shopId);
+      return next;
+    });
+    setVisibleCounts(prev => ({
+      ...prev,
+      [shopId]: (prev[shopId] ?? PAGE_SIZE) + PAGE_SIZE,
+    }));
   };
 
   const handleSeeLess = (shopId: string) => {
@@ -204,6 +228,177 @@ export const AdminProducts: React.FC = () => {
       ...prev,
       [shopId]: PAGE_SIZE,
     }));
+  };
+
+  const getCategoryVisibleCount = (shopId: string): number => {
+    return catVisibleCounts[shopId] ?? CATEGORY_PAGE_SIZE;
+  };
+
+  const handleSeeMoreCategories = (shopId: string) => {
+    setCatVisibleCounts(prev => ({
+      ...prev,
+      [shopId]: (prev[shopId] ?? CATEGORY_PAGE_SIZE) + CATEGORY_PAGE_SIZE,
+    }));
+  };
+
+  const handleSeeLessCategories = (shopId: string) => {
+    setCatVisibleCounts(prev => ({
+      ...prev,
+      [shopId]: CATEGORY_PAGE_SIZE,
+    }));
+  };
+
+  const handleOpenCategoryProducts = (cat: Category) => {
+    setShopFilter(cat.shopId || 'ALL');
+    setCategoryFilter(cat.id);
+    setStatusFilter('ALL');
+    setSearchQuery('');
+    setVisibleCounts({});
+    if (cat.shopId) {
+      setCollapsedShops(prev => {
+        const next = new Set(prev);
+        next.delete(cat.shopId);
+        return next;
+      });
+    }
+    setProductsSubTab('product_list');
+  };
+
+  const buildProductsExportMeta = (): ProductsExportMeta => {
+    const activeCategoryObj =
+      categoryFilter !== 'ALL' ? categories.find(c => c.id === categoryFilter) : undefined;
+    const activeShopObj =
+      shopFilter !== 'ALL' ? shops.find(s => s.id === shopFilter) : undefined;
+    return {
+      shopLabel: activeShopObj
+        ? activeShopObj.name
+        : shopAdmin && !platformAdmin
+          ? shops.length === 1
+            ? shops[0].name
+            : 'All Managed Shops'
+          : 'All Shops',
+      categoryLabel: activeCategoryObj?.name,
+      statusLabel:
+        statusFilter === 'ACTIVE'
+          ? 'Active Only'
+          : statusFilter === 'INACTIVE'
+            ? 'Inactive Only'
+            : undefined,
+      searchQuery: searchQuery.trim() || undefined,
+      isFiltered:
+        shopFilter !== 'ALL' ||
+        categoryFilter !== 'ALL' ||
+        statusFilter !== 'ALL' ||
+        Boolean(searchQuery.trim()),
+    };
+  };
+
+  const handlePrintProducts = async () => {
+    if (exportingMode) return;
+    if (products.length === 0) {
+      addToast({
+        type: 'warning',
+        title: 'Nothing to Print',
+        description: 'No products match your current filter or search.',
+      });
+      return;
+    }
+    setExportingMode('print');
+    try {
+      const meta = buildProductsExportMeta();
+      const res = await printProductsCatalogPdf(products, shops, categories, settings, meta);
+      if (res.ok) {
+        addToast({
+          type: 'success',
+          title:
+            res.mode === 'fallback_download'
+              ? 'Opened Products PDF'
+              : 'Print Dialog Opened',
+          description:
+            res.mode === 'fallback_download'
+              ? `Saved ${products.length} product(s) PDF for printing.`
+              : `Ready to print ${products.length} product(s)${meta.categoryLabel ? ` (${meta.categoryLabel})` : ''}.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Print Failed',
+          description: res.error || 'Could not print products list.',
+        });
+      }
+    } finally {
+      setExportingMode(null);
+    }
+  };
+
+  const handleDownloadProductsPdf = async () => {
+    if (exportingMode) return;
+    if (products.length === 0) {
+      addToast({
+        type: 'warning',
+        title: 'Nothing to Export',
+        description: 'No products match your current filter or search.',
+      });
+      return;
+    }
+    setExportingMode('pdf');
+    try {
+      const meta = buildProductsExportMeta();
+      const ok = await downloadProductsCatalogPdf(products, shops, categories, settings, meta);
+      if (ok) {
+        addToast({
+          type: 'success',
+          title: 'Products PDF Downloaded',
+          description: `Exported ${products.length} product(s)${meta.categoryLabel ? ` (${meta.categoryLabel})` : ''}.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'PDF Export Failed',
+          description: 'Could not generate products PDF.',
+        });
+      }
+    } finally {
+      setExportingMode(null);
+    }
+  };
+
+  const handleDownloadProductsExcel = () => {
+    if (exportingMode) return;
+    if (products.length === 0) {
+      addToast({
+        type: 'warning',
+        title: 'Nothing to Export',
+        description: 'No products match your current filter or search.',
+      });
+      return;
+    }
+    setExportingMode('excel');
+    try {
+      const meta = buildProductsExportMeta();
+      const res = ExcelExportService.exportFilteredProductsReport(
+        products,
+        shops,
+        categories,
+        settings,
+        meta
+      );
+      if (res.success) {
+        addToast({
+          type: 'success',
+          title: 'Products Excel Downloaded',
+          description: `Saved ${res.fileName} (${res.rowCount || products.length} products).`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Excel Export Failed',
+          description: res.error || 'Could not export products Excel.',
+        });
+      }
+    } finally {
+      setExportingMode(null);
+    }
   };
 
   const initAddProductForm = () => {
@@ -1694,24 +1889,157 @@ export const AdminProducts: React.FC = () => {
       {/* PRODUCTS LIST VIEW */}
       {!isCategoryListView && (
         <>
+          {/* Top Product Actions: Active Category Banner + Print / PDF / Excel */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 sm:p-3.5 mb-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              {categoryFilter !== 'ALL' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setProductsSubTab('category_list')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold transition"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Categories</span>
+                  </button>
+                  {(() => {
+                    const activeCat = categories.find(c => c.id === categoryFilter);
+                    return (
+                      <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-blue-500/15 border border-blue-500/30 text-blue-200">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: activeCat?.color || '#3b82f6' }}
+                        />
+                        <span className="font-bold truncate">
+                          {activeCat?.name || 'Category'}
+                        </span>
+                        <span className="text-[11px] font-mono text-blue-300">
+                          ({products.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setCategoryFilter('ALL')}
+                          className="ml-0.5 p-0.5 rounded hover:bg-blue-500/25 text-blue-300 hover:text-white transition"
+                          title="Clear category filter"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </>
+              ) : (
+                <div className="text-slate-300 font-medium flex items-center gap-2">
+                  <Package className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>
+                    Showing <strong className="text-white">{products.length}</strong>{' '}
+                    {searchQuery.trim() || shopFilter !== 'ALL' || statusFilter !== 'ALL'
+                      ? 'filtered'
+                      : 'total'}{' '}
+                    {products.length === 1 ? 'product' : 'products'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                id="products-print-btn"
+                type="button"
+                onClick={handlePrintProducts}
+                disabled={exportingMode !== null || products.length === 0}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold transition disabled:opacity-50"
+                title={
+                  categoryFilter !== 'ALL' || searchQuery.trim() || shopFilter !== 'ALL' || statusFilter !== 'ALL'
+                    ? 'Print currently filtered/searched products'
+                    : 'Print all products'
+                }
+              >
+                {exportingMode === 'print' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                ) : (
+                  <Printer className="w-3.5 h-3.5 text-sky-400" />
+                )}
+                <span>Print Products</span>
+              </button>
+
+              <button
+                id="products-pdf-btn"
+                type="button"
+                onClick={handleDownloadProductsPdf}
+                disabled={exportingMode !== null || products.length === 0}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 font-semibold transition disabled:opacity-50"
+                title="Download PDF of currently filtered/searched products"
+              >
+                {exportingMode === 'pdf' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileText className="w-3.5 h-3.5" />
+                )}
+                <span>PDF</span>
+              </button>
+
+              <button
+                id="products-excel-btn"
+                type="button"
+                onClick={handleDownloadProductsExcel}
+                disabled={exportingMode !== null || products.length === 0}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold shadow-sm transition disabled:opacity-50"
+                title={
+                  categoryFilter !== 'ALL' || searchQuery.trim() || shopFilter !== 'ALL' || statusFilter !== 'ALL'
+                    ? 'Download Excel of currently filtered/searched products'
+                    : 'Download Excel of all products'
+                }
+              >
+                {exportingMode === 'excel' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                )}
+                <span>Download Product Excel</span>
+              </button>
+            </div>
+          </div>
+
           {/* Filters */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 sm:p-3.5 mb-5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs">
             <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 flex-wrap">
               <div className="relative flex-1 min-w-[200px]">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                 <input
+                  id="products-search-input"
                   type="text"
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
-                  placeholder="Search name, variation, SKU, or barcode..."
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  placeholder="Search name, variation, category, SKU, or barcode..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-8 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2.5 top-2 text-slate-400 hover:text-white"
+                    aria-label="Clear product search"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
                 <select
                   value={shopFilter}
-                  onChange={e => setShopFilter(e.target.value)}
+                  onChange={e => {
+                    const nextShop = e.target.value;
+                    setShopFilter(nextShop);
+                    if (
+                      nextShop !== 'ALL' &&
+                      categoryFilter !== 'ALL' &&
+                      !categories.some(c => c.id === categoryFilter && c.shopId === nextShop)
+                    ) {
+                      setCategoryFilter('ALL');
+                    }
+                  }}
                   className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                 >
                   <option value="ALL">
@@ -2019,7 +2347,7 @@ export const AdminProducts: React.FC = () => {
       {/* CATEGORIES LIST VIEW */}
       {isCategoryListView && (
         <div className="space-y-4">
-          {/* Header + Shop filter chips */}
+          {/* Header + Search bar + Shop filter chips */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 sm:p-4 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -2028,8 +2356,7 @@ export const AdminProducts: React.FC = () => {
                   <span>Shop-Specific Categories</span>
                 </h3>
                 <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
-                  Every category is assigned to a specific shop to keep products classified and
-                  isolated.
+                  Click any category to view, print, or export its products.
                 </p>
               </div>
 
@@ -2044,6 +2371,29 @@ export const AdminProducts: React.FC = () => {
                 >
                   <Plus className="w-4 h-4" />
                   <span>Add Category</span>
+                </button>
+              )}
+            </div>
+
+            {/* Category Search Bar */}
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                id="categories-search-input"
+                type="text"
+                value={categorySearchQuery}
+                onChange={e => setCategorySearchQuery(e.target.value)}
+                placeholder="Search categories by name or shop..."
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-8 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              {categorySearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setCategorySearchQuery('')}
+                  className="absolute right-2.5 top-2 text-slate-400 hover:text-white"
+                  aria-label="Clear category search"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               )}
             </div>
@@ -2089,18 +2439,53 @@ export const AdminProducts: React.FC = () => {
               <FolderTree className="w-10 h-10 mx-auto mb-2 opacity-40" />
               <p className="text-sm">No categories yet. Create your first category!</p>
             </div>
-          ) : (
-            <div className="space-y-4">
-              {shops
-                .filter(
-                  shop =>
-                    categoryShopFilter === 'ALL' || categoryShopFilter === shop.id
-                )
-                .map(shop => {
-                  const shopCats = categories.filter(c => c.shopId === shop.id);
+          ) : (() => {
+            const catQuery = categorySearchQuery.trim().toLowerCase();
+            const scopedShops = shops.filter(
+              shop => categoryShopFilter === 'ALL' || categoryShopFilter === shop.id
+            );
+            const shopSections = scopedShops
+              .map(shop => {
+                const allShopCats = categories.filter(c => c.shopId === shop.id);
+                const filteredShopCats = catQuery
+                  ? allShopCats.filter(
+                      c =>
+                        c.name.toLowerCase().includes(catQuery) ||
+                        shop.name.toLowerCase().includes(catQuery)
+                    )
+                  : allShopCats;
+                return { shop, allShopCats, filteredShopCats };
+              })
+              .filter(sec => !catQuery || sec.filteredShopCats.length > 0);
+
+            if (shopSections.length === 0) {
+              return (
+                <div className="p-10 text-center bg-slate-900 border border-slate-800 rounded-2xl text-slate-400 space-y-2.5">
+                  <FolderTree className="w-9 h-9 mx-auto text-slate-600" />
+                  <p className="text-sm font-medium text-slate-300">
+                    No categories match "{categorySearchQuery.trim()}".
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCategorySearchQuery('')}
+                    className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition"
+                  >
+                    Clear Search
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div className="space-y-4">
+                {shopSections.map(({ shop, filteredShopCats }) => {
                   const totalShopProducts = allProducts.filter(
                     p => p.shopId === shop.id
                   ).length;
+                  const visibleCatCount = getCategoryVisibleCount(shop.id);
+                  const visibleCategories = filteredShopCats.slice(0, visibleCatCount);
+                  const hasMoreCategories = filteredShopCats.length > visibleCatCount;
+                  const remainingCategories = filteredShopCats.length - visibleCatCount;
 
                   return (
                     <div
@@ -2121,14 +2506,14 @@ export const AdminProducts: React.FC = () => {
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-400 mt-0.5">
-                            {shopCats.length}{' '}
-                            {shopCats.length === 1 ? 'Category' : 'Categories'} •{' '}
+                            {filteredShopCats.length}{' '}
+                            {filteredShopCats.length === 1 ? 'Category' : 'Categories'} •{' '}
                             {totalShopProducts} Products
                           </p>
                         </div>
                       </div>
 
-                      {shopCats.length === 0 ? (
+                      {filteredShopCats.length === 0 ? (
                         <div className="p-6 text-center bg-slate-950/40 rounded-xl border border-dashed border-slate-800 text-slate-500">
                           <Tag className="w-6 h-6 mx-auto mb-2 opacity-40" />
                           <p className="text-xs text-slate-400">
@@ -2145,82 +2530,148 @@ export const AdminProducts: React.FC = () => {
                           )}
                         </div>
                       ) : (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                          {shopCats.map(cat => {
-                            const productCount = allProducts.filter(
-                              p => p.categoryId === cat.id && p.shopId === shop.id
-                            ).length;
-                            const isActive = cat.status !== 'INACTIVE';
+                        <>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                            {visibleCategories.map(cat => {
+                              const productCount = allProducts.filter(
+                                p => p.categoryId === cat.id && p.shopId === shop.id
+                              ).length;
+                              const isActive = cat.status !== 'INACTIVE';
 
-                            return (
-                              <div
-                                key={cat.id}
-                                className={`bg-slate-950/70 border rounded-xl p-3.5 space-y-3 ${
-                                  isActive
-                                    ? 'border-slate-800'
-                                    : 'border-slate-800/60 opacity-60'
-                                }`}
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                    <div
-                                      className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-bold text-xs shrink-0 shadow"
-                                      style={{ backgroundColor: cat.color || '#3b82f6' }}
-                                    >
-                                      <Tag className="w-3.5 h-3.5" />
+                              return (
+                                <div
+                                  key={cat.id}
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={() => handleOpenCategoryProducts(cat)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      handleOpenCategoryProducts(cat);
+                                    }
+                                  }}
+                                  className={`bg-slate-950/70 border rounded-xl p-3.5 space-y-3 cursor-pointer transition hover:border-blue-500/60 hover:bg-slate-900/90 ${
+                                    isActive
+                                      ? 'border-slate-800'
+                                      : 'border-slate-800/60 opacity-65'
+                                  }`}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                      <div
+                                        className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-bold text-xs shrink-0 shadow"
+                                        style={{ backgroundColor: cat.color || '#3b82f6' }}
+                                      >
+                                        <Tag className="w-3.5 h-3.5" />
+                                      </div>
+                                      <div className="min-w-0">
+                                        <h5 className="text-xs font-bold text-white truncate">
+                                          {cat.name}
+                                        </h5>
+                                        <p className="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1.5">
+                                          <span>
+                                            {productCount}{' '}
+                                            {productCount === 1 ? 'Product' : 'Products'}
+                                          </span>
+                                          <span className="text-blue-400 font-semibold">
+                                            • View Products →
+                                          </span>
+                                        </p>
+                                      </div>
                                     </div>
-                                    <div className="min-w-0">
-                                      <h5 className="text-xs font-bold text-white truncate">
-                                        {cat.name}
-                                      </h5>
-                                      <p className="text-[10px] text-slate-400 mt-0.5">
-                                        {productCount}{' '}
-                                        {productCount === 1 ? 'Product' : 'Products'}
-                                      </p>
-                                    </div>
-                                  </div>
 
-                                  <span
-                                    className={`px-1.5 py-0.2 text-[9px] font-bold rounded-full shrink-0 ${
-                                      isActive
-                                        ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
-                                        : 'bg-rose-500/15 text-rose-400 border border-rose-500/20'
-                                    }`}
-                                  >
-                                    {isActive ? 'Active' : 'Inactive'}
-                                  </span>
-                                </div>
-
-                                {canEdit && (
-                                  <div className="flex items-center gap-1.5 pt-2.5 border-t border-slate-800/80">
-                                    <button
-                                      onClick={() => openEditCategoryPage(cat)}
-                                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 text-xs font-semibold transition"
-                                    >
-                                      Edit
-                                    </button>
-                                    <button
-                                      onClick={() => handleToggleCategoryStatus(cat)}
-                                      className={`flex-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                                    <span
+                                      className={`px-1.5 py-0.2 text-[9px] font-bold rounded-full shrink-0 ${
                                         isActive
-                                          ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300'
-                                          : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300'
+                                          ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
+                                          : 'bg-rose-500/15 text-rose-400 border border-rose-500/20'
                                       }`}
                                     >
-                                      {isActive ? 'Deactivate' : 'Activate'}
-                                    </button>
+                                      {isActive ? 'Active' : 'Inactive'}
+                                    </span>
                                   </div>
+
+                                  {canEdit && (
+                                    <div className="flex items-center gap-1.5 pt-2.5 border-t border-slate-800/80">
+                                      <button
+                                        type="button"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          openEditCategoryPage(cat);
+                                        }}
+                                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 text-xs font-semibold transition"
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          handleToggleCategoryStatus(cat);
+                                        }}
+                                        className={`flex-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                                          isActive
+                                            ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300'
+                                            : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300'
+                                        }`}
+                                      >
+                                        {isActive ? 'Deactivate' : 'Activate'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {/* Category Pagination: 6 initially then See More (local in-memory, 0 DB calls) */}
+                          {filteredShopCats.length > CATEGORY_PAGE_SIZE && (
+                            <div className="px-4 py-3 rounded-xl border border-slate-800/70 bg-slate-950/40 flex flex-wrap items-center justify-between gap-3">
+                              <div className="text-[11px] text-slate-400">
+                                Showing{' '}
+                                <span className="text-slate-200 font-semibold">
+                                  {Math.min(visibleCatCount, filteredShopCats.length)}
+                                </span>{' '}
+                                of{' '}
+                                <span className="text-slate-200 font-semibold">
+                                  {filteredShopCats.length}
+                                </span>{' '}
+                                categories
+                              </div>
+                              <div className="flex items-center gap-2">
+                                {visibleCatCount > CATEGORY_PAGE_SIZE && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSeeLessCategories(shop.id)}
+                                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
+                                  >
+                                    Show Less
+                                  </button>
+                                )}
+                                {hasMoreCategories && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSeeMoreCategories(shop.id)}
+                                    className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold shadow transition"
+                                  >
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                    <span>
+                                      See More ({Math.min(CATEGORY_PAGE_SIZE, remainingCategories)} of{' '}
+                                      {remainingCategories})
+                                    </span>
+                                  </button>
                                 )}
                               </div>
-                            );
-                          })}
-                        </div>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   );
                 })}
-            </div>
-          )}
+              </div>
+            );
+          })()}
         </div>
       )}
 

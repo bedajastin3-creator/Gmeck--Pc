@@ -549,7 +549,7 @@ export const AdminSettings: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Turn <span className="text-slate-200 font-medium">OFF</span> to hide Home dashboard figures and transactions on this browser. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show dashboard data again.
+                  Turn <span className="text-slate-200 font-medium">OFF</span> to hide Gross Sales and Gross Profit figures on the Home dashboard in this browser. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show them again.
                 </p>
               </div>
             </div>

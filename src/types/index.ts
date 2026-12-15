@@ -19,6 +19,7 @@ export interface SellerPermissions {
   canManageSellers?: boolean;     // Manage other sellers
   canRecordPurchases?: boolean;   // Record purchases
   canViewPurchases?: boolean;     // View purchases
+  canSell?: boolean;              // Allow selling on POS (defaults to true unless false)
   shopAdminShopIds?: string[];    // Shop IDs where this seller is designated Shop Admin
 }
 

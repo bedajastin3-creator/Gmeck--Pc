@@ -1,4 +1,4 @@
-import type { BusinessSettings, InventoryMovement, Product, Purchase, Sale, Shop } from '../types';
+import type { BusinessSettings, Category, InventoryMovement, Product, Purchase, Sale, Shop } from '../types';
 import type {
   ShopProfitLossRow,
   ShopProfitLossSummary,
@@ -1376,6 +1376,7 @@ export type InventoryExportScope = 'ALL' | 'SHOP' | 'STORE' | 'MIXED';
 export interface InventoryExportRow {
   shopName: string;
   productName: string;
+  categoryName?: string;
   variation: string;
   sku: string;
   unit: string;
@@ -1397,6 +1398,7 @@ export interface InventoryExportRow {
 export interface InventoryExportMeta {
   scope: InventoryExportScope;
   shopLabel: string;
+  categoryLabel?: string;
   searchQuery?: string;
   lowStockOnly?: boolean;
 }
@@ -1440,6 +1442,7 @@ function buildInventoryReportDoc(
       [0.12, 0.25, 0.5]
     );
     const filterNotes = [
+      meta.categoryLabel ? `Category: ${meta.categoryLabel}` : null,
       meta.lowStockOnly ? 'Low Stock Only' : null,
       meta.searchQuery ? `Search: "${meta.searchQuery}"` : null,
     ]
@@ -1490,10 +1493,11 @@ function buildInventoryReportDoc(
       const y = doc.getY();
       const title = r.variation ? `${r.productName} (${r.variation})` : r.productName;
       doc.drawText(truncate(title, 34), doc.marginLeft + 6, y, 8, true);
+      const catPart = r.categoryName ? ` | ${r.categoryName}` : '';
       const subLine =
         r.rowScope === 'ALL' && r.storeQty > 0
-          ? `${r.shopName} | Shop:${r.shopQty} Store:${r.storeQty} | ${r.sku}`
-          : `${r.shopName} | ${r.sku} | ${r.status}`;
+          ? `${r.shopName}${catPart} | Shop:${r.shopQty} Store:${r.storeQty} | ${r.sku}`
+          : `${r.shopName}${catPart} | ${r.sku} | ${r.status}`;
       doc.drawText(truncate(subLine, 42), doc.marginLeft + 6, y - 10, 6.8, false, [0.45, 0.5, 0.6]);
 
       doc.drawRightText(`${r.activeQty} ${r.unit}`, doc.marginLeft + 265, y, 8, true);
@@ -2519,3 +2523,200 @@ export async function printAdjustmentsReportPdf(
     };
   }
 }
+
+export interface ProductsExportMeta {
+  shopLabel: string;
+  categoryLabel?: string;
+  statusLabel?: string;
+  searchQuery?: string;
+  isFiltered?: boolean;
+}
+
+function buildProductsCatalogDoc(
+  products: Product[],
+  shops: Shop[],
+  categories: Category[],
+  settings: BusinessSettings,
+  meta: ProductsExportMeta
+) {
+  const doc = createPdfBuilder();
+  const cur = settings.currencySymbol || 'TSh';
+  const shopsById = new Map((shops || []).map(s => [s.id, s.name]));
+  const catsById = new Map((categories || []).map(c => [c.id, c.name]));
+
+  const subtitleParts = [
+    meta.shopLabel || 'All Shops',
+    meta.categoryLabel ? `Category: ${meta.categoryLabel}` : null,
+  ].filter(Boolean);
+
+  doc.drawBanner(
+    settings,
+    'PRODUCTS CATALOG',
+    subtitleParts.join(' | '),
+    `Generated: ${new Date().toLocaleString()}`
+  );
+
+  const totalShopQty = products.reduce((s, p) => s + Number(p.currentStock || 0), 0);
+  const totalStoreQty = products.reduce((s, p) => s + Number(p.storeStock || 0), 0);
+  const activeCount = products.filter(p => p.status === 'ACTIVE').length;
+
+  const y0 = doc.getY();
+  doc.drawRect(doc.marginLeft, y0 - 42, doc.contentWidth, 46, [0.95, 0.97, 0.99]);
+  doc.drawText(
+    `Products: ${products.length}  |  Active: ${activeCount}  |  Inactive: ${products.length - activeCount}`,
+    doc.marginLeft + 10,
+    y0 - 12,
+    8.5,
+    true,
+    [0.12, 0.25, 0.5]
+  );
+
+  const filterNotes = [
+    meta.categoryLabel ? `Category: ${meta.categoryLabel}` : null,
+    meta.statusLabel ? `Status: ${meta.statusLabel}` : null,
+    meta.searchQuery ? `Search: "${meta.searchQuery}"` : null,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  doc.drawText(
+    truncate(filterNotes || 'Scope: All Products (Unfiltered)', 64),
+    doc.marginLeft + 10,
+    y0 - 26,
+    7.8,
+    false,
+    [0.4, 0.45, 0.55]
+  );
+
+  doc.drawRightText(
+    `Shop Stock: ${totalShopQty.toLocaleString()}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 12,
+    8.3,
+    true,
+    [0.02, 0.52, 0.35]
+  );
+  doc.drawRightText(
+    `Store Stock: ${totalStoreQty.toLocaleString()}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 27,
+    8.3,
+    true,
+    [0.2, 0.38, 0.72]
+  );
+  doc.advanceY(56);
+
+  const drawHeader = () => {
+    doc.drawRect(doc.marginLeft, doc.getY() - 15, doc.contentWidth, 18, [0.12, 0.16, 0.24]);
+    const yH = doc.getY() - 9;
+    doc.drawText('PRODUCT / CATEGORY', doc.marginLeft + 6, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('BUYING', doc.marginLeft + 290, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('SELLING', doc.marginLeft + 362, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('SHOP QTY', doc.marginLeft + 426, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('STORE QTY', doc.marginLeft + 482, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('STATUS', doc.pageWidth - doc.marginRight - 6, yH, 7.5, true, [1, 1, 1]);
+    doc.advanceY(22);
+  };
+
+  drawHeader();
+
+  products.forEach(p => {
+    doc.ensureSpace(30, drawHeader);
+    const y = doc.getY();
+    const title = p.variation ? `${p.name} (${p.variation})` : p.name;
+    const shopName = shopsById.get(p.shopId) || 'Shop';
+    const catName = (p.categoryId && catsById.get(p.categoryId)) || 'Uncategorized';
+    const selling = p.proposedSellingPrice || p.sellingPrice || 0;
+    const isInactive = p.status === 'INACTIVE';
+
+    doc.drawText(truncate(title, 34), doc.marginLeft + 6, y, 8, true);
+    doc.drawText(
+      truncate(`${shopName} | ${catName}${p.sku ? ` | ${p.sku}` : ''}`, 42),
+      doc.marginLeft + 6,
+      y - 10,
+      6.8,
+      false,
+      [0.45, 0.5, 0.6]
+    );
+
+    doc.drawRightText(formatCurrency(p.purchasePrice || 0, cur), doc.marginLeft + 290, y, 7.8);
+    doc.drawRightText(formatCurrency(selling, cur), doc.marginLeft + 362, y, 8, true, [0.02, 0.52, 0.35]);
+    doc.drawRightText(
+      `${Number(p.currentStock || 0)} ${p.unit || ''}`.trim(),
+      doc.marginLeft + 426,
+      y,
+      7.8,
+      true
+    );
+    doc.drawRightText(
+      `${Number(p.storeStock || 0)} ${p.unit || ''}`.trim(),
+      doc.marginLeft + 482,
+      y,
+      7.8,
+      false,
+      [0.2, 0.38, 0.72]
+    );
+    doc.drawRightText(
+      p.status || 'ACTIVE',
+      doc.pageWidth - doc.marginRight - 6,
+      y,
+      7.2,
+      true,
+      isInactive ? [0.75, 0.15, 0.22] : [0.02, 0.52, 0.35]
+    );
+
+    doc.advanceY(19);
+    doc.drawLine(
+      doc.marginLeft,
+      doc.getY() + 3,
+      doc.pageWidth - doc.marginRight,
+      doc.getY() + 3,
+      0.4,
+      [0.9, 0.92, 0.95]
+    );
+    doc.advanceY(5);
+  });
+
+  const scopeSlug = (meta.categoryLabel || meta.shopLabel || 'all')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const fileName = `products_${scopeSlug || 'catalog'}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  return { doc, fileName };
+}
+
+export async function downloadProductsCatalogPdf(
+  products: Product[],
+  shops: Shop[],
+  categories: Category[],
+  settings: BusinessSettings,
+  meta: ProductsExportMeta
+): Promise<boolean> {
+  try {
+    const { doc, fileName } = buildProductsCatalogDoc(products, shops, categories, settings, meta);
+    return doc.download(fileName);
+  } catch (err) {
+    console.error('[pdfExport] downloadProductsCatalogPdf failed:', err);
+    return false;
+  }
+}
+
+export async function printProductsCatalogPdf(
+  products: Product[],
+  shops: Shop[],
+  categories: Category[],
+  settings: BusinessSettings,
+  meta: ProductsExportMeta
+): Promise<PdfPrintResult> {
+  try {
+    const { doc, fileName } = buildProductsCatalogDoc(products, shops, categories, settings, meta);
+    return await doc.print(fileName);
+  } catch (err: any) {
+    console.error('[pdfExport] printProductsCatalogPdf failed:', err);
+    return {
+      ok: false,
+      error: err?.message || 'Failed to prepare products list for printing.',
+    };
+  }
+}
+

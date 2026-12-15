@@ -6,7 +6,7 @@ import { Sidebar } from './components/common/Sidebar';
 import { ReceiptModal } from './components/common/ReceiptModal';
 import { ToastContainer } from './components/common/ToastContainer';
 import { LoginView } from './components/auth/LoginView';
-import { getShopAdminShopIds, hasAdminAccess, isShopAdmin } from './utils/permissions';
+import { canUserSell, getShopAdminShopIds, hasAdminAccess, isShopAdmin } from './utils/permissions';
 
 // Common / Shared Independent Modules
 import { DebtManagement } from './components/debt/DebtManagement';
@@ -19,6 +19,7 @@ import { SellerProducts } from './components/seller/SellerProducts';
 import { SellerSales } from './components/seller/SellerSales';
 import { SellerReceipts } from './components/seller/SellerReceipts';
 import { SellerSettings } from './components/seller/SellerSettings';
+import { SellerAssistantRanking } from './components/seller/SellerAssistantRanking';
 
 // Admin Views
 import { AdminDashboard } from './components/admin/AdminDashboard';
@@ -108,14 +109,20 @@ const MainLayout: React.FC = () => {
   }
 
   const renderActiveView = () => {
-    // Non-admin sellers can access New Sale (POS), Account Settings, and Shop Expenses if permitted
+    // Non-admin sellers can access New Sale (POS) if allowed, Assistant Rankings, Account Settings, and Shop Expenses if permitted
     if (!hasAdminAccess(currentUser)) {
       const permissions = currentUser.permissions || {};
       if (activeTab === 'settings') {
         return <SellerSettings />;
       }
+      if (activeTab === 'assistant_ranking') {
+        return <SellerAssistantRanking />;
+      }
       if (activeTab === 'expenses' && (permissions.canViewExpenses || permissions.canRecordExpenses)) {
         return <AdminExpenses />;
+      }
+      if (!canUserSell(currentUser)) {
+        return activeTab === 'new_sale' ? <NewSalePOS /> : <SellerSettings />;
       }
       return <NewSalePOS />;
     }

@@ -27,6 +27,7 @@ import {
   Hash,
   WifiOff,
   RefreshCw,
+  Lock,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SalesService } from '../../services/salesService';
@@ -42,7 +43,7 @@ import { VoiceSalePreview } from '../VoiceSalePreview';
 import { CloudflareApi } from '../../services/cloudflareApi';
 import { db } from '../../db/storage';
 import { generateUUID } from '../../utils/crypto';
-import { hasAdminAccess, isCustomerDetailsEnabledForShop } from '../../utils/permissions';
+import { canUserSell, hasAdminAccess, isCustomerDetailsEnabledForShop } from '../../utils/permissions';
 
 const PAGE_SIZE = 15;
 const MAX_PHOTOS_PER_PRODUCT = 3;
@@ -841,12 +842,12 @@ export const NewSalePOS: React.FC = () => {
     const targetItem = cart.find(i => i.product.id === productId);
     if (targetItem) {
       const n = priceNum(targetItem.unitPrice);
-      const minSellingPrice = Number(targetItem.product.sellingPrice || 0);
-      if (targetItem.unitPrice !== '' && n > 0 && minSellingPrice > 0 && n < minSellingPrice) {
+      const minPurchasePrice = Number(targetItem.product.purchasePrice || 0);
+      if (targetItem.unitPrice !== '' && n > 0 && minPurchasePrice > 0 && n < minPurchasePrice) {
         addToast({
           type: 'warning',
           title: 'Bei ya Chini Hairuhusiwi',
-          description: `Huwezi kuuza ${targetItem.product.name} chini ya ${formatCurrency(minSellingPrice, settings.currencySymbol)}. Bei imerejeshwa.`,
+          description: `Huwezi kuuza ${targetItem.product.name} chini ya bei ya kununulia (${formatCurrency(minPurchasePrice, settings.currencySymbol)}). Bei imerejeshwa.`,
         });
       }
     }
@@ -855,12 +856,12 @@ export const NewSalePOS: React.FC = () => {
       prev.map(i => {
         if (i.product.id !== productId) return i;
         const n = priceNum(i.unitPrice);
-        const minSellingPrice = Number(i.product.sellingPrice || 0);
+        const minPurchasePrice = Number(i.product.purchasePrice || 0);
         if (i.unitPrice === '' || n <= 0) {
           return { ...i, unitPrice: i.product.sellingPrice };
         }
-        if (minSellingPrice > 0 && n < minSellingPrice) {
-          return { ...i, unitPrice: minSellingPrice };
+        if (minPurchasePrice > 0 && n < minPurchasePrice) {
+          return { ...i, unitPrice: minPurchasePrice };
         }
         return { ...i, unitPrice: n };
       })
@@ -1393,15 +1394,15 @@ export const NewSalePOS: React.FC = () => {
       return;
     }
 
-    const belowSellingPriceItem = cart.find(i => {
-      const minSellingPrice = Number(i.product.sellingPrice || 0);
-      return minSellingPrice > 0 && priceNum(i.unitPrice) < minSellingPrice;
+    const belowPurchasePriceItem = cart.find(i => {
+      const minPurchasePrice = Number(i.product.purchasePrice || 0);
+      return minPurchasePrice > 0 && priceNum(i.unitPrice) < minPurchasePrice;
     });
-    if (belowSellingPriceItem) {
+    if (belowPurchasePriceItem) {
       addToast({
         type: 'error',
         title: 'Bei Hairuhusiwi',
-        description: `Huwezi kuuza ${belowSellingPriceItem.product.name} chini ya bei ya kuuzia (${formatCurrency(belowSellingPriceItem.product.sellingPrice, settings.currencySymbol)}).`,
+        description: `Huwezi kuuza ${belowPurchasePriceItem.product.name} chini ya bei ya kununulia (${formatCurrency(belowPurchasePriceItem.product.purchasePrice, settings.currencySymbol)}).`,
       });
       return;
     }
@@ -1574,9 +1575,10 @@ export const NewSalePOS: React.FC = () => {
       }
     };
 
+    if (!canUserSell(currentUser)) return;
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [voiceDraft, isViewerOpen, isCameraModalOpen, previewPhotoIndex, searchQuery, isRecording, isParsingVoice]);
+  }, [currentUser, voiceDraft, isViewerOpen, isCameraModalOpen, previewPhotoIndex, searchQuery, isRecording, isParsingVoice]);
 
   // Helper to convert VoiceSalePreview items into VoiceSaleItem[]
   const mapPreviewItemsToDraft = (
@@ -1855,13 +1857,14 @@ export const NewSalePOS: React.FC = () => {
               </div>
             ) : (
               cart.map(item => {
+                const purchaseRef = Number(item.product.purchasePrice || 0);
                 const sellingRef = Number(item.product.sellingPrice || 0);
                 const referencePrice = Number(item.product.proposedSellingPrice || 0);
                 const unitPriceNum = priceNum(item.unitPrice);
-                const isBelowSellingPrice =
-                  sellingRef > 0 && (item.unitPrice === '' || unitPriceNum < sellingRef);
+                const isBelowPurchasePrice =
+                  purchaseRef > 0 && (item.unitPrice === '' || unitPriceNum < purchaseRef);
                 const isBelowProposedOnly =
-                  !isBelowSellingPrice &&
+                  !isBelowPurchasePrice &&
                   referencePrice > sellingRef &&
                   unitPriceNum > 0 &&
                   unitPriceNum < referencePrice;
@@ -1956,7 +1959,7 @@ export const NewSalePOS: React.FC = () => {
                           onBlur={() => handlePriceBlur(item.product.id)}
                           onFocus={e => e.target.select()}
                           className={`w-20 bg-slate-900 border rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:ring-1 ${
-                            isBelowSellingPrice
+                            isBelowPurchasePrice
                               ? 'border-rose-500/80 focus:ring-rose-500'
                               : isBelowProposedOnly
                                 ? 'border-amber-500/60 focus:ring-amber-500'
@@ -2053,12 +2056,12 @@ export const NewSalePOS: React.FC = () => {
                       </div>
                     )}
 
-                    {isBelowSellingPrice && (
+                    {isBelowPurchasePrice && (
                       <div className="flex items-center gap-1.5 text-[10px] font-semibold text-rose-400 bg-rose-500/10 px-2 py-1 rounded border border-rose-500/25 mt-1">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>
-                          Huwezi kuuza chini ya bei ya kuuzia (Bei ya chini:{' '}
-                          {formatCurrency(sellingRef, settings.currencySymbol)})
+                          Huwezi kuuza chini ya bei ya kununulia (Bei ya chini:{' '}
+                          {formatCurrency(purchaseRef, settings.currencySymbol)})
                         </span>
                       </div>
                     )}
@@ -2094,11 +2097,11 @@ export const NewSalePOS: React.FC = () => {
             cart.every(i => {
               const q = qtyNum(i.quantity);
               const p = priceNum(i.unitPrice);
-              const minSellingPrice = Number(i.product.sellingPrice || 0);
+              const minPurchasePrice = Number(i.product.purchasePrice || 0);
               return (
                 q >= minQtyForUnit(i.product.unit) &&
                 p > 0 &&
-                (minSellingPrice <= 0 || p >= minSellingPrice)
+                (minPurchasePrice <= 0 || p >= minPurchasePrice)
               );
             });
           const isCheckoutReady =
@@ -2678,6 +2681,25 @@ export const NewSalePOS: React.FC = () => {
     );
   };
 
+  if (!canUserSell(currentUser)) {
+    return (
+      <div
+        id="pos-selling-disabled-view"
+        className="flex-1 flex items-center justify-center p-6 bg-slate-950 text-slate-100"
+      >
+        <div className="max-w-md w-full bg-slate-900 border border-rose-500/30 rounded-2xl p-6 text-center shadow-2xl space-y-3">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
+            <Lock className="w-7 h-7" />
+          </div>
+          <h2 className="text-lg font-bold text-white">POS Selling Disabled</h2>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Selling has been disabled for your account by an administrator. Contact your Admin or Shop Admin if you need POS access re-enabled.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       id="pos-terminal"
@@ -3127,17 +3149,17 @@ export const NewSalePOS: React.FC = () => {
               return;
             }
 
-            const belowSellingVoiceItem = payload.items.find(i => {
+            const belowPurchaseVoiceItem = payload.items.find(i => {
               const matchedProd = products.find(p => p.id === i.productId);
-              const minPrice = Number(matchedProd?.sellingPrice || 0);
+              const minPrice = Number(matchedProd?.purchasePrice || 0);
               return minPrice > 0 && Number(i.unitPrice) < minPrice;
             });
-            if (belowSellingVoiceItem) {
-              const matchedProd = products.find(p => p.id === belowSellingVoiceItem.productId);
+            if (belowPurchaseVoiceItem) {
+              const matchedProd = products.find(p => p.id === belowPurchaseVoiceItem.productId);
               addToast({
                 type: 'error',
                 title: 'Bei Hairuhusiwi',
-                description: `Huwezi kuuza ${matchedProd?.name || 'bidhaa'} chini ya bei ya kuuzia (${formatCurrency(matchedProd?.sellingPrice || 0, settings.currencySymbol)}).`,
+                description: `Huwezi kuuza ${matchedProd?.name || 'bidhaa'} chini ya bei ya kununulia (${formatCurrency(matchedProd?.purchasePrice || 0, settings.currencySymbol)}).`,
               });
               return;
             }

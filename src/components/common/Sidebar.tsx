@@ -28,12 +28,14 @@ import {
   Truck,
   SlidersHorizontal,
   UserCheck,
+  Crown,
 } from 'lucide-react';
 import { InventoryFilter, useApp } from '../../context/AppContext';
 import { PurchaseIcon } from './PurchaseIcon';
 import { NotificationService } from '../../services/notificationService';
 import { DebtService } from '../../services/debtService';
 import {
+  canUserSell,
   getAdminManagedShops,
   getEffectiveSellerPermissions,
   getShopAdminShopIds,
@@ -170,8 +172,12 @@ export const Sidebar: React.FC = () => {
     r => !scopedShopIds || scopedShopIds.length === 0 || scopedShopIds.includes(r.shopId)
   ).length;
 
+  const allowSelling = canUserSell(currentUser);
   const sellerNav: NavItem[] = [
-    { id: 'new_sale', label: 'New Sale (POS)', icon: ShoppingCart, iconColor: 'text-emerald-400' },
+    ...(allowSelling
+      ? [{ id: 'new_sale', label: 'New Sale (POS)', icon: ShoppingCart, iconColor: 'text-emerald-400' }]
+      : []),
+    { id: 'assistant_ranking', label: 'Assistant Rankings', icon: Crown, iconColor: 'text-amber-400' },
     ...(hasPermission('canRecordExpenses')
       ? [
           {

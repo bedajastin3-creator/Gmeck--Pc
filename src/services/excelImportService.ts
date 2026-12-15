@@ -3,7 +3,7 @@
 import * as XLSX from 'xlsx';
 import { db } from '../db/storage';
 import { generateUUID } from '../utils/crypto';
-import { User, Product } from '../types';
+import { Category, User, Product } from '../types';
 import { SyncService, CloudOperation } from './syncService';
 
 export interface ImportProgressInfo {
@@ -40,12 +40,21 @@ export interface StockModificationRow {
   currentQuantity: number;
   delta: number;
   unit: string;
+  stockChanged: boolean;
+  currentCategoryId: string;
+  currentCategoryName: string;
+  newCategoryName: string;
+  targetCategoryId?: string;
+  willCreateCategory: boolean;
+  categoryChanged: boolean;
 }
 
 export interface StockModificationParseResult {
   success: boolean;
   rows: StockModificationRow[];
   unchangedCount: number;
+  categoryUpdatesCount: number;
+  newCategoriesToCreate: string[];
   errors: { rowNumber: number; message: string }[];
   sheetName?: string;
 }
@@ -537,7 +546,7 @@ export class ExcelImportService {
   }
 
   /**
-   * Parse an Excel/CSV file for Stock Modification Import (rewrites current stock to the uploaded quantity).
+   * Parse an Excel/CSV file for Stock Modification Import (rewrites current stock and/or attaches Categories).
    * Matches existing products in the shop by SKU first, then by Product Name.
    */
   public static async parseStockModificationFile(
@@ -549,6 +558,8 @@ export class ExcelImportService {
     const errors: { rowNumber: number; message: string }[] = [];
     const rows: StockModificationRow[] = [];
     let unchangedCount = 0;
+    let categoryUpdatesCount = 0;
+    const newCategoryNamesMap = new Map<string, string>();
 
     try {
       if (!shopId) {
@@ -556,6 +567,8 @@ export class ExcelImportService {
           success: false,
           rows: [],
           unchangedCount: 0,
+          categoryUpdatesCount: 0,
+          newCategoriesToCreate: [],
           errors: [{ rowNumber: 0, message: 'Please select a shop first.' }],
         };
       }
@@ -576,6 +589,8 @@ export class ExcelImportService {
           success: false,
           rows: [],
           unchangedCount: 0,
+          categoryUpdatesCount: 0,
+          newCategoriesToCreate: [],
           errors: [{ rowNumber: 0, message: 'Excel file has no sheets.' }],
         };
       }
@@ -596,6 +611,8 @@ export class ExcelImportService {
           success: false,
           rows: [],
           unchangedCount: 0,
+          categoryUpdatesCount: 0,
+          newCategoriesToCreate: [],
           errors: [{ rowNumber: 0, message: 'Sheet is empty.' }],
           sheetName: firstSheetName,
         };
@@ -606,6 +623,7 @@ export class ExcelImportService {
       let skuHeader: string | undefined;
       let nameHeader: string | undefined;
       let qtyHeader: string | undefined;
+      let categoryHeader: string | undefined;
 
       headers.forEach(h => {
         const n = normalize(h);
@@ -623,19 +641,29 @@ export class ExcelImportService {
           n === 'newstock'
         ) {
           qtyHeader = h;
+        } else if (
+          n === 'category' ||
+          n === 'categoryname' ||
+          n === 'productcategory' ||
+          n === 'cat' ||
+          n === 'group'
+        ) {
+          categoryHeader = h;
         }
       });
 
-      if (!qtyHeader || (!skuHeader && !nameHeader)) {
+      if ((!skuHeader && !nameHeader) || (!qtyHeader && !categoryHeader)) {
         return {
           success: false,
           rows: [],
           unchangedCount: 0,
+          categoryUpdatesCount: 0,
+          newCategoriesToCreate: [],
           errors: [
             {
               rowNumber: 1,
               message:
-                'Missing required columns. Need "Quantity" and at least "SKU" or "Product Name".',
+                'Missing required columns. Need "SKU" or "Product Name", plus "Quantity" and/or "Category".',
             },
           ],
           sheetName: firstSheetName,
@@ -646,6 +674,18 @@ export class ExcelImportService {
         storeId && storeId !== 'SHOP'
           ? db.getStores().find(s => s.id === storeId && s.shopId === shopId)
           : undefined;
+
+      const allCategories = db.getCategories() || [];
+      const categoryById = new Map<string, Category>(allCategories.map(c => [c.id, c]));
+      const shopCategoriesByLowerName = new Map<string, Category>();
+      for (const c of allCategories) {
+        if (c.shopId === shopId && c.name?.trim()) {
+          const key = c.name.trim().toLowerCase();
+          if (!shopCategoriesByLowerName.has(key)) {
+            shopCategoriesByLowerName.set(key, c);
+          }
+        }
+      }
 
       const shopProducts = db.getProducts().filter(p => p.shopId === shopId);
       const bySku = new Map<string, Product>();
@@ -690,21 +730,14 @@ export class ExcelImportService {
         const rowNum = idx + 2;
         const skuVal = skuHeader ? String(rawRow[skuHeader] ?? '').trim() : '';
         const nameVal = nameHeader ? String(rawRow[nameHeader] ?? '').trim() : '';
-        const rawQtyCell = rawRow[qtyHeader!];
-        const rawQtyStr = rawQtyCell === null || rawQtyCell === undefined ? '' : String(rawQtyCell).trim();
+        const rawQtyCell = qtyHeader ? rawRow[qtyHeader] : '';
+        const rawQtyStr =
+          rawQtyCell === null || rawQtyCell === undefined ? '' : String(rawQtyCell).trim();
+        const rawCatVal = categoryHeader ? String(rawRow[categoryHeader] ?? '').trim() : '';
 
-        if (!skuVal && !nameVal && rawQtyStr === '') return;
+        if (!skuVal && !nameVal && rawQtyStr === '' && !rawCatVal) return;
 
         if (skuVal.toUpperCase() === 'TOTAL' || nameVal.toUpperCase() === 'TOTAL') return;
-
-        const parsedQty = this.parseNumber(rawQtyCell);
-        if (!Number.isFinite(parsedQty) || parsedQty < 0) {
-          errors.push({
-            rowNumber: rowNum,
-            message: `Invalid quantity "${rawQtyStr}" for "${nameVal || skuVal || 'Row'}" (must be 0 or greater).`,
-          });
-          return;
-        }
 
         let matched: Product | undefined;
         let matchedBy: 'SKU' | 'NAME' = 'SKU';
@@ -736,13 +769,66 @@ export class ExcelImportService {
         }
         seenProductRow.set(matched.id, rowNum);
 
-        const newQuantity = Number(parsedQty.toFixed(4));
         const currentQuantity = Number(getCurrentLocQty(matched).toFixed(4));
-        const delta = Number((newQuantity - currentQuantity).toFixed(4));
+        let newQuantity = currentQuantity;
+        let delta = 0;
+        let stockChanged = false;
 
-        if (Math.abs(delta) <= 0.0001 && currentQuantity >= 0) {
+        if (qtyHeader && rawQtyStr !== '') {
+          const parsedQty = this.parseNumber(rawQtyCell);
+          if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+            errors.push({
+              rowNumber: rowNum,
+              message: `Invalid quantity "${rawQtyStr}" for "${nameVal || skuVal || 'Row'}" (must be 0 or greater).`,
+            });
+            return;
+          }
+          newQuantity = Number(parsedQty.toFixed(4));
+          delta = Number((newQuantity - currentQuantity).toFixed(4));
+          stockChanged = Math.abs(delta) > 0.0001 || currentQuantity < 0;
+        } else if (qtyHeader && !rawCatVal) {
+          errors.push({
+            rowNumber: rowNum,
+            message: `Missing quantity for "${nameVal || skuVal || 'Row'}" (must be 0 or greater).`,
+          });
+          return;
+        }
+
+        const currentCatObj = matched.categoryId ? categoryById.get(matched.categoryId) : undefined;
+        const currentCategoryId = matched.categoryId || '';
+        const currentCategoryName = currentCatObj?.name?.trim() || '';
+
+        let newCategoryName = '';
+        let targetCategoryId: string | undefined = undefined;
+        let willCreateCategory = false;
+        let categoryChanged = false;
+
+        if (categoryHeader && rawCatVal) {
+          const catLower = rawCatVal.toLowerCase();
+          const existingShopCat = shopCategoriesByLowerName.get(catLower);
+          if (existingShopCat) {
+            newCategoryName = existingShopCat.name;
+            targetCategoryId = existingShopCat.id;
+            willCreateCategory = false;
+            categoryChanged = existingShopCat.id !== matched.categoryId;
+          } else {
+            newCategoryName = rawCatVal;
+            targetCategoryId = undefined;
+            willCreateCategory = true;
+            categoryChanged = true;
+            if (!newCategoryNamesMap.has(catLower)) {
+              newCategoryNamesMap.set(catLower, rawCatVal);
+            }
+          }
+        }
+
+        if (!stockChanged && !categoryChanged) {
           unchangedCount += 1;
           return;
+        }
+
+        if (categoryChanged) {
+          categoryUpdatesCount += 1;
         }
 
         rows.push({
@@ -757,21 +843,37 @@ export class ExcelImportService {
           currentQuantity,
           delta,
           unit: matched.unit || 'pcs',
+          stockChanged,
+          currentCategoryId,
+          currentCategoryName,
+          newCategoryName,
+          targetCategoryId,
+          willCreateCategory,
+          categoryChanged,
         });
       });
+
+      const parts: string[] = [];
+      const stockCount = rows.filter(r => r.stockChanged).length;
+      if (stockCount > 0) parts.push(`${stockCount.toLocaleString()} stock rewrite(s)`);
+      if (categoryUpdatesCount > 0) {
+        parts.push(`${categoryUpdatesCount.toLocaleString()} category assignment(s)`);
+      }
 
       onProgress?.({
         stage: 'DONE',
         percent: 100,
         processedRows: totalRows,
         totalRows,
-        message: `Ready: ${rows.length.toLocaleString()} product(s) to rewrite, ${unchangedCount.toLocaleString()} unchanged.`,
+        message: `Ready: ${parts.join(' & ') || `${rows.length.toLocaleString()} update(s)`}, ${unchangedCount.toLocaleString()} unchanged.`,
       });
 
       return {
         success: errors.length === 0,
         rows,
         unchangedCount,
+        categoryUpdatesCount,
+        newCategoriesToCreate: Array.from(newCategoryNamesMap.values()),
         errors,
         sheetName: firstSheetName,
       };
@@ -780,6 +882,8 @@ export class ExcelImportService {
         success: false,
         rows: [],
         unchangedCount: 0,
+        categoryUpdatesCount: 0,
+        newCategoriesToCreate: [],
         errors: [{ rowNumber: 0, message: err.message || 'Failed to read Excel file.' }],
       };
     }
@@ -787,7 +891,8 @@ export class ExcelImportService {
 
   /**
    * Commit Stock Modification Import: rewrites currentStock (or selected warehouse store stock)
-   * directly to the exact uploaded quantity via atomic STOCK_ADJUSTMENT (SET) operations in D1.
+   * directly to the exact uploaded quantity via atomic STOCK_ADJUSTMENT (SET) operations in D1,
+   * and creates/attaches product Categories when provided in the Excel.
    */
   public static async commitStockModificationAsync(
     rows: StockModificationRow[],
@@ -796,10 +901,24 @@ export class ExcelImportService {
     storeId?: string,
     reasonNote?: string,
     onProgress?: (info: ImportProgressInfo) => void
-  ): Promise<{ success: boolean; updated: number; errors: string[] }> {
+  ): Promise<{
+    success: boolean;
+    updated: number;
+    stockUpdated: number;
+    categoryUpdated: number;
+    categoriesCreated: number;
+    errors: string[];
+  }> {
     const shop = db.getShops().find(s => s.id === shopId);
     if (!shop) {
-      return { success: false, updated: 0, errors: ['Selected shop does not exist.'] };
+      return {
+        success: false,
+        updated: 0,
+        stockUpdated: 0,
+        categoryUpdated: 0,
+        categoriesCreated: 0,
+        errors: ['Selected shop does not exist.'],
+      };
     }
 
     const allStores = db.getStores();
@@ -814,8 +933,27 @@ export class ExcelImportService {
         : undefined;
 
     if (storeId && storeId !== 'SHOP' && !floorStoreIds.has(storeId) && !targetWarehouseStore) {
-      return { success: false, updated: 0, errors: ['Selected store location does not exist in this shop.'] };
+      return {
+        success: false,
+        updated: 0,
+        stockUpdated: 0,
+        categoryUpdated: 0,
+        categoriesCreated: 0,
+        errors: ['Selected store location does not exist in this shop.'],
+      };
     }
+
+    const existingCategories = [...(db.getCategories() || [])];
+    const shopCategoriesByLower = new Map<string, Category>();
+    for (const c of existingCategories) {
+      if (c.shopId === shopId && c.name?.trim()) {
+        const key = c.name.trim().toLowerCase();
+        if (!shopCategoriesByLower.has(key)) {
+          shopCategoriesByLower.set(key, c);
+        }
+      }
+    }
+    const createdCategories: Category[] = [];
 
     const allProducts = [...db.getProducts()];
     const productIndexById = new Map(allProducts.map((p, idx) => [p.id, idx]));
@@ -826,6 +964,8 @@ export class ExcelImportService {
     const now = new Date().toISOString();
     const totalRows = rows.length;
     const cleanReasonNote = reasonNote?.trim();
+    let updatedProductCount = 0;
+    let categoryUpdatedCount = 0;
 
     const yieldToMain = () => new Promise<void>(resolve => window.setTimeout(resolve, 0));
 
@@ -837,170 +977,239 @@ export class ExcelImportService {
         continue;
       }
 
-      const prod = allProducts[idx];
-      if (!Number.isFinite(row.newQuantity) || row.newQuantity < 0) {
-        errors.push(`"${prod.name}": Invalid quantity (${row.newQuantity}).`);
-        continue;
+      let prod = allProducts[idx];
+      let productMutated = false;
+      let resolvedCategoryId = prod.categoryId;
+      let categoryApplied = false;
+
+      if (row.categoryChanged && row.newCategoryName.trim()) {
+        const catName = row.newCategoryName.trim();
+        const catKey = catName.toLowerCase();
+        let targetCat = shopCategoriesByLower.get(catKey);
+        if (!targetCat) {
+          targetCat = {
+            id: `cat-${generateUUID().slice(0, 8)}`,
+            shopId,
+            name: catName,
+            icon: 'Package',
+            color: '#3b82f6',
+            status: 'ACTIVE',
+            createdAt: now,
+            updatedAt: now,
+          };
+          shopCategoriesByLower.set(catKey, targetCat);
+          createdCategories.push(targetCat);
+          cloudOps.push({
+            id: generateUUID(),
+            operation: 'CREATE_CATEGORY',
+            entityType: 'CATEGORY',
+            entityId: targetCat.id,
+            payload: targetCat,
+          });
+        }
+        if (targetCat.id !== prod.categoryId) {
+          resolvedCategoryId = targetCat.id;
+          categoryApplied = true;
+          categoryUpdatedCount += 1;
+          productMutated = true;
+        }
       }
 
-      const safeNewQty = Number(row.newQuantity.toFixed(4));
+      let stockApplied = false;
+      let stockMovementToPush: import('../types').InventoryMovement | null = null;
+      let stockAdjustmentPayloadExtra: Record<string, any> | undefined;
 
-      if (targetWarehouseStore) {
-        const nextStoreStocks: Record<string, number> = { ...(prod.storeStocks || {}) };
-        const prevQty = Number(
-          nextStoreStocks[targetWarehouseStore.id] ??
-            (prod.storeId === targetWarehouseStore.id ? prod.storeStock || 0 : 0)
-        );
-        const diff = Number((safeNewQty - prevQty).toFixed(4));
-        if (Math.abs(diff) <= 0.0001 && prevQty >= 0) continue;
-
-        nextStoreStocks[targetWarehouseStore.id] = safeNewQty;
-
-        const nextStoreDetails = { ...(prod.storeDetails || {}) };
-        const prevDet = nextStoreDetails[targetWarehouseStore.id];
-        const unitBuy = prevDet?.unitPurchasePrice ?? prod.purchasePrice ?? 0;
-        const unitSell = prevDet?.unitSellingPrice ?? prod.sellingPrice ?? 0;
-        nextStoreDetails[targetWarehouseStore.id] = {
-          ...prevDet,
-          storeId: targetWarehouseStore.id,
-          storeName: targetWarehouseStore.name,
-          quantity: safeNewQty,
-          unitPurchasePrice: unitBuy,
-          unitSellingPrice: unitSell,
-          importedPurchaseValue: Number((safeNewQty * unitBuy).toFixed(2)),
-          importedSaleValue: Number((safeNewQty * unitSell).toFixed(2)),
-          importedPotentialProfit: Number((safeNewQty * (unitSell - unitBuy)).toFixed(2)),
-        };
-
-        let totalWarehouse = 0;
-        let primaryStoreId: string | undefined;
-        let maxQty = -1;
-        for (const [sid, q] of Object.entries(nextStoreStocks)) {
-          if (!warehouseStoreIds.has(sid)) continue;
-          const clean = Math.max(0, Number(q || 0));
-          totalWarehouse += clean;
-          if (clean > maxQty) {
-            maxQty = clean;
-            primaryStoreId = sid;
-          }
+      if (row.stockChanged) {
+        if (!Number.isFinite(row.newQuantity) || row.newQuantity < 0) {
+          errors.push(`"${prod.name}": Invalid quantity (${row.newQuantity}).`);
+          continue;
         }
 
-        const updatedProduct: Product = {
-          ...prod,
-          storeId: prod.storeId || primaryStoreId || targetWarehouseStore.id,
-          storeStock: Number(totalWarehouse.toFixed(4)),
-          storeStocks: nextStoreStocks,
-          storeDetails: nextStoreDetails,
-          updatedAt: now,
-        };
-        allProducts[idx] = updatedProduct;
+        const safeNewQty = Number(row.newQuantity.toFixed(4));
 
-        const movement: import('../types').InventoryMovement = {
-          id: generateUUID(),
-          shopId: prod.shopId,
-          shopName: shop.name,
-          storeId: targetWarehouseStore.id,
-          productId: prod.id,
-          productName: prod.name,
-          previousQty: prevQty,
-          changeQty: diff,
-          newQty: safeNewQty,
-          type: 'CORRECTION',
-          costValue: Number((Math.abs(diff) * (prod.purchasePrice || 0)).toFixed(2)),
-          reason: cleanReasonNote
-            ? `[STOCK_MODIFICATION_IMPORT] ${cleanReasonNote} [${targetWarehouseStore.name}]`
-            : `[STOCK_MODIFICATION_IMPORT] Stock rewritten via Excel (${prevQty} → ${safeNewQty}) [${targetWarehouseStore.name}]`,
-          userId: currentUser.id,
-          userName: currentUser.name,
-          createdAt: now,
-        };
-        newMovements.push(movement);
+        if (targetWarehouseStore) {
+          const nextStoreStocks: Record<string, number> = { ...(prod.storeStocks || {}) };
+          const prevQty = Number(
+            nextStoreStocks[targetWarehouseStore.id] ??
+              (prod.storeId === targetWarehouseStore.id ? prod.storeStock || 0 : 0)
+          );
+          const diff = Number((safeNewQty - prevQty).toFixed(4));
+          if (Math.abs(diff) > 0.0001 || prevQty < 0) {
+            nextStoreStocks[targetWarehouseStore.id] = safeNewQty;
 
-        cloudOps.push({
-          id: generateUUID(),
-          operation: 'STOCK_ADJUSTMENT',
-          entityType: 'INVENTORY',
-          entityId: movement.id,
-          payload: {
-            ...movement,
-            storeName: targetWarehouseStore.name,
-            adjustmentMode: 'SET',
-            storeDetails: nextStoreDetails,
-          },
-        });
-      } else {
-        const prevQty = Number(prod.currentStock || 0);
-        const diff = Number((safeNewQty - prevQty).toFixed(4));
-        if (Math.abs(diff) <= 0.0001 && prevQty >= 0) continue;
-
-        let nextStoreStocks = prod.storeStocks ? { ...prod.storeStocks } : undefined;
-        let nextStoreDetails = prod.storeDetails ? { ...prod.storeDetails } : undefined;
-
-        for (const fl of shopFloorStores) {
-          if (nextStoreStocks && fl.id in nextStoreStocks) {
-            nextStoreStocks[fl.id] = safeNewQty;
-          }
-          if (nextStoreDetails && fl.id in nextStoreDetails) {
-            const prevFloorDetail = nextStoreDetails[fl.id];
-            const unitBuy = prevFloorDetail.unitPurchasePrice ?? prod.purchasePrice ?? 0;
-            const unitSell = prevFloorDetail.unitSellingPrice ?? prod.sellingPrice ?? 0;
-            nextStoreDetails[fl.id] = {
-              ...prevFloorDetail,
-              storeId: fl.id,
-              storeName: fl.name,
+            const nextStoreDetails = { ...(prod.storeDetails || {}) };
+            const prevDet = nextStoreDetails[targetWarehouseStore.id];
+            const unitBuy = prevDet?.unitPurchasePrice ?? prod.purchasePrice ?? 0;
+            const unitSell = prevDet?.unitSellingPrice ?? prod.sellingPrice ?? 0;
+            nextStoreDetails[targetWarehouseStore.id] = {
+              ...prevDet,
+              storeId: targetWarehouseStore.id,
+              storeName: targetWarehouseStore.name,
               quantity: safeNewQty,
-              ...(prevFloorDetail.importedPurchaseValue !== undefined
-                ? { importedPurchaseValue: Number((safeNewQty * unitBuy).toFixed(2)) }
-                : {}),
-              ...(prevFloorDetail.importedSaleValue !== undefined
-                ? { importedSaleValue: Number((safeNewQty * unitSell).toFixed(2)) }
-                : {}),
-              ...(prevFloorDetail.importedPotentialProfit !== undefined
-                ? { importedPotentialProfit: Number((safeNewQty * (unitSell - unitBuy)).toFixed(2)) }
-                : {}),
+              unitPurchasePrice: unitBuy,
+              unitSellingPrice: unitSell,
+              importedPurchaseValue: Number((safeNewQty * unitBuy).toFixed(2)),
+              importedSaleValue: Number((safeNewQty * unitSell).toFixed(2)),
+              importedPotentialProfit: Number((safeNewQty * (unitSell - unitBuy)).toFixed(2)),
+            };
+
+            let totalWarehouse = 0;
+            let primaryStoreId: string | undefined;
+            let maxQty = -1;
+            for (const [sid, q] of Object.entries(nextStoreStocks)) {
+              if (!warehouseStoreIds.has(sid)) continue;
+              const clean = Math.max(0, Number(q || 0));
+              totalWarehouse += clean;
+              if (clean > maxQty) {
+                maxQty = clean;
+                primaryStoreId = sid;
+              }
+            }
+
+            prod = {
+              ...prod,
+              categoryId: resolvedCategoryId,
+              storeId: prod.storeId || primaryStoreId || targetWarehouseStore.id,
+              storeStock: Number(totalWarehouse.toFixed(4)),
+              storeStocks: nextStoreStocks,
+              storeDetails: nextStoreDetails,
+              updatedAt: now,
+            };
+            productMutated = true;
+            stockApplied = true;
+
+            stockMovementToPush = {
+              id: generateUUID(),
+              shopId: prod.shopId,
+              shopName: shop.name,
+              storeId: targetWarehouseStore.id,
+              productId: prod.id,
+              productName: prod.name,
+              previousQty: prevQty,
+              changeQty: diff,
+              newQty: safeNewQty,
+              type: 'CORRECTION',
+              costValue: Number((Math.abs(diff) * (prod.purchasePrice || 0)).toFixed(2)),
+              reason: cleanReasonNote
+                ? `[STOCK_MODIFICATION_IMPORT] ${cleanReasonNote} [${targetWarehouseStore.name}]`
+                : `[STOCK_MODIFICATION_IMPORT] Stock rewritten via Excel (${prevQty} → ${safeNewQty}) [${targetWarehouseStore.name}]`,
+              userId: currentUser.id,
+              userName: currentUser.name,
+              createdAt: now,
+            };
+            stockAdjustmentPayloadExtra = {
+              storeName: targetWarehouseStore.name,
+              adjustmentMode: 'SET',
+              storeDetails: nextStoreDetails,
+            };
+          }
+        } else {
+          const prevQty = Number(prod.currentStock || 0);
+          const diff = Number((safeNewQty - prevQty).toFixed(4));
+          if (Math.abs(diff) > 0.0001 || prevQty < 0) {
+            let nextStoreStocks = prod.storeStocks ? { ...prod.storeStocks } : undefined;
+            let nextStoreDetails = prod.storeDetails ? { ...prod.storeDetails } : undefined;
+
+            for (const fl of shopFloorStores) {
+              if (nextStoreStocks && fl.id in nextStoreStocks) {
+                nextStoreStocks[fl.id] = safeNewQty;
+              }
+              if (nextStoreDetails && fl.id in nextStoreDetails) {
+                const prevFloorDetail = nextStoreDetails[fl.id];
+                const unitBuy = prevFloorDetail.unitPurchasePrice ?? prod.purchasePrice ?? 0;
+                const unitSell = prevFloorDetail.unitSellingPrice ?? prod.sellingPrice ?? 0;
+                nextStoreDetails[fl.id] = {
+                  ...prevFloorDetail,
+                  storeId: fl.id,
+                  storeName: fl.name,
+                  quantity: safeNewQty,
+                  ...(prevFloorDetail.importedPurchaseValue !== undefined
+                    ? { importedPurchaseValue: Number((safeNewQty * unitBuy).toFixed(2)) }
+                    : {}),
+                  ...(prevFloorDetail.importedSaleValue !== undefined
+                    ? { importedSaleValue: Number((safeNewQty * unitSell).toFixed(2)) }
+                    : {}),
+                  ...(prevFloorDetail.importedPotentialProfit !== undefined
+                    ? { importedPotentialProfit: Number((safeNewQty * (unitSell - unitBuy)).toFixed(2)) }
+                    : {}),
+                };
+              }
+            }
+
+            prod = {
+              ...prod,
+              categoryId: resolvedCategoryId,
+              currentStock: safeNewQty,
+              ...(nextStoreStocks ? { storeStocks: nextStoreStocks } : {}),
+              ...(nextStoreDetails ? { storeDetails: nextStoreDetails } : {}),
+              updatedAt: now,
+            };
+            productMutated = true;
+            stockApplied = true;
+
+            stockMovementToPush = {
+              id: generateUUID(),
+              shopId: prod.shopId,
+              shopName: shop.name,
+              productId: prod.id,
+              productName: prod.name,
+              previousQty: prevQty,
+              changeQty: diff,
+              newQty: safeNewQty,
+              type: 'CORRECTION',
+              costValue: Number((Math.abs(diff) * (prod.purchasePrice || 0)).toFixed(2)),
+              reason: cleanReasonNote
+                ? `[STOCK_MODIFICATION_IMPORT] ${cleanReasonNote}`
+                : `[STOCK_MODIFICATION_IMPORT] Stock rewritten via Excel (${prevQty} → ${safeNewQty})`,
+              userId: currentUser.id,
+              userName: currentUser.name,
+              createdAt: now,
+            };
+            stockAdjustmentPayloadExtra = {
+              adjustmentMode: 'SET',
             };
           }
         }
+      }
 
-        const updatedProduct: Product = {
+      if (categoryApplied && !stockApplied) {
+        prod = {
           ...prod,
-          currentStock: safeNewQty,
-          ...(nextStoreStocks ? { storeStocks: nextStoreStocks } : {}),
-          ...(nextStoreDetails ? { storeDetails: nextStoreDetails } : {}),
+          categoryId: resolvedCategoryId,
           updatedAt: now,
         };
-        allProducts[idx] = updatedProduct;
+      }
 
-        const movement: import('../types').InventoryMovement = {
-          id: generateUUID(),
-          shopId: prod.shopId,
-          shopName: shop.name,
-          productId: prod.id,
-          productName: prod.name,
-          previousQty: prevQty,
-          changeQty: diff,
-          newQty: safeNewQty,
-          type: 'CORRECTION',
-          costValue: Number((Math.abs(diff) * (prod.purchasePrice || 0)).toFixed(2)),
-          reason: cleanReasonNote
-            ? `[STOCK_MODIFICATION_IMPORT] ${cleanReasonNote}`
-            : `[STOCK_MODIFICATION_IMPORT] Stock rewritten via Excel (${prevQty} → ${safeNewQty})`,
-          userId: currentUser.id,
-          userName: currentUser.name,
-          createdAt: now,
-        };
-        newMovements.push(movement);
+      if (productMutated) {
+        allProducts[idx] = prod;
+        updatedProductCount += 1;
 
-        cloudOps.push({
-          id: generateUUID(),
-          operation: 'STOCK_ADJUSTMENT',
-          entityType: 'INVENTORY',
-          entityId: movement.id,
-          payload: {
-            ...movement,
-            adjustmentMode: 'SET',
-          },
-        });
+        if (categoryApplied) {
+          cloudOps.push({
+            id: generateUUID(),
+            operation: 'UPDATE_PRODUCT',
+            entityType: 'PRODUCT',
+            entityId: prod.id,
+            payload: {
+              ...prod,
+              storeStock: prod.storeStock ?? 0,
+            },
+          });
+        }
+
+        if (stockApplied && stockMovementToPush) {
+          newMovements.push(stockMovementToPush);
+          cloudOps.push({
+            id: generateUUID(),
+            operation: 'STOCK_ADJUSTMENT',
+            entityType: 'INVENTORY',
+            entityId: stockMovementToPush.id,
+            payload: {
+              ...stockMovementToPush,
+              ...(stockAdjustmentPayloadExtra || {}),
+            },
+          });
+        }
       }
 
       if ((i + 1) % 40 === 0 || i === totalRows - 1) {
@@ -1010,7 +1219,7 @@ export class ExcelImportService {
           percent: pct,
           processedRows: i + 1,
           totalRows,
-          message: `Preparing ${i + 1} of ${totalRows.toLocaleString()} stock rewrite(s)...`,
+          message: `Preparing ${i + 1} of ${totalRows.toLocaleString()} modification(s)...`,
         });
         await yieldToMain();
       }
@@ -1022,7 +1231,7 @@ export class ExcelImportService {
         percent: 95,
         processedRows: totalRows,
         totalRows,
-        message: `Rewriting ${cloudOps.length.toLocaleString()} product stock(s) in cloud database...`,
+        message: `Saving ${updatedProductCount.toLocaleString()} product update(s) to cloud database...`,
       });
 
       const commitRes = await SyncService.commitOperations(cloudOps);
@@ -1030,29 +1239,46 @@ export class ExcelImportService {
         return {
           success: false,
           updated: 0,
-          errors: [commitRes.error || 'Failed to save stock modifications to cloud database.'],
+          stockUpdated: 0,
+          categoryUpdated: 0,
+          categoriesCreated: 0,
+          errors: [commitRes.error || 'Failed to save stock & category modifications to cloud database.'],
         };
       }
 
+      if (createdCategories.length > 0) {
+        db.saveCategories([...existingCategories, ...createdCategories]);
+      }
       db.saveProducts(allProducts);
       if (newMovements.length > 0) {
         db.saveMovements([...newMovements.reverse(), ...existingMovements]);
       }
 
       const locLabel = targetWarehouseStore ? targetWarehouseStore.name : `Shop Floor (${shop.name})`;
+      const noteParts: string[] = [];
+      if (newMovements.length > 0) {
+        noteParts.push(`${newMovements.length} stock rewrite(s) in ${locLabel}`);
+      }
+      if (categoryUpdatedCount > 0) {
+        noteParts.push(
+          `${categoryUpdatedCount} category assignment(s)${
+            createdCategories.length > 0 ? ` (${createdCategories.length} new category/categories created)` : ''
+          }`
+        );
+      }
       db.addImportHistory({
         id: generateUUID(),
         fileName: 'Stock Modification Import',
         dataType: 'PRODUCTS',
         totalRecords: rows.length,
-        successCount: newMovements.length,
+        successCount: updatedProductCount,
         failedCount: errors.length,
-        createdCount: 0,
-        updatedCount: newMovements.length,
+        createdCount: createdCategories.length,
+        updatedCount: updatedProductCount,
         importedByUserId: currentUser.id,
         importedByName: currentUser.name,
         createdAt: now,
-        notes: `Stock rewritten in ${locLabel}${cleanReasonNote ? ` — ${cleanReasonNote}` : ''}`,
+        notes: `${noteParts.join(' · ') || 'Updated products'}${cleanReasonNote ? ` — ${cleanReasonNote}` : ''}`,
       });
     }
 
@@ -1061,12 +1287,15 @@ export class ExcelImportService {
       percent: 100,
       processedRows: totalRows,
       totalRows,
-      message: `Completed: ${newMovements.length.toLocaleString()} product stock(s) rewritten.`,
+      message: `Completed: ${updatedProductCount.toLocaleString()} product(s) updated.`,
     });
 
     return {
       success: errors.length === 0,
-      updated: newMovements.length,
+      updated: updatedProductCount,
+      stockUpdated: newMovements.length,
+      categoryUpdated: categoryUpdatedCount,
+      categoriesCreated: createdCategories.length,
       errors,
     };
   }

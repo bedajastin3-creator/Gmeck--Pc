@@ -4067,7 +4067,7 @@ async function createDebt(db: any, debt: any) {
       debt.createdByName,
       debt.shopId || null,
       debt.createdAt || nowIso,
-      debt.updatedAt || nowIso
+      nowIso
     )
     .run();
 

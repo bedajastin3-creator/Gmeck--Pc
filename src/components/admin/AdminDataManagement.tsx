@@ -373,13 +373,21 @@ export const AdminDataManagement: React.FC = () => {
         addToast({
           type: 'warning',
           title: 'Matched with Warnings',
-          description: `${result.rows.length.toLocaleString()} product(s) to rewrite, ${result.errors.length.toLocaleString()} row(s) had issues.`,
+          description: `${result.rows.length.toLocaleString()} product(s) to update (${result.categoryUpdatesCount.toLocaleString()} category change(s)), ${result.errors.length.toLocaleString()} row(s) had issues.`,
         });
       } else {
+        const catNote =
+          result.categoryUpdatesCount > 0
+            ? `, ${result.categoryUpdatesCount.toLocaleString()} category update(s)${
+                result.newCategoriesToCreate.length > 0
+                  ? ` (+${result.newCategoriesToCreate.length} new)`
+                  : ''
+              }`
+            : '';
         addToast({
           type: 'success',
-          title: 'Stock Rewrite Ready',
-          description: `${result.rows.length.toLocaleString()} product(s) matched for stock rewrite (${result.unchangedCount.toLocaleString()} unchanged).`,
+          title: 'Modifications Ready',
+          description: `${result.rows.length.toLocaleString()} product(s) ready to update${catNote} (${result.unchangedCount.toLocaleString()} unchanged).`,
         });
       }
     } catch (err: any) {
@@ -449,10 +457,23 @@ export const AdminDataManagement: React.FC = () => {
           modStoreId !== 'SHOP'
             ? modWarehouseStores.find(st => st.id === modStoreId)?.name || 'Store'
             : `Shop Floor (${selectedShop.name})`;
+        const parts: string[] = [];
+        if (res.stockUpdated > 0) {
+          parts.push(`${res.stockUpdated.toLocaleString()} stock rewritten in ${locName}`);
+        }
+        if (res.categoryUpdated > 0) {
+          parts.push(`${res.categoryUpdated.toLocaleString()} category assigned`);
+        }
+        if (res.categoriesCreated > 0) {
+          parts.push(`${res.categoriesCreated.toLocaleString()} new category created`);
+        }
         addToast({
           type: 'success',
-          title: 'Stock Quantities Rewritten',
-          description: `${res.updated.toLocaleString()} product(s) rewritten in ${locName} and logged to Inventory Audit.`,
+          title: 'Stock Modifications Applied',
+          description:
+            parts.length > 0
+              ? `${res.updated.toLocaleString()} product(s) updated (${parts.join(' · ')}).`
+              : `${res.updated.toLocaleString()} product(s) updated in ${locName}.`,
         });
         setModParseResult(null);
         setModExcelFile(null);
@@ -1171,13 +1192,13 @@ export const AdminDataManagement: React.FC = () => {
                   <div>
                     <h3 className="font-bold text-sm text-white flex items-center gap-2">
                       <FileSpreadsheet className="w-4 h-4 text-amber-400" />
-                      Stock Modification Import (Rewrite Current Stock)
+                      Stock Modification Import (Rewrite Stock &amp; Categories)
                     </h3>
                     <p className="text-[11px] sm:text-xs text-slate-400 mt-1">
                       Upload an Excel file (.xlsx / .xls / .csv) to{' '}
                       <strong className="text-amber-300">rewrite</strong> existing product stock
-                      quantities directly to the new quantity (replaces current stock instead of
-                      adding/topping up).
+                      quantities directly and/or assign products under updated{' '}
+                      <strong className="text-emerald-300">categories</strong>.
                     </p>
                   </div>
 
@@ -1190,7 +1211,7 @@ export const AdminDataManagement: React.FC = () => {
                           addToast({
                             type: 'success',
                             title: 'Products Excel Downloaded',
-                            description: `${res.rowCount} products saved to ${res.fileName}. Edit quantities and upload here.`,
+                            description: `${res.rowCount} products saved to ${res.fileName}. Edit quantities or categories and upload here.`,
                           });
                         } else {
                           addToast({
@@ -1299,12 +1320,14 @@ export const AdminDataManagement: React.FC = () => {
                     <strong>How Stock Modification Import works:</strong>
                   </div>
                   <div className="font-mono text-[10px] sm:text-[11px] text-amber-100 overflow-x-auto whitespace-nowrap">
-                    Required columns: (SKU or Product Name) | Quantity
+                    Columns: (SKU or Product Name) | Quantity | Category (optional)
                   </div>
                   <p className="text-[10px] sm:text-[11px] text-amber-200/80">
                     Matches existing products in the selected shop by <strong>SKU</strong> first,
-                    then by <strong>Product Name</strong>, and overwrites their current stock with
-                    the exact Quantity in your file (works directly with Exported Products Excel).
+                    then by <strong>Product Name</strong>. Updates stock quantities to the exact
+                    Quantity and attaches products under the assigned <strong>Category</strong>{' '}
+                    (new categories are automatically created in the shop). Works directly with
+                    Downloaded Products Excel.
                   </p>
                 </div>
               </div>
@@ -1313,7 +1336,7 @@ export const AdminDataManagement: React.FC = () => {
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5">
                   <ImportProgressBar
                     progress={modProgress}
-                    phaseLabel={isCommittingMod ? 'Rewriting Stock Quantities' : undefined}
+                    phaseLabel={isCommittingMod ? 'Applying Stock & Category Updates' : undefined}
                   />
                 </div>
               )}
@@ -1339,10 +1362,21 @@ export const AdminDataManagement: React.FC = () => {
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
                     <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
-                      <span className="text-[10px] text-slate-400 uppercase block">Will Rewrite</span>
+                      <span className="text-[10px] text-slate-400 uppercase block">Will Update</span>
                       <span className="text-base font-bold text-amber-400 font-mono tabular-nums">
                         {modParseResult.rows.length.toLocaleString()}
                       </span>
+                    </div>
+                    <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
+                      <span className="text-[10px] text-slate-400 uppercase block">Categories</span>
+                      <span className="text-base font-bold text-emerald-400 font-mono tabular-nums">
+                        {modParseResult.categoryUpdatesCount.toLocaleString()}
+                      </span>
+                      {modParseResult.newCategoriesToCreate.length > 0 && (
+                        <span className="text-[10px] text-emerald-300 block">
+                          +{modParseResult.newCategoriesToCreate.length} new
+                        </span>
+                      )}
                     </div>
                     <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
                       <span className="text-[10px] text-slate-400 uppercase block">Unchanged</span>
@@ -1356,15 +1390,28 @@ export const AdminDataManagement: React.FC = () => {
                         {modParseResult.errors.length.toLocaleString()}
                       </span>
                     </div>
-                    <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
-                      <span className="text-[10px] text-slate-400 uppercase block">Target Location</span>
-                      <span className="text-xs font-bold text-blue-300 truncate block mt-1">
-                        {modStoreId !== 'SHOP'
-                          ? modWarehouseStores.find(st => st.id === modStoreId)?.name || 'Store'
-                          : 'Shop Floor'}
-                      </span>
-                    </div>
                   </div>
+
+                  {modParseResult.newCategoriesToCreate.length > 0 && (
+                    <div className="p-3 bg-emerald-950/25 border border-emerald-700/40 rounded-xl text-[11px] sm:text-xs text-emerald-200 flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-emerald-300">
+                        New categories to create automatically ({modParseResult.newCategoriesToCreate.length}):
+                      </span>
+                      {modParseResult.newCategoriesToCreate.slice(0, 12).map(catName => (
+                        <span
+                          key={catName}
+                          className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-[10px] font-semibold"
+                        >
+                          + {catName}
+                        </span>
+                      ))}
+                      {modParseResult.newCategoriesToCreate.length > 12 && (
+                        <span className="text-[10px] text-emerald-300/80">
+                          +{modParseResult.newCategoriesToCreate.length - 12} more
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {modParseResult.errors.length > 0 && (
                     <div className="p-3 sm:p-4 bg-rose-950/20 border border-rose-800/40 rounded-xl space-y-2">
@@ -1394,7 +1441,7 @@ export const AdminDataManagement: React.FC = () => {
                     <div>
                       <h5 className="text-xs font-bold text-slate-300 mb-2">
                         Changes Preview (first {Math.min(25, modParseResult.rows.length)} of{' '}
-                        {modParseResult.rows.length.toLocaleString()} product rewrites)
+                        {modParseResult.rows.length.toLocaleString()} product updates)
                       </h5>
 
                       {/* Desktop Table */}
@@ -1404,8 +1451,9 @@ export const AdminDataManagement: React.FC = () => {
                             <tr>
                               <th className="p-2.5">SKU</th>
                               <th className="p-2.5">Product Name</th>
+                              <th className="p-2.5">Category</th>
                               <th className="p-2.5 text-right">Current Stock</th>
-                              <th className="p-2.5 text-right">New Stock (Rewrite)</th>
+                              <th className="p-2.5 text-right">New Stock</th>
                               <th className="p-2.5 text-right">Difference</th>
                             </tr>
                           </thead>
@@ -1418,6 +1466,28 @@ export const AdminDataManagement: React.FC = () => {
                                 <td className="p-2.5 font-medium text-white">
                                   {r.matchedProductName}
                                 </td>
+                                <td className="p-2.5 text-[11px]">
+                                  {r.categoryChanged ? (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span className="text-slate-400 line-through">
+                                        {r.currentCategoryName || 'Uncategorized'}
+                                      </span>
+                                      <span className="text-slate-500">→</span>
+                                      <span className="text-emerald-300 font-semibold">
+                                        {r.newCategoryName}
+                                      </span>
+                                      {r.willCreateCategory && (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 text-[9px] font-bold">
+                                          New
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">
+                                      {r.currentCategoryName || 'Uncategorized'}
+                                    </span>
+                                  )}
+                                </td>
                                 <td
                                   className={`p-2.5 text-right font-mono ${
                                     r.currentQuantity < 0 ? 'text-rose-400' : 'text-slate-300'
@@ -1425,17 +1495,29 @@ export const AdminDataManagement: React.FC = () => {
                                 >
                                   {r.currentQuantity} {r.unit}
                                 </td>
-                                <td className="p-2.5 text-right font-mono text-amber-300 font-bold">
-                                  {r.newQuantity} {r.unit}
+                                <td className="p-2.5 text-right font-mono">
+                                  {r.stockChanged ? (
+                                    <span className="text-amber-300 font-bold">
+                                      {r.newQuantity} {r.unit}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">
+                                      {r.currentQuantity} {r.unit}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="p-2.5 text-right font-mono font-bold">
-                                  <span
-                                    className={
-                                      r.delta >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                                    }
-                                  >
-                                    {r.delta > 0 ? `+${r.delta}` : r.delta}
-                                  </span>
+                                  {r.stockChanged ? (
+                                    <span
+                                      className={
+                                        r.delta >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                      }
+                                    >
+                                      {r.delta > 0 ? `+${r.delta}` : r.delta}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500 font-normal">No change</span>
+                                  )}
                                 </td>
                               </tr>
                             ))}
@@ -1458,16 +1540,45 @@ export const AdminDataManagement: React.FC = () => {
                                 {r.matchedProductSku || '-'}
                               </span>
                             </div>
+                            <div className="text-[11px] flex items-center gap-1 flex-wrap">
+                              <span className="text-slate-500">Category:</span>
+                              {r.categoryChanged ? (
+                                <>
+                                  <span className="text-slate-400 line-through">
+                                    {r.currentCategoryName || 'Uncategorized'}
+                                  </span>
+                                  <span className="text-slate-500">→</span>
+                                  <span className="text-emerald-300 font-semibold">
+                                    {r.newCategoryName}
+                                  </span>
+                                  {r.willCreateCategory && (
+                                    <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-bold">
+                                      New
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="text-slate-400">
+                                  {r.currentCategoryName || 'Uncategorized'}
+                                </span>
+                              )}
+                            </div>
                             <div className="flex items-center justify-between text-[11px] font-mono">
                               <span className="text-slate-400">
                                 Current: {r.currentQuantity} {r.unit}
                               </span>
-                              <span className="text-amber-300 font-bold">
-                                New: {r.newQuantity} {r.unit}
-                              </span>
-                              <span className={r.delta >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                                ({r.delta > 0 ? `+${r.delta}` : r.delta})
-                              </span>
+                              {r.stockChanged ? (
+                                <>
+                                  <span className="text-amber-300 font-bold">
+                                    New: {r.newQuantity} {r.unit}
+                                  </span>
+                                  <span className={r.delta >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                                    ({r.delta > 0 ? `+${r.delta}` : r.delta})
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-slate-500">Stock unchanged</span>
+                              )}
                             </div>
                           </div>
                         ))}
@@ -1475,7 +1586,7 @@ export const AdminDataManagement: React.FC = () => {
                     </div>
                   ) : (
                     <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400 text-center">
-                      All matched products already have the exact quantities in your spreadsheet.
+                      All matched products already match the quantities and categories in your spreadsheet.
                     </div>
                   )}
 
@@ -1489,8 +1600,8 @@ export const AdminDataManagement: React.FC = () => {
                       <CheckCircle2 className="w-4 h-4" />
                       <span>
                         {isCommittingMod
-                          ? `Rewriting Stock (${Math.round(modProgress?.percent ?? 0)}%)...`
-                          : `Confirm & Rewrite Stock (${modParseResult.rows.length.toLocaleString()} product${modParseResult.rows.length === 1 ? '' : 's'})`}
+                          ? `Applying Changes (${Math.round(modProgress?.percent ?? 0)}%)...`
+                          : `Confirm & Apply Changes (${modParseResult.rows.length.toLocaleString()} product${modParseResult.rows.length === 1 ? '' : 's'})`}
                       </span>
                     </button>
                   )}

@@ -7,6 +7,7 @@ import { CloudflareApi } from './cloudflareApi';
 import { CloudOperation, SyncService } from './syncService';
 import {
   canAccessShopAsAdmin,
+  canUserSell,
   getShopAdminShopIds,
   hasAdminAccess,
   isPlatformAdmin,
@@ -47,6 +48,13 @@ export class SalesService {
     },
     currentUser: User
   ): Promise<{ success: boolean; sale?: Sale; error?: string }> {
+    if (!canUserSell(currentUser)) {
+      return {
+        success: false,
+        error: 'Selling has been disabled for your account by Admin.',
+      };
+    }
+
     if (!params.shopId) {
       return { success: false, error: 'Shop identification is required to process sale.' };
     }
@@ -110,11 +118,11 @@ export class SalesService {
         return { success: false, error: `Product '${product.name}' is inactive and cannot be sold.` };
       }
 
-      const minSellingPrice = Number(product.sellingPrice || 0);
-      if (minSellingPrice > 0 && Number(itemInput.unitPrice) < minSellingPrice - 0.0001) {
+      const minPurchasePrice = Number(product.purchasePrice || 0);
+      if (minPurchasePrice > 0 && Number(itemInput.unitPrice) < minPurchasePrice - 0.0001) {
         return {
           success: false,
-          error: `Huwezi kuuza '${product.name}' chini ya bei ya kuuzia (${minSellingPrice}).`,
+          error: `Huwezi kuuza '${product.name}' chini ya bei ya kununulia (${minPurchasePrice}).`,
         };
       }
 

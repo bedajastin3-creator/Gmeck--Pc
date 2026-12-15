@@ -84,7 +84,7 @@ export const AdminDashboard: React.FC = () => {
   const canAccessDashboard = Boolean(currentUser && hasAdminAccess(currentUser));
 
   const liveSummary = useMemo(() => {
-    if (!canAccessDashboard || !currentUser || usingCachedHome || isDashboardHidden) {
+    if (!canAccessDashboard || !currentUser || usingCachedHome) {
       return null;
     }
     return ReportService.getFinancialSummary(
@@ -92,7 +92,7 @@ export const AdminDashboard: React.FC = () => {
       { shopId: selectedShopId },
       currentUser
     );
-  }, [canAccessDashboard, dateRange, selectedShopId, currentUser, dbState, usingCachedHome, isDashboardHidden]);
+  }, [canAccessDashboard, dateRange, selectedShopId, currentUser, dbState, usingCachedHome]);
 
   const cachedShopEntry = useMemo(() => {
     if (!cachedHome?.adminByShop) return null;
@@ -104,11 +104,11 @@ export const AdminDashboard: React.FC = () => {
     : liveSummary;
 
   const liveSupplierWanatudai = useMemo(() => {
-    if (!canAccessDashboard || !currentUser || usingCachedHome || isDashboardHidden) {
+    if (!canAccessDashboard || !currentUser || usingCachedHome) {
       return { totalSuppliersCount: 0, totalOwedToSuppliers: 0, suppliersWithDebtCount: 0 };
     }
     return getSupplierWanatudaiSummary(currentUser, selectedShopId);
-  }, [canAccessDashboard, currentUser, selectedShopId, dbState, usingCachedHome, isDashboardHidden]);
+  }, [canAccessDashboard, currentUser, selectedShopId, dbState, usingCachedHome]);
 
   const totalOwedToSuppliers = usingCachedHome
     ? cachedShopEntry?.supplierOwed ?? 0
@@ -118,22 +118,6 @@ export const AdminDashboard: React.FC = () => {
     : liveSupplierWanatudai.suppliersWithDebtCount;
 
   if (!canAccessDashboard || !currentUser) return null;
-
-  if (isDashboardHidden) {
-    return (
-      <div
-        id="admin-dashboard-hidden-view"
-        className="flex-1 p-6 bg-slate-950 text-slate-100 flex items-center justify-center"
-      >
-        <div className="max-w-sm w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center shadow-xl">
-          <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center mx-auto mb-4">
-            <EyeOff className="w-6 h-6" />
-          </div>
-          <h2 className="text-base font-bold text-white">The dashboard is hidden</h2>
-        </div>
-      </div>
-    );
-  }
 
   if (!summary) return null;
 
@@ -240,12 +224,29 @@ export const AdminDashboard: React.FC = () => {
             <span className="text-xs font-semibold uppercase tracking-wider">Gross Sales</span>
             <DollarSign className="w-4 h-4 text-emerald-400" />
           </div>
-          <div className="text-2xl font-bold text-white font-mono">
-            {formatCurrency(summary.totalGrossSales, settings.currencySymbol)}
-          </div>
-          <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-1">
-            <span>{summary.transactionCount} completed orders</span>
-          </div>
+          {isDashboardHidden ? (
+            <>
+              <div
+                className="flex items-center gap-2 text-2xl font-bold text-slate-400 font-mono"
+                aria-label="Gross Sales hidden"
+              >
+                <EyeOff className="w-6 h-6 text-amber-400 shrink-0" />
+                <span>••••••</span>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-1">
+                <span>Hidden</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="text-2xl font-bold text-white font-mono">
+                {formatCurrency(summary.totalGrossSales, settings.currencySymbol)}
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-1">
+                <span>{summary.transactionCount} completed orders</span>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Gross Profit */}
@@ -254,12 +255,29 @@ export const AdminDashboard: React.FC = () => {
             <span className="text-xs font-semibold uppercase tracking-wider">Gross Profit</span>
             <TrendingUp className="w-4 h-4 text-blue-400" />
           </div>
-          <div className="text-2xl font-bold text-blue-300 font-mono">
-            {formatCurrency(summary.totalGrossProfit, settings.currencySymbol)}
-          </div>
-          <div className="text-[11px] text-blue-400/80 mt-1 font-medium">
-            Margin: {summary.profitMarginPercent}% of sales
-          </div>
+          {isDashboardHidden ? (
+            <>
+              <div
+                className="flex items-center gap-2 text-2xl font-bold text-slate-400 font-mono"
+                aria-label="Gross Profit hidden"
+              >
+                <EyeOff className="w-6 h-6 text-amber-400 shrink-0" />
+                <span>••••••</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 font-medium">
+                Hidden
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="text-2xl font-bold text-blue-300 font-mono">
+                {formatCurrency(summary.totalGrossProfit, settings.currencySymbol)}
+              </div>
+              <div className="text-[11px] text-blue-400/80 mt-1 font-medium">
+                Margin: {summary.profitMarginPercent}% of sales
+              </div>
+            </>
+          )}
         </div>
 
         {/* Operating Expenses */}

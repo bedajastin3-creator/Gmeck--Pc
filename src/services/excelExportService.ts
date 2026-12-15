@@ -1,8 +1,8 @@
 // src/services/excelExportService.ts
 import * as XLSX from 'xlsx';
 import { db } from '../db/storage';
-import type { BusinessSettings, Product } from '../types';
-import type { InventoryExportMeta, InventoryExportRow } from '../utils/pdfExport';
+import type { BusinessSettings, Category, Product, Shop } from '../types';
+import type { InventoryExportMeta, InventoryExportRow, ProductsExportMeta } from '../utils/pdfExport';
 
 export interface ExcelExportResult {
   success: boolean;
@@ -13,7 +13,7 @@ export interface ExcelExportResult {
 
 // These 4 headers match ExcelImportService.detectHeaders() exactly
 const IMPORT_HEADERS = ['Product Name', 'Buying Price', 'Selling Price', 'Quantity'];
-const PRODUCT_EXPORT_HEADERS = ['Product Name', 'SKU', 'Buying Price', 'Selling Price', 'Quantity'];
+const PRODUCT_EXPORT_HEADERS = ['Product Name', 'SKU', 'Category', 'Buying Price', 'Selling Price', 'Quantity'];
 
 function todayStamp(): string {
   const d = new Date();
@@ -34,10 +34,11 @@ function autoColWidths(rows: any[][]): { wch: number }[] {
   return widths.map(w => ({ wch: Math.min(w + 2, 45) }));
 }
 
-function productToRow(p: Product): (string | number)[] {
+function productToRow(p: Product, categoryById: Map<string, string>): (string | number)[] {
   return [
     p.name || '',
     p.sku || '',
+    (p.categoryId && categoryById.get(p.categoryId)) || '',
     p.purchasePrice ?? 0,
     p.sellingPrice ?? 0,
     p.currentStock ?? 0,
@@ -58,7 +59,12 @@ export class ExcelExportService {
         return { success: false, fileName: '', error: 'No products found for this shop.' };
       }
 
-      const aoa: any[][] = [PRODUCT_EXPORT_HEADERS, ...filtered.map(productToRow)];
+      const categoryById = new Map<string, string>();
+      for (const c of db.getCategories() || []) {
+        categoryById.set(c.id, c.name || '');
+      }
+
+      const aoa: any[][] = [PRODUCT_EXPORT_HEADERS, ...filtered.map(p => productToRow(p, categoryById))];
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws['!cols'] = autoColWidths(aoa);
 
@@ -219,6 +225,7 @@ export class ExcelExportService {
       const headers = [
         'Shop',
         'Product Name',
+        'Category',
         'Variation',
         'SKU',
         'Unit',
@@ -239,6 +246,7 @@ export class ExcelExportService {
       const bodyRows = rows.map(r => [
         r.shopName,
         r.productName,
+        r.categoryName || 'Uncategorized',
         r.variation || '',
         r.sku,
         r.unit,
@@ -264,6 +272,7 @@ export class ExcelExportService {
       const totalsRow = [
         'TOTAL',
         `${rows.length} SKU(s)`,
+        meta.categoryLabel || '',
         '',
         '',
         '',
@@ -298,6 +307,111 @@ export class ExcelExportService {
       return { success: true, fileName, rowCount: rows.length };
     } catch (err: any) {
       return { success: false, fileName: '', error: err?.message || 'Inventory Excel export failed.' };
+    }
+  }
+
+  public static exportFilteredProductsReport(
+    products: Product[],
+    shops: Shop[],
+    categories: Category[],
+    settings: BusinessSettings,
+    meta: ProductsExportMeta
+  ): ExcelExportResult {
+    try {
+      if (!products || products.length === 0) {
+        return {
+          success: false,
+          fileName: '',
+          error: 'No products match your current filter or search.',
+        };
+      }
+
+      const cur = settings.currencySymbol || 'TSh';
+      const shopsById = new Map((shops || []).map(s => [s.id, s.name]));
+      const categoryById = new Map((categories || []).map(c => [c.id, c.name || '']));
+
+      const headers = [
+        'Product Name',
+        'Variation',
+        'Category',
+        'Shop',
+        'SKU',
+        'Barcode',
+        'Unit',
+        `Buying Price (${cur})`,
+        `Selling Price (${cur})`,
+        'Shop Qty',
+        'Store Qty',
+        'Total Qty',
+        'Status',
+      ];
+
+      const bodyRows = products.map(p => {
+        const shopQty = Number(p.currentStock || 0);
+        const storeQty = Number(p.storeStock || 0);
+        const sellingPrice = p.proposedSellingPrice || p.sellingPrice || 0;
+        return [
+          p.name || '',
+          p.variation || '',
+          (p.categoryId && categoryById.get(p.categoryId)) || 'Uncategorized',
+          shopsById.get(p.shopId) || '',
+          p.sku || '',
+          p.barcode || '',
+          p.unit || 'pcs',
+          Number(p.purchasePrice || 0),
+          Number(sellingPrice),
+          shopQty,
+          storeQty,
+          Number((shopQty + storeQty).toFixed(4)),
+          p.status || 'ACTIVE',
+        ];
+      });
+
+      const totalShopQty = Number(products.reduce((s, p) => s + Number(p.currentStock || 0), 0).toFixed(4));
+      const totalStoreQty = Number(products.reduce((s, p) => s + Number(p.storeStock || 0), 0).toFixed(4));
+      const totalAllQty = Number((totalShopQty + totalStoreQty).toFixed(4));
+
+      const filterSummary = [
+        meta.categoryLabel ? `Category: ${meta.categoryLabel}` : null,
+        meta.statusLabel ? `Status: ${meta.statusLabel}` : null,
+        meta.searchQuery ? `Search: ${meta.searchQuery}` : null,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+      const totalsRow = [
+        'TOTAL',
+        `${products.length} product(s)`,
+        meta.categoryLabel || '',
+        meta.shopLabel || 'All Shops',
+        filterSummary,
+        '',
+        '',
+        '',
+        '',
+        totalShopQty,
+        totalStoreQty,
+        totalAllQty,
+        '',
+      ];
+
+      const aoa: any[][] = [headers, ...bodyRows, totalsRow];
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = autoColWidths(aoa);
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Products');
+
+      const scopeSlug = (meta.categoryLabel || meta.shopLabel || 'all')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const fileName = `products_${scopeSlug || 'catalog'}_${todayStamp()}.xlsx`;
+      XLSX.writeFile(wb, fileName);
+
+      return { success: true, fileName, rowCount: products.length };
+    } catch (err: any) {
+      return { success: false, fileName: '', error: err?.message || 'Products Excel export failed.' };
     }
   }
 }
