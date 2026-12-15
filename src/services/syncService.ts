@@ -5,6 +5,7 @@ import { generateUUID } from '../utils/crypto';
 import { CloudflareApi } from './cloudflareApi';
 import { PersistentCacheService } from './persistentCacheService';
 import { normalizeShopAssistants } from '../../shared/shopAssistants';
+import { sanitizeAssistantPrizeHistory } from '../utils/assistantChallenge';
 
 export type SyncState = 'OFFLINE_LOCAL' | 'PENDING_SYNC' | 'SYNCING' | 'SYNCED';
 
@@ -1278,6 +1279,22 @@ export class SyncService {
         mergedSettings.enableTax = !!cloudData.settings.enable_tax;
       if (cloudData.settings.enable_sales_assistant !== undefined)
         mergedSettings.enableSalesAssistant = !!cloudData.settings.enable_sales_assistant;
+      if (cloudData.settings.assistant_faida_target !== undefined)
+        mergedSettings.assistantFaidaTarget = Math.max(0, Number(cloudData.settings.assistant_faida_target) || 0);
+      if (cloudData.settings.assistant_faida_prize !== undefined)
+        mergedSettings.assistantFaidaPrize = Math.max(0, Number(cloudData.settings.assistant_faida_prize) || 0);
+      if (cloudData.settings.assistant_unit_target !== undefined)
+        mergedSettings.assistantUnitTarget = Math.max(0, Number(cloudData.settings.assistant_unit_target) || 0);
+      if (cloudData.settings.assistant_unit_prize !== undefined)
+        mergedSettings.assistantUnitPrize = Math.max(0, Number(cloudData.settings.assistant_unit_prize) || 0);
+      if (cloudData.settings.assistant_prize_history !== undefined)
+        mergedSettings.assistantPrizeHistory = sanitizeAssistantPrizeHistory(
+          cloudData.settings.assistant_prize_history
+        );
+      if (cloudData.settings.assistant_prize_updated_at)
+        mergedSettings.assistantPrizeUpdatedAt = String(cloudData.settings.assistant_prize_updated_at);
+      if (cloudData.settings.updated_at)
+        mergedSettings.updatedAt = String(cloudData.settings.updated_at);
       if (cloudData.settings.enable_customer_details !== undefined)
         mergedSettings.enableCustomerDetails = !!cloudData.settings.enable_customer_details;
       if (cloudData.settings.customer_details_by_shop !== undefined) {

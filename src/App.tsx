@@ -11,6 +11,7 @@ import { canUserSell, getShopAdminShopIds, hasAdminAccess, isShopAdmin } from '.
 // Common / Shared Independent Modules
 import { DebtManagement } from './components/debt/DebtManagement';
 import { NotificationCenter } from './components/notifications/NotificationCenter';
+import { PrizeWinnersPage } from './components/common/PrizeWinnersPage';
 
 // Seller Views
 import { SellerDashboard } from './components/seller/SellerDashboard';
@@ -118,6 +119,9 @@ const MainLayout: React.FC = () => {
       if (activeTab === 'assistant_ranking') {
         return <SellerAssistantRanking />;
       }
+      if (activeTab === 'prize_winners') {
+        return <PrizeWinnersPage />;
+      }
       if (activeTab === 'expenses' && (permissions.canViewExpenses || permissions.canRecordExpenses)) {
         return <AdminExpenses />;
       }
@@ -128,6 +132,9 @@ const MainLayout: React.FC = () => {
     }
 
     // Shared tabs accessible to admins / shop admins
+    if (activeTab === 'prize_winners') {
+      return <PrizeWinnersPage />;
+    }
     if (activeTab === 'invoices') {
       return <AdminInvoices />;
     }

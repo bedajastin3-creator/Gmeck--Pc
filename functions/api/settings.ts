@@ -22,6 +22,8 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
   hasAssistant: boolean;
   hasCustomerDetails: boolean;
   hasCustomerDetailsByShop: boolean;
+  hasAssistantTargets: boolean;
+  hasAssistantPrizeHistory: boolean;
 }> {
   let cols = new Set<string>();
   try {
@@ -34,6 +36,8 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
       hasAssistant: false,
       hasCustomerDetails: false,
       hasCustomerDetailsByShop: false,
+      hasAssistantTargets: false,
+      hasAssistantPrizeHistory: false,
     };
   }
 
@@ -49,6 +53,30 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
     [
       'customer_details_by_shop',
       "ALTER TABLE settings ADD COLUMN customer_details_by_shop TEXT NOT NULL DEFAULT '{}'",
+    ],
+    [
+      'assistant_faida_target',
+      'ALTER TABLE settings ADD COLUMN assistant_faida_target REAL NOT NULL DEFAULT 0',
+    ],
+    [
+      'assistant_faida_prize',
+      'ALTER TABLE settings ADD COLUMN assistant_faida_prize REAL NOT NULL DEFAULT 0',
+    ],
+    [
+      'assistant_unit_target',
+      'ALTER TABLE settings ADD COLUMN assistant_unit_target REAL NOT NULL DEFAULT 0',
+    ],
+    [
+      'assistant_unit_prize',
+      'ALTER TABLE settings ADD COLUMN assistant_unit_prize REAL NOT NULL DEFAULT 0',
+    ],
+    [
+      'assistant_prize_history',
+      "ALTER TABLE settings ADD COLUMN assistant_prize_history TEXT NOT NULL DEFAULT '[]'",
+    ],
+    [
+      'assistant_prize_updated_at',
+      'ALTER TABLE settings ADD COLUMN assistant_prize_updated_at TEXT',
     ],
   ];
 
@@ -80,7 +108,45 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
     hasAssistant: cols.has('enable_sales_assistant'),
     hasCustomerDetails: cols.has('enable_customer_details'),
     hasCustomerDetailsByShop: cols.has('customer_details_by_shop'),
+    hasAssistantTargets:
+      cols.has('assistant_faida_target') &&
+      cols.has('assistant_faida_prize') &&
+      cols.has('assistant_unit_target') &&
+      cols.has('assistant_unit_prize'),
+    hasAssistantPrizeHistory:
+      cols.has('assistant_prize_history') && cols.has('assistant_prize_updated_at'),
   };
+}
+
+function sanitizePrizeHistory(input: unknown) {
+  let raw = input;
+  if (typeof input === 'string') {
+    try {
+      raw = JSON.parse(input);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const byDate = new Map<string, any>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const d = String((item as any).effectiveDate || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+    byDate.set(d, {
+      effectiveDate: d,
+      faidaTarget: Math.max(0, Number((item as any).faidaTarget) || 0),
+      faidaPrize: Math.max(0, Number((item as any).faidaPrize) || 0),
+      unitTarget: Math.max(0, Number((item as any).unitTarget) || 0),
+      unitPrize: Math.max(0, Number((item as any).unitPrize) || 0),
+      ...(typeof (item as any).updatedAt === 'string' && (item as any).updatedAt
+        ? { updatedAt: (item as any).updatedAt }
+        : {}),
+    });
+  }
+  return Array.from(byDate.values())
+    .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate))
+    .slice(-365);
 }
 
 function sanitizeCustomerDetailsByShop(input: unknown): Record<string, boolean> {
@@ -158,8 +224,13 @@ export async function onRequestPut(context: any) {
       return jsonResponse({ success: false, error: 'Invalid settings payload' }, 400);
     }
 
-    const { hasAssistant, hasCustomerDetails, hasCustomerDetailsByShop } =
-      await ensureSettingsFeatureColumns(env.DB);
+    const {
+      hasAssistant,
+      hasCustomerDetails,
+      hasCustomerDetailsByShop,
+      hasAssistantTargets,
+      hasAssistantPrizeHistory,
+    } = await ensureSettingsFeatureColumns(env.DB);
     let existingRow = await env.DB.prepare("SELECT * FROM settings WHERE id = 'global'").first();
     const now = new Date().toISOString();
 
@@ -266,6 +337,47 @@ export async function onRequestPut(context: any) {
           : existingMap;
       setClauses.push('customer_details_by_shop = ?');
       params.push(JSON.stringify(mergedMap));
+    }
+    if (hasAssistantTargets) {
+      setClauses.push('assistant_faida_target = ?');
+      params.push(
+        settings.assistantFaidaTarget !== undefined
+          ? Math.max(0, Number(settings.assistantFaidaTarget) || 0)
+          : Math.max(0, Number(existingRow?.assistant_faida_target) || 0)
+      );
+      setClauses.push('assistant_faida_prize = ?');
+      params.push(
+        settings.assistantFaidaPrize !== undefined
+          ? Math.max(0, Number(settings.assistantFaidaPrize) || 0)
+          : Math.max(0, Number(existingRow?.assistant_faida_prize) || 0)
+      );
+      setClauses.push('assistant_unit_target = ?');
+      params.push(
+        settings.assistantUnitTarget !== undefined
+          ? Math.max(0, Number(settings.assistantUnitTarget) || 0)
+          : Math.max(0, Number(existingRow?.assistant_unit_target) || 0)
+      );
+      setClauses.push('assistant_unit_prize = ?');
+      params.push(
+        settings.assistantUnitPrize !== undefined
+          ? Math.max(0, Number(settings.assistantUnitPrize) || 0)
+          : Math.max(0, Number(existingRow?.assistant_unit_prize) || 0)
+      );
+    }
+    if (hasAssistantPrizeHistory) {
+      const existingHistory = sanitizePrizeHistory(existingRow?.assistant_prize_history);
+      const nextHistory =
+        settings.assistantPrizeHistory !== undefined
+          ? sanitizePrizeHistory(settings.assistantPrizeHistory)
+          : existingHistory;
+      setClauses.push('assistant_prize_history = ?');
+      params.push(JSON.stringify(nextHistory));
+      setClauses.push('assistant_prize_updated_at = ?');
+      params.push(
+        settings.assistantPrizeUpdatedAt !== undefined
+          ? settings.assistantPrizeUpdatedAt || null
+          : existingRow?.assistant_prize_updated_at || null
+      );
     }
 
     await env.DB.prepare(`UPDATE settings SET ${setClauses.join(', ')} WHERE id = 'global'`)

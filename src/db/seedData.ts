@@ -33,6 +33,11 @@ export const INITIAL_SETTINGS: BusinessSettings = {
   receiptFooterNote: 'Goods once sold can be exchanged within 7 days with valid receipt. No cash refunds.',
   receiptPaperWidth: '80mm',
   lowStockThresholdDefault: 5,
+  assistantFaidaTarget: 0,
+  assistantFaidaPrize: 0,
+  assistantUnitTarget: 0,
+  assistantUnitPrize: 0,
+  assistantPrizeHistory: [],
 };
 
 export const INITIAL_USERS: User[] = [

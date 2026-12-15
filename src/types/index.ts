@@ -421,6 +421,15 @@ export interface Expense {
   createdAt: string;
 }
 
+export interface AssistantPrizeHistoryEntry {
+  effectiveDate: string; // YYYY-MM-DD local date when prize configuration took effect
+  faidaTarget: number;
+  faidaPrize: number;
+  unitTarget: number;
+  unitPrize: number;
+  updatedAt?: string;
+}
+
 export interface BusinessSettings {
   businessName: string;
   tagline: string;
@@ -432,6 +441,13 @@ export interface BusinessSettings {
   taxRatePercent: number;
   enableTax: boolean;
   enableSalesAssistant?: boolean;
+  assistantFaidaTarget?: number;
+  assistantFaidaPrize?: number;
+  assistantUnitTarget?: number;
+  assistantUnitPrize?: number;
+  assistantPrizeHistory?: AssistantPrizeHistoryEntry[];
+  assistantPrizeUpdatedAt?: string;
+  updatedAt?: string;
   enableCustomerDetails?: boolean;
   customerDetailsByShop?: Record<string, boolean>;
   receiptHeaderNote: string;

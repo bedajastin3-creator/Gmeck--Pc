@@ -1,43 +1,29 @@
-import React, { useMemo, useState } from 'react';
-import { Award, Crown, Search, Trophy } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Award, Calendar, CheckCircle2, Crown, Gift, Search, Target, Trophy } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { getLocalYMD, isSaleInDateRange } from '../../utils/saleDate';
 import { hasAdminAccess } from '../../utils/permissions';
-import { CustomDateRangeCalendar } from '../common/CustomDateRangeCalendar';
+import { formatCurrency } from '../../utils/formatters';
+import { computeTargetProgress, getAssistantTargets } from '../../utils/assistantChallenge';
 
-type RankPeriod = 'today' | 'week' | 'month' | 'custom';
 type RankMode = 'mauzo' | 'order_king';
 
-function computeRankRange(period: RankPeriod, customFrom: string, customTo: string) {
-  const now = new Date();
-  now.setHours(0, 0, 0, 0);
-
-  if (period === 'today') {
-    const d = getLocalYMD(now);
-    return { from: d, to: d };
-  }
-  if (period === 'week') {
-    const past = new Date(now);
-    past.setDate(past.getDate() - 6);
-    return { from: getLocalYMD(past), to: getLocalYMD(now) };
-  }
-  if (period === 'month') {
-    const past = new Date(now.getFullYear(), now.getMonth(), 1);
-    return { from: getLocalYMD(past), to: getLocalYMD(now) };
-  }
-  return { from: customFrom || undefined, to: customTo || undefined };
-}
-
 export const SellerAssistantRanking: React.FC = () => {
-  const { currentUser, dbState, availableShops, currentShop } = useApp();
+  const { currentUser, dbState, availableShops, currentShop, refreshSettingsFromCloud, setActiveTab } = useApp();
 
-  const [rankPeriod, setRankPeriod] = useState<RankPeriod>('month');
-  const [rankStart, setRankStart] = useState('');
-  const [rankEnd, setRankEnd] = useState('');
-  const [rankCalendarTrigger, setRankCalendarTrigger] = useState(0);
   const [rankMode, setRankMode] = useState<RankMode>('mauzo');
   const [rankSearch, setRankSearch] = useState('');
   const [shopFilter, setShopFilter] = useState<string>('ALL');
+
+  useEffect(() => {
+    void refreshSettingsFromCloud();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const settings = dbState.settings;
+  const currencySymbol = settings?.currencySymbol || 'TSh';
+  const targets = useMemo(() => getAssistantTargets(settings), [settings]);
+  const hasAnyTarget = targets.faidaTarget > 0 || targets.unitTarget > 0;
 
   const accessibleShops = useMemo(() => {
     if (availableShops && availableShops.length > 0) return availableShops;
@@ -57,9 +43,10 @@ export const SellerAssistantRanking: React.FC = () => {
     return shopFilter;
   }, [accessibleShops, shopFilter]);
 
+  const todayYMD = getLocalYMD(new Date());
   const rankRange = useMemo(
-    () => computeRankRange(rankPeriod, rankStart, rankEnd),
-    [rankPeriod, rankStart, rankEnd]
+    () => ({ from: todayYMD, to: todayYMD }),
+    [todayYMD]
   );
 
   const selectedShopName = useMemo(() => {
@@ -91,7 +78,7 @@ export const SellerAssistantRanking: React.FC = () => {
         shops: Set<string>;
         orders: number;
         itemsSold: number;
-        // Internal-only sorting metrics (NEVER displayed in Seller UI)
+        // Internal-only sorting & target-progress metrics (NEVER displayed as raw currency in Seller UI)
         _sortSales: number;
         _sortProfit: number;
       }
@@ -130,19 +117,28 @@ export const SellerAssistantRanking: React.FC = () => {
       rec._sortProfit += Number(sale.grossProfit || 0);
     }
 
-    const normalized = Array.from(byAssistant.values()).map(r => ({
-      key: r.key,
-      assistantName: r.assistantName,
-      sellersLabel: Array.from(r.sellers).join(', ') || 'Seller',
-      shopsLabel: Array.from(r.shops).join(', '),
-      orders: r.orders,
-      itemsSold: Number(r.itemsSold.toFixed(2)),
-      _sortSales: Number(r._sortSales.toFixed(2)),
-      _sortProfit: Number(r._sortProfit.toFixed(2)),
-    }));
+    const normalized = Array.from(byAssistant.values()).map(r => {
+      const safeProfit = Number(r._sortProfit.toFixed(2));
+      const safeUnits = Number(r.itemsSold.toFixed(2));
+      const faidaProgress = computeTargetProgress(safeProfit, targets.faidaTarget);
+      const unitProgress = computeTargetProgress(safeUnits, targets.unitTarget);
 
-    // Mauzo Mengi: Same ranking rule as Admin (profit -> sales -> orders),
-    // but only orders & units are rendered for sellers.
+      return {
+        key: r.key,
+        assistantName: r.assistantName,
+        sellersLabel: Array.from(r.sellers).join(', ') || 'Seller',
+        shopsLabel: Array.from(r.shops).join(', '),
+        orders: r.orders,
+        itemsSold: safeUnits,
+        faidaProgress,
+        unitProgress,
+        _sortSales: Number(r._sortSales.toFixed(2)),
+        _sortProfit: safeProfit,
+      };
+    });
+
+    // BINGWA WA FAIDA: Same ranking rule as Admin (profit -> sales -> orders),
+    // exposing ONLY rank, orders, units, and target percentage (never raw profit/sales amounts).
     const mauzoRanked = [...normalized]
       .filter(a => a.orders > 0)
       .sort(
@@ -159,14 +155,17 @@ export const SellerAssistantRanking: React.FC = () => {
         shopsLabel: item.shopsLabel,
         orders: item.orders,
         itemsSold: item.itemsSold,
+        faidaProgress: item.faidaProgress,
+        unitProgress: item.unitProgress,
         rank: idx + 1,
       }));
 
-    // Order King: Ranked by number of orders (tie-broken by sales -> profit -> name)
+    // ALIYEUZA VITU VINGI: Ranked by Units Sold (tie-broken by orders -> sales -> profit -> name)
     const orderKingRanked = [...normalized]
-      .filter(a => a.orders > 0)
+      .filter(a => a.itemsSold > 0)
       .sort(
         (a, b) =>
+          b.itemsSold - a.itemsSold ||
           b.orders - a.orders ||
           b._sortSales - a._sortSales ||
           b._sortProfit - a._sortProfit ||
@@ -179,16 +178,31 @@ export const SellerAssistantRanking: React.FC = () => {
         shopsLabel: item.shopsLabel,
         orders: item.orders,
         itemsSold: item.itemsSold,
+        faidaProgress: item.faidaProgress,
+        unitProgress: item.unitProgress,
         rank: idx + 1,
       }));
+
+    const faidaWinnersCount = mauzoRanked.filter(a => a.faidaProgress.won).length;
+    const unitWinnersCount = orderKingRanked.filter(a => a.unitProgress.won).length;
 
     return {
       mauzoRanked,
       orderKingRanked,
       topMauzo: mauzoRanked[0] || null,
       topOrderKing: orderKingRanked[0] || null,
+      faidaWinnersCount,
+      unitWinnersCount,
     };
-  }, [dbState.sales, accessibleShops, effectiveShopFilter, rankRange.from, rankRange.to]);
+  }, [
+    dbState.sales,
+    accessibleShops,
+    effectiveShopFilter,
+    rankRange.from,
+    rankRange.to,
+    targets.faidaTarget,
+    targets.unitTarget,
+  ]);
 
   const activeList =
     rankMode === 'mauzo'
@@ -205,7 +219,7 @@ export const SellerAssistantRanking: React.FC = () => {
       )
     : activeList;
 
-  const topOrders = assistantLeaderboard.topOrderKing?.orders || 0;
+  const topUnits = assistantLeaderboard.topOrderKing?.itemsSold || 0;
 
   if (!currentUser || hasAdminAccess(currentUser)) return null;
 
@@ -213,7 +227,7 @@ export const SellerAssistantRanking: React.FC = () => {
     <div id="seller-assistant-ranking-view" className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 bg-slate-950 pb-8">
       {/* Page Header */}
       <div className="space-y-3 pb-3 border-b border-slate-800">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
               <Crown className="w-5 h-5 text-amber-400" />
@@ -223,22 +237,33 @@ export const SellerAssistantRanking: React.FC = () => {
                 Assistant Rankings
               </h2>
               <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                {selectedShopName} ·{' '}
-                {rankRange.from && rankRange.to
-                  ? `${rankRange.from} → ${rankRange.to}`
-                  : rankRange.from || rankRange.to || 'All Dates'}
+                {selectedShopName} · Today ({todayYMD})
               </p>
             </div>
           </div>
 
-          <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-bold font-mono shrink-0">
-            {activeList.length} Ranked
-          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('prize_winners')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold transition"
+            >
+              <Trophy className="w-3.5 h-3.5" />
+              <span>Prize Winners</span>
+            </button>
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 text-[11px] font-semibold font-mono">
+              <Calendar className="w-3 h-3 text-amber-400" />
+              <span>Today Only</span>
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-bold font-mono">
+              {activeList.length} Ranked
+            </span>
+          </div>
         </div>
 
-        <div className={`grid grid-cols-1 ${accessibleShops.length > 1 ? 'md:grid-cols-2' : ''} gap-2.5`}>
-          {/* Shop Selector (only if assigned to multiple shops) */}
-          {accessibleShops.length > 1 && (
+        {/* Shop Selector (only if assigned to multiple shops) */}
+        {accessibleShops.length > 1 && (
+          <div>
             <select
               value={effectiveShopFilter}
               onChange={e => setShopFilter(e.target.value)}
@@ -251,50 +276,108 @@ export const SellerAssistantRanking: React.FC = () => {
                 </option>
               ))}
             </select>
-          )}
-
-          {/* Period Filter: Day | Week | Month | Custom */}
-          <div className="grid grid-cols-4 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800 text-xs font-semibold">
-            {(
-              [
-                { id: 'today', label: 'Day' },
-                { id: 'week', label: 'Week' },
-                { id: 'month', label: 'Month' },
-                { id: 'custom', label: 'Custom' },
-              ] as const
-            ).map(p => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => {
-                  setRankPeriod(p.id);
-                  if (p.id === 'custom') {
-                    setRankCalendarTrigger(c => c + 1);
-                  }
-                }}
-                className={`py-2 rounded-lg transition ${
-                  rankPeriod === p.id
-                    ? 'bg-amber-500 text-slate-950 font-bold shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
           </div>
-        </div>
-
-        {rankPeriod === 'custom' && (
-          <CustomDateRangeCalendar
-            startDate={rankStart}
-            endDate={rankEnd}
-            onChangeStartDate={setRankStart}
-            onChangeEndDate={setRankEnd}
-            openTrigger={rankCalendarTrigger}
-            accent="amber"
-          />
         )}
       </div>
+
+      {/* Active Prize Challenges Banner */}
+      {hasAnyTarget && (
+        <div className="rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-amber-950/20 border border-amber-500/30 p-3.5 sm:p-4 space-y-3 shadow-lg">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                <Gift className="w-4 h-4 text-amber-400" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-extrabold text-white tracking-tight truncate">
+                  Target &amp; Prize Challenges
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  Any assistant who reaches the target wins the reward
+                </div>
+              </div>
+            </div>
+            <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold uppercase tracking-wider shrink-0">
+              Win Rewards
+            </span>
+          </div>
+
+          <div
+            className={`grid grid-cols-1 ${
+              targets.faidaTarget > 0 && targets.unitTarget > 0 ? 'sm:grid-cols-2' : ''
+            } gap-2.5`}
+          >
+            {targets.faidaTarget > 0 && (
+              <div
+                onClick={() => setRankMode('mauzo')}
+                className={`cursor-pointer rounded-xl p-3 border transition ${
+                  rankMode === 'mauzo'
+                    ? 'bg-amber-500/10 border-amber-400/50'
+                    : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                    <Trophy className="w-3 h-3 text-amber-400" />
+                    BINGWA WA FAIDA
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono font-bold text-slate-200">
+                    {assistantLeaderboard.faidaWinnersCount}{' '}
+                    {assistantLeaderboard.faidaWinnersCount === 1 ? 'Winner' : 'Winners'}
+                  </span>
+                </div>
+                <div className="text-xs sm:text-sm font-extrabold text-white">
+                  Hit {formatCurrency(targets.faidaTarget, currencySymbol)} Faida
+                  {targets.faidaPrize > 0 && (
+                    <span className="text-emerald-400">
+                      {' '}
+                      → Wins {formatCurrency(targets.faidaPrize, currencySymbol)}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  Reach 100% on BINGWA WA FAIDA progress bar to win
+                </div>
+              </div>
+            )}
+
+            {targets.unitTarget > 0 && (
+              <div
+                onClick={() => setRankMode('order_king')}
+                className={`cursor-pointer rounded-xl p-3 border transition ${
+                  rankMode === 'order_king'
+                    ? 'bg-emerald-500/10 border-emerald-400/50'
+                    : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                    <Target className="w-3 h-3 text-emerald-400" />
+                    ALIYEUZA VITU VINGI
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono font-bold text-slate-200">
+                    {assistantLeaderboard.unitWinnersCount}{' '}
+                    {assistantLeaderboard.unitWinnersCount === 1 ? 'Winner' : 'Winners'}
+                  </span>
+                </div>
+                <div className="text-xs sm:text-sm font-extrabold text-white">
+                  Hit {targets.unitTarget.toLocaleString()}{' '}
+                  {targets.unitTarget === 1 ? 'Unit' : 'Units'}
+                  {targets.unitPrize > 0 && (
+                    <span className="text-emerald-400">
+                      {' '}
+                      → Wins {formatCurrency(targets.unitPrize, currencySymbol)}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  Reach 100% on ALIYEUZA VITU VINGI progress bar to win
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Dual Category Leaders Summary (Orders & Units only — NO Sales or Profit) */}
       <div className="grid grid-cols-2 gap-2.5">
@@ -309,7 +392,7 @@ export const SellerAssistantRanking: React.FC = () => {
         >
           <div className="flex items-center justify-between gap-1 mb-1">
             <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
-              Mauzo Mengi #1
+              BINGWA WA FAIDA #1
             </span>
             <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           </div>
@@ -324,7 +407,20 @@ export const SellerAssistantRanking: React.FC = () => {
               </div>
               <div className="text-[10px] text-slate-400 truncate">
                 {assistantLeaderboard.topMauzo.itemsSold.toLocaleString()} units
+                {targets.faidaTarget > 0
+                  ? ` · ${assistantLeaderboard.topMauzo.faidaProgress.pct}% target`
+                  : ''}
               </div>
+              {assistantLeaderboard.topMauzo.faidaProgress.won && (
+                <div className="inline-flex items-center gap-1 mt-1.5 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9px] font-bold uppercase">
+                  <Gift className="w-2.5 h-2.5" />
+                  <span>
+                    {targets.faidaPrize > 0
+                      ? `Won ${formatCurrency(targets.faidaPrize, currencySymbol)}`
+                      : 'Target Hit'}
+                  </span>
+                </div>
+              )}
             </>
           ) : (
             <div className="text-[11px] text-slate-500 mt-1">No orders yet</div>
@@ -342,7 +438,7 @@ export const SellerAssistantRanking: React.FC = () => {
         >
           <div className="flex items-center justify-between gap-1 mb-1">
             <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-              Order King #1
+              ALIYEUZA VITU VINGI #1
             </span>
             <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           </div>
@@ -352,20 +448,34 @@ export const SellerAssistantRanking: React.FC = () => {
                 1. {assistantLeaderboard.topOrderKing.assistantName}
               </div>
               <div className="text-[11px] font-mono font-bold text-emerald-400 mt-0.5 truncate">
-                {assistantLeaderboard.topOrderKing.orders.toLocaleString()}{' '}
-                {assistantLeaderboard.topOrderKing.orders === 1 ? 'order' : 'orders'}
+                {assistantLeaderboard.topOrderKing.itemsSold.toLocaleString()}{' '}
+                {assistantLeaderboard.topOrderKing.itemsSold === 1 ? 'unit' : 'units'}
               </div>
               <div className="text-[10px] text-slate-400 truncate">
-                {assistantLeaderboard.topOrderKing.itemsSold.toLocaleString()} units
+                {assistantLeaderboard.topOrderKing.orders.toLocaleString()}{' '}
+                {assistantLeaderboard.topOrderKing.orders === 1 ? 'order' : 'orders'}
+                {targets.unitTarget > 0
+                  ? ` · ${assistantLeaderboard.topOrderKing.unitProgress.pct}% target`
+                  : ''}
               </div>
+              {assistantLeaderboard.topOrderKing.unitProgress.won && (
+                <div className="inline-flex items-center gap-1 mt-1.5 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9px] font-bold uppercase">
+                  <Gift className="w-2.5 h-2.5" />
+                  <span>
+                    {targets.unitPrize > 0
+                      ? `Won ${formatCurrency(targets.unitPrize, currencySymbol)}`
+                      : 'Target Hit'}
+                  </span>
+                </div>
+              )}
             </>
           ) : (
-            <div className="text-[11px] text-slate-500 mt-1">No orders yet</div>
+            <div className="text-[11px] text-slate-500 mt-1">No units sold yet</div>
           )}
         </button>
       </div>
 
-      {/* Ranking Mode Tabs: Mauzo Mengi | Order King */}
+      {/* Ranking Mode Tabs: BINGWA WA FAIDA | ALIYEUZA VITU VINGI */}
       <div className="grid grid-cols-2 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
         <button
           type="button"
@@ -377,7 +487,7 @@ export const SellerAssistantRanking: React.FC = () => {
           }`}
         >
           <Trophy className="w-3.5 h-3.5" />
-          <span>Mauzo Mengi</span>
+          <span>BINGWA WA FAIDA</span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
               rankMode === 'mauzo' ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'
@@ -397,7 +507,7 @@ export const SellerAssistantRanking: React.FC = () => {
           }`}
         >
           <Crown className="w-3.5 h-3.5" />
-          <span>Order King</span>
+          <span>ALIYEUZA VITU VINGI</span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
               rankMode === 'order_king'
@@ -427,10 +537,10 @@ export const SellerAssistantRanking: React.FC = () => {
         <div className="bg-slate-900 border border-slate-800 rounded-2xl py-12 px-4 text-center space-y-2">
           <Award className="w-9 h-9 text-slate-600 mx-auto" />
           <div className="text-sm font-semibold text-slate-300">
-            No assistant orders recorded in this period
+            No assistant orders recorded today ({todayYMD})
           </div>
           <p className="text-xs text-slate-500 max-w-xs mx-auto">
-            Try switching to Week, Month, or Custom dates to view assistant rankings.
+            Live daily rankings update as soon as assistant sales are recorded today. Visit Prize Winners to view past winners.
           </p>
         </div>
       ) : (
@@ -439,16 +549,60 @@ export const SellerAssistantRanking: React.FC = () => {
             const isFirst = item.rank === 1;
             const isSecond = item.rank === 2;
             const isThird = item.rank === 3;
-            const orderPctOfLeader =
-              topOrders > 0
-                ? Math.max(4, Math.min(100, Math.round((item.orders / topOrders) * 100)))
+
+            const activeProgress =
+              rankMode === 'mauzo' ? item.faidaProgress : item.unitProgress;
+            const activePrize =
+              rankMode === 'mauzo' ? targets.faidaPrize : targets.unitPrize;
+
+            const unitPctOfLeader =
+              topUnits > 0
+                ? Math.max(4, Math.min(100, Math.round((item.itemsSold / topUnits) * 100)))
                 : 100;
+
+            const showProgressBar =
+              activeProgress.hasTarget || rankMode === 'order_king';
+            const barWidth = activeProgress.hasTarget
+              ? activeProgress.barWidth
+              : isFirst
+                ? 100
+                : unitPctOfLeader;
+            const barPctLabel = activeProgress.hasTarget
+              ? activeProgress.pct
+              : isFirst
+                ? 100
+                : unitPctOfLeader;
+
+            const progressSummaryText = (() => {
+              if (!activeProgress.hasTarget) {
+                return rankMode === 'order_king' && !isFirst
+                  ? `${unitPctOfLeader}% of #1`
+                  : '100% Leader';
+              }
+              if (activeProgress.won) {
+                return activePrize > 0
+                  ? `Target achieved! Won ${formatCurrency(activePrize, currencySymbol)}`
+                  : 'Target achieved! 100%';
+              }
+              if (rankMode === 'mauzo') {
+                return activePrize > 0
+                  ? `Progress to win ${formatCurrency(activePrize, currencySymbol)} (${formatCurrency(targets.faidaTarget, currencySymbol)} goal)`
+                  : `Progress toward ${formatCurrency(targets.faidaTarget, currencySymbol)} Faida goal`;
+              }
+              return activePrize > 0
+                ? `${item.itemsSold.toLocaleString()} / ${targets.unitTarget.toLocaleString()} units · ${activeProgress.remaining.toLocaleString()} left to win ${formatCurrency(activePrize, currencySymbol)}`
+                : `${item.itemsSold.toLocaleString()} / ${targets.unitTarget.toLocaleString()} units · ${activeProgress.remaining.toLocaleString()} left`;
+            })();
 
             if (isFirst) {
               return (
                 <div
                   key={item.key}
-                  className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-amber-500/20 via-amber-950/20 to-slate-900 border border-amber-400/60 p-4 shadow-xl shadow-amber-950/30 space-y-3"
+                  className={`relative overflow-hidden rounded-2xl bg-gradient-to-br ${
+                    activeProgress.won
+                      ? 'from-emerald-500/20 via-amber-950/20 to-slate-900 border-emerald-400/60'
+                      : 'from-amber-500/20 via-amber-950/20 to-slate-900 border-amber-400/60'
+                  } border p-4 shadow-xl shadow-amber-950/30 space-y-3`}
                 >
                   {/* Subtle Crown watermark */}
                   <Crown className="w-24 h-24 text-amber-400/10 absolute -right-4 -top-4 rotate-12 pointer-events-none" />
@@ -464,12 +618,24 @@ export const SellerAssistantRanking: React.FC = () => {
                       </div>
 
                       <div className="min-w-0">
-                        <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-200 text-[10px] font-bold uppercase tracking-wider mb-1">
-                          <span>
-                            {rankMode === 'mauzo'
-                              ? 'Top Mauzo Mengi Leader'
-                              : 'Order King Leader'}
-                          </span>
+                        <div className="flex items-center gap-1.5 flex-wrap mb-1">
+                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-200 text-[10px] font-bold uppercase tracking-wider">
+                            <span>
+                              {rankMode === 'mauzo'
+                                ? 'Top BINGWA WA FAIDA Leader'
+                                : 'ALIYEUZA VITU VINGI Leader'}
+                            </span>
+                          </div>
+                          {activeProgress.won && (
+                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/50 text-emerald-200 text-[10px] font-extrabold uppercase tracking-wider">
+                              <CheckCircle2 className="w-3 h-3 text-emerald-300" />
+                              <span>
+                                {activePrize > 0
+                                  ? `Prize Won · ${formatCurrency(activePrize, currencySymbol)}`
+                                  : 'Target Won'}
+                              </span>
+                            </div>
+                          )}
                         </div>
                         <div className="text-base sm:text-lg font-extrabold text-white leading-tight truncate">
                           1. {item.assistantName}
@@ -483,10 +649,12 @@ export const SellerAssistantRanking: React.FC = () => {
 
                     <div className="text-right shrink-0">
                       <div className="text-[10px] uppercase tracking-wider text-amber-200/80 font-semibold">
-                        Orders
+                        {rankMode === 'mauzo' ? 'Orders' : 'Units Sold'}
                       </div>
                       <div className="text-base sm:text-lg font-black font-mono tabular-nums text-amber-300">
-                        {item.orders.toLocaleString()} {item.orders === 1 ? 'order' : 'orders'}
+                        {rankMode === 'mauzo'
+                          ? `${item.orders.toLocaleString()} ${item.orders === 1 ? 'order' : 'orders'}`
+                          : `${item.itemsSold.toLocaleString()} ${item.itemsSold === 1 ? 'unit' : 'units'}`}
                       </div>
                     </div>
                   </div>
@@ -507,15 +675,39 @@ export const SellerAssistantRanking: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Order King Leader Bar (Order count only — never profit/sales ratio) */}
-                  {rankMode === 'order_king' && (
-                    <div className="relative flex items-center gap-2">
-                      <div className="flex-1 h-2 rounded-full bg-slate-950/80 overflow-hidden">
-                        <div className="h-full w-full rounded-full bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500" />
+                  {/* Progress Toward Winning Target */}
+                  {showProgressBar && (
+                    <div className="relative space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className={
+                            activeProgress.won
+                              ? 'text-emerald-300 font-semibold'
+                              : 'text-amber-100/80'
+                          }
+                        >
+                          {progressSummaryText}
+                        </span>
+                        <span
+                          className={`font-mono font-extrabold shrink-0 ${
+                            activeProgress.won ? 'text-emerald-300' : 'text-amber-300'
+                          }`}
+                        >
+                          {barPctLabel}%
+                        </span>
                       </div>
-                      <span className="text-[10px] font-mono font-bold text-amber-300 shrink-0">
-                        100%
-                      </span>
+                      <div className="h-2 rounded-full bg-slate-950/80 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            activeProgress.won
+                              ? 'bg-gradient-to-r from-emerald-400 via-teal-300 to-amber-400'
+                              : rankMode === 'mauzo'
+                                ? 'bg-gradient-to-r from-blue-500 via-cyan-400 to-amber-400'
+                                : 'bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400'
+                          }`}
+                          style={{ width: `${barWidth}%` }}
+                        />
+                      </div>
                     </div>
                   )}
                 </div>
@@ -529,16 +721,18 @@ export const SellerAssistantRanking: React.FC = () => {
                 ? 'bg-gradient-to-br from-amber-600 to-orange-800 text-amber-50 ring-1 ring-amber-500/50'
                 : 'bg-slate-800 text-slate-300 border border-slate-700';
 
-            const cardBorder = isSecond
-              ? 'border-slate-500/40'
-              : isThird
-                ? 'border-amber-700/40'
-                : 'border-slate-800';
+            const cardBorder = activeProgress.won
+              ? 'border-emerald-500/50 bg-gradient-to-br from-emerald-950/20 via-slate-900 to-slate-900'
+              : isSecond
+                ? 'border-slate-500/40 bg-slate-900'
+                : isThird
+                  ? 'border-amber-700/40 bg-slate-900'
+                  : 'border-slate-800 bg-slate-900';
 
             return (
               <div
                 key={item.key}
-                className={`rounded-2xl bg-slate-900 border ${cardBorder} p-3.5 space-y-2.5 shadow-sm`}
+                className={`rounded-2xl border ${cardBorder} p-3.5 space-y-2.5 shadow-sm`}
               >
                 <div className="flex items-center justify-between gap-2.5">
                   <div className="flex items-center gap-3 min-w-0">
@@ -548,8 +742,20 @@ export const SellerAssistantRanking: React.FC = () => {
                       #{item.rank}
                     </div>
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-white truncate">
-                        {item.rank}. {item.assistantName}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="text-sm font-bold text-white truncate">
+                          {item.rank}. {item.assistantName}
+                        </div>
+                        {activeProgress.won && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9px] font-extrabold uppercase">
+                            <Gift className="w-2.5 h-2.5" />
+                            <span>
+                              {activePrize > 0
+                                ? `Won ${formatCurrency(activePrize, currencySymbol)}`
+                                : 'Target Won'}
+                            </span>
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-400 truncate">
                         Seller: {item.sellersLabel}
@@ -564,32 +770,49 @@ export const SellerAssistantRanking: React.FC = () => {
                         rankMode === 'mauzo' ? 'text-blue-400' : 'text-emerald-400'
                       }`}
                     >
-                      {item.orders.toLocaleString()} {item.orders === 1 ? 'order' : 'orders'}
+                      {rankMode === 'mauzo'
+                        ? `${item.orders.toLocaleString()} ${item.orders === 1 ? 'order' : 'orders'}`
+                        : `${item.itemsSold.toLocaleString()} ${item.itemsSold === 1 ? 'unit' : 'units'}`}
                     </div>
                     <div className="text-[10px] text-slate-400 font-mono">
-                      {item.itemsSold.toLocaleString()} units
+                      {rankMode === 'mauzo'
+                        ? `${item.itemsSold.toLocaleString()} units`
+                        : `${item.orders.toLocaleString()} ${item.orders === 1 ? 'order' : 'orders'}`}
                     </div>
                   </div>
                 </div>
 
                 {/* Orders & Units Details */}
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                  <span>
-                    {item.orders.toLocaleString()} {item.orders === 1 ? 'order' : 'orders'} ·{' '}
-                    {item.itemsSold.toLocaleString()} units sold
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span className="truncate">
+                    {activeProgress.hasTarget
+                      ? progressSummaryText
+                      : `${item.orders.toLocaleString()} ${item.orders === 1 ? 'order' : 'orders'} · ${item.itemsSold.toLocaleString()} units sold`}
                   </span>
-                  {rankMode === 'order_king' && (
-                    <span className="font-mono text-[10px] text-slate-500 shrink-0 ml-2">
-                      {orderPctOfLeader}% of #1
+                  {showProgressBar && (
+                    <span
+                      className={`font-mono text-[10px] font-bold shrink-0 ${
+                        activeProgress.won ? 'text-emerald-300' : 'text-slate-300'
+                      }`}
+                    >
+                      {activeProgress.hasTarget
+                        ? `${barPctLabel}% to win`
+                        : `${barPctLabel}% of #1`}
                     </span>
                   )}
                 </div>
 
-                {rankMode === 'order_king' && (
+                {showProgressBar && (
                   <div className="h-1.5 rounded-full bg-slate-950 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400"
-                      style={{ width: `${orderPctOfLeader}%` }}
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        activeProgress.won
+                          ? 'bg-gradient-to-r from-emerald-400 to-amber-400'
+                          : rankMode === 'mauzo'
+                            ? 'bg-gradient-to-r from-blue-500 to-cyan-400'
+                            : 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                      }`}
+                      style={{ width: `${barWidth}%` }}
                     />
                   </div>
                 )}

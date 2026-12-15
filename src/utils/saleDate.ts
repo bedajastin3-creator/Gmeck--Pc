@@ -27,6 +27,21 @@ export function getLocalYMD(value: Date | string = new Date()): string {
 }
 
 /**
+ * Returns the effective YYYY-MM-DD accounting date for a sale
+ * (`saleDate` when valid YYYY-MM-DD, otherwise local date from `createdAt`).
+ */
+export function getSaleEffectiveDateYMD(
+  sale?: Pick<Sale, 'saleDate' | 'createdAt'> | { saleDate?: string; createdAt?: string } | null
+): string {
+  if (!sale) return '';
+  const sd = typeof sale.saleDate === 'string' ? sale.saleDate.trim() : '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(sd)) {
+    return sd;
+  }
+  return sale.createdAt ? getLocalYMD(sale.createdAt) : '';
+}
+
+/**
  * Returns true if the sale's accounting date (`saleDate`, or `createdAt` fallback)
  * falls inclusively within [fromYMD, toYMD].
  */
@@ -38,13 +53,7 @@ export function isSaleInDateRange(
   if (!sale) return false;
   if (!fromYMD && !toYMD) return true;
 
-  const sd = typeof sale.saleDate === 'string' ? sale.saleDate.trim() : '';
-  const ymd = /^\d{4}-\d{2}-\d{2}$/.test(sd)
-    ? sd
-    : sale.createdAt
-      ? getLocalYMD(sale.createdAt)
-      : '';
-
+  const ymd = getSaleEffectiveDateYMD(sale);
   if (!ymd) return false;
   if (fromYMD && ymd < fromYMD) return false;
   if (toYMD && ymd > toYMD) return false;

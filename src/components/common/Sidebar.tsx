@@ -29,6 +29,7 @@ import {
   SlidersHorizontal,
   UserCheck,
   Crown,
+  Trophy,
 } from 'lucide-react';
 import { InventoryFilter, useApp } from '../../context/AppContext';
 import { PurchaseIcon } from './PurchaseIcon';
@@ -178,6 +179,7 @@ export const Sidebar: React.FC = () => {
       ? [{ id: 'new_sale', label: 'New Sale (POS)', icon: ShoppingCart, iconColor: 'text-emerald-400' }]
       : []),
     { id: 'assistant_ranking', label: 'Assistant Rankings', icon: Crown, iconColor: 'text-amber-400' },
+    { id: 'prize_winners', label: 'Prize Winners', icon: Trophy, iconColor: 'text-emerald-400' },
     ...(hasPermission('canRecordExpenses')
       ? [
           {
@@ -452,6 +454,7 @@ export const Sidebar: React.FC = () => {
       iconColor: 'text-emerald-400',
     },
     { id: 'reports', label: 'Reports & Analytics', icon: BarChart3, iconColor: 'text-fuchsia-400' },
+    { id: 'prize_winners', label: 'Prize Winners', icon: Trophy, iconColor: 'text-amber-400' },
     {
       id: 'sellers',
       label: 'User Management',

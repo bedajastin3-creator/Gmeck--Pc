@@ -16,15 +16,18 @@ import {
   UserCheck,
   Eye,
   EyeOff,
+  Trophy,
+  Gift,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { AuthService } from '../../services/authService';
 import { StorageService } from '../../db/storage';
 import { CloudflareApi } from '../../services/cloudflareApi';
 import { SyncService } from '../../services/syncService';
-import { formatDateTime } from '../../utils/formatters';
+import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import { isCustomerDetailsEnabledForShop } from '../../utils/permissions';
 import { useBrowserHideDashboard } from '../../utils/dashboardVisibility';
+import { getAssistantTargets } from '../../utils/assistantChallenge';
 
 export const AdminSettings: React.FC = () => {
   const {
@@ -60,6 +63,21 @@ export const AdminSettings: React.FC = () => {
   const [isDashboardHidden, setIsDashboardHidden] = useBrowserHideDashboard();
   const showDashboardData = !isDashboardHidden;
 
+  const savedTargets = getAssistantTargets(dbState.settings);
+  const [faidaTargetInput, setFaidaTargetInput] = useState(
+    savedTargets.faidaTarget > 0 ? String(savedTargets.faidaTarget) : ''
+  );
+  const [faidaPrizeInput, setFaidaPrizeInput] = useState(
+    savedTargets.faidaPrize > 0 ? String(savedTargets.faidaPrize) : ''
+  );
+  const [unitTargetInput, setUnitTargetInput] = useState(
+    savedTargets.unitTarget > 0 ? String(savedTargets.unitTarget) : ''
+  );
+  const [unitPrizeInput, setUnitPrizeInput] = useState(
+    savedTargets.unitPrize > 0 ? String(savedTargets.unitPrize) : ''
+  );
+  const [isSavingTargets, setIsSavingTargets] = useState(false);
+
   useEffect(() => {
     setBusinessName(dbState.settings.businessName);
     setTagline(dbState.settings.tagline);
@@ -72,6 +90,11 @@ export const AdminSettings: React.FC = () => {
     setTaxRatePercent(dbState.settings.taxRatePercent.toString());
     setReceiptHeaderNote(dbState.settings.receiptHeaderNote);
     setReceiptFooterNote(dbState.settings.receiptFooterNote);
+    const nextTargets = getAssistantTargets(dbState.settings);
+    setFaidaTargetInput(nextTargets.faidaTarget > 0 ? String(nextTargets.faidaTarget) : '');
+    setFaidaPrizeInput(nextTargets.faidaPrize > 0 ? String(nextTargets.faidaPrize) : '');
+    setUnitTargetInput(nextTargets.unitTarget > 0 ? String(nextTargets.unitTarget) : '');
+    setUnitPrizeInput(nextTargets.unitPrize > 0 ? String(nextTargets.unitPrize) : '');
   }, [dbState.settings]);
 
   // Admin username state
@@ -287,6 +310,68 @@ export const AdminSettings: React.FC = () => {
       description: nextValue
         ? 'Sellers can now enter Jina la Muuzaji at checkout, and Assistant Performance is active in Reports.'
         : 'Sales Assistant feature is turned off across POS and Reports.',
+    });
+  };
+
+  const handleSaveAssistantTargets = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSavingTargets) return;
+    setIsSavingTargets(true);
+    const nextFaidaTarget = Math.max(0, Number(faidaTargetInput) || 0);
+    const nextFaidaPrize = Math.max(0, Number(faidaPrizeInput) || 0);
+    const nextUnitTarget = Math.max(0, Number(unitTargetInput) || 0);
+    const nextUnitPrize = Math.max(0, Number(unitPrizeInput) || 0);
+
+    const res = await updateSettings({
+      assistantFaidaTarget: nextFaidaTarget,
+      assistantFaidaPrize: nextFaidaPrize,
+      assistantUnitTarget: nextUnitTarget,
+      assistantUnitPrize: nextUnitPrize,
+    });
+    setIsSavingTargets(false);
+
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Save Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+
+    addToast({
+      type: 'success',
+      title: 'Assistant Prize Targets Updated',
+      description: 'Targets and prize rewards are now live for both Admin and Seller rankings.',
+    });
+  };
+
+  const handleClearAssistantTargets = async () => {
+    if (isSavingTargets) return;
+    setIsSavingTargets(true);
+    const res = await updateSettings({
+      assistantFaidaTarget: 0,
+      assistantFaidaPrize: 0,
+      assistantUnitTarget: 0,
+      assistantUnitPrize: 0,
+    });
+    setIsSavingTargets(false);
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Reset Failed',
+        description: res.error || CloudflareApi.OFFLINE_ERROR_MESSAGE,
+      });
+      return;
+    }
+    setFaidaTargetInput('');
+    setFaidaPrizeInput('');
+    setUnitTargetInput('');
+    setUnitPrizeInput('');
+    addToast({
+      type: 'info',
+      title: 'Prize Targets Cleared',
+      description: 'Assistant prize targets have been reset.',
     });
   };
 
@@ -549,7 +634,7 @@ export const AdminSettings: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Turn <span className="text-slate-200 font-medium">OFF</span> to hide Gross Sales and Gross Profit figures on the Home dashboard in this browser. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show them again.
+                  Turn <span className="text-slate-200 font-medium">OFF</span> to hide <span className="text-slate-200 font-medium">Gross Profit</span> figures on the Home dashboard in this browser while keeping <span className="text-slate-200 font-medium">Gross Sales</span> visible. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show it again.
                 </p>
               </div>
             </div>
@@ -625,6 +710,150 @@ export const AdminSettings: React.FC = () => {
               />
             </button>
           </div>
+        </div>
+
+        {/* Assistant Prize Targets & Rewards */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3.5 border-b border-slate-800 mb-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border bg-amber-500/15 border-amber-500/30 text-amber-400">
+                <Trophy className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-xs sm:text-sm font-bold text-white uppercase tracking-wider">
+                  Assistant Prize Targets &amp; Rewards
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                  Set Faida and Unit targets so assistants track their progress and win prizes when they hit the goal.
+                </p>
+              </div>
+            </div>
+            {(savedTargets.faidaTarget > 0 || savedTargets.unitTarget > 0) && (
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold uppercase tracking-wider self-start sm:self-center">
+                Active Challenge
+              </span>
+            )}
+          </div>
+
+          <form onSubmit={handleSaveAssistantTargets} className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* BINGWA WA FAIDA Challenge */}
+              <div className="rounded-xl bg-slate-950/80 border border-amber-500/25 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                    <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                    BINGWA WA FAIDA Target
+                  </span>
+                  <span className="text-[10px] text-slate-400">Profit Goal</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Target Faida ({currencySymbol})
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={faidaTargetInput}
+                      onChange={e => setFaidaTargetInput(e.target.value)}
+                      placeholder="e.g. 200000"
+                      className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Prize ({currencySymbol})
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={faidaPrizeInput}
+                      onChange={e => setFaidaPrizeInput(e.target.value)}
+                      placeholder="e.g. 10000"
+                      className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 text-[11px] text-amber-200/80 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+                  <Gift className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    {(Number(faidaTargetInput) || 0) > 0
+                      ? `Hit ${formatCurrency(Number(faidaTargetInput) || 0, currencySymbol)} Faida → Win ${formatCurrency(Number(faidaPrizeInput) || 0, currencySymbol)}`
+                      : 'Enter a Faida target to activate this prize challenge'}
+                  </span>
+                </div>
+              </div>
+
+              {/* ALIYEUZA VITU VINGI Challenge */}
+              <div className="rounded-xl bg-slate-950/80 border border-emerald-500/25 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                    <Gift className="w-3.5 h-3.5 text-emerald-400" />
+                    ALIYEUZA VITU VINGI Target
+                  </span>
+                  <span className="text-[10px] text-slate-400">Units Goal</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">Target Units</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={unitTargetInput}
+                      onChange={e => setUnitTargetInput(e.target.value)}
+                      placeholder="e.g. 50"
+                      className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1">
+                      Prize ({currencySymbol})
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={unitPrizeInput}
+                      onChange={e => setUnitPrizeInput(e.target.value)}
+                      placeholder="e.g. 10000"
+                      className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 text-[11px] text-emerald-200/80 bg-emerald-500/10 border border-emerald-500/20 rounded-lg px-2.5 py-1.5">
+                  <Gift className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>
+                    {(Number(unitTargetInput) || 0) > 0
+                      ? `Hit ${(Number(unitTargetInput) || 0).toLocaleString()} Units → Win ${formatCurrency(Number(unitPrizeInput) || 0, currencySymbol)}`
+                      : 'Enter a Units target to activate this prize challenge'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              {(savedTargets.faidaTarget > 0 || savedTargets.unitTarget > 0) && (
+                <button
+                  type="button"
+                  disabled={isSavingTargets}
+                  onClick={handleClearAssistantTargets}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition disabled:opacity-50"
+                >
+                  Clear Targets
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={isSavingTargets}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold shadow transition disabled:opacity-50"
+              >
+                {isSavingTargets ? 'Saving...' : 'Save Prize Targets'}
+              </button>
+            </div>
+          </form>
         </div>
 
         {/* Taarifa za Mteja (Customer Details & Product Photos) Toggle — Admin Only */}

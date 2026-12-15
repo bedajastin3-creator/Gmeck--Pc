@@ -8,6 +8,12 @@ import { getColorOption } from '../utils/colors';
 import { canUserSell, hasAdminAccess } from '../utils/permissions';
 import { CachedHomeSnapshot, HomeCacheService } from '../services/homeCacheService';
 import { PersistentCacheService } from '../services/persistentCacheService';
+import {
+  getAssistantTargets,
+  sanitizeAssistantPrizeHistory,
+  upsertAssistantPrizeHistory,
+} from '../utils/assistantChallenge';
+import { getLocalYMD } from '../utils/saleDate';
 
 export type StoresSubTab = 'stores' | 'inventory' | 'transfer' | 'list' | 'transfer_view';
 export type ShopsSubTab = 'list' | 'add';
@@ -193,7 +199,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         currentUser.permissions?.canViewExpenses || currentUser.permissions?.canRecordExpenses
       );
       setActiveTabState(prev => {
-        if (prev === 'settings' || prev === 'assistant_ranking') return prev;
+        if (prev === 'settings' || prev === 'assistant_ranking' || prev === 'prize_winners') return prev;
         if (prev === 'expenses' && canExpense) return prev;
         if (prev === 'new_sale' && canSell) return prev;
         if (canSell) return 'new_sale';
@@ -217,6 +223,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (tab === 'assistant_ranking') {
         setActiveTabState('assistant_ranking');
+        return;
+      }
+      if (tab === 'prize_winners') {
+        setActiveTabState('prize_winners');
         return;
       }
       const canExpense = Boolean(
@@ -888,6 +898,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (cloudSettings.enable_sales_assistant !== undefined) {
         mergedSettings.enableSalesAssistant = Boolean(cloudSettings.enable_sales_assistant);
       }
+      if (cloudSettings.assistant_faida_target !== undefined) {
+        mergedSettings.assistantFaidaTarget = Math.max(0, Number(cloudSettings.assistant_faida_target) || 0);
+      }
+      if (cloudSettings.assistant_faida_prize !== undefined) {
+        mergedSettings.assistantFaidaPrize = Math.max(0, Number(cloudSettings.assistant_faida_prize) || 0);
+      }
+      if (cloudSettings.assistant_unit_target !== undefined) {
+        mergedSettings.assistantUnitTarget = Math.max(0, Number(cloudSettings.assistant_unit_target) || 0);
+      }
+      if (cloudSettings.assistant_unit_prize !== undefined) {
+        mergedSettings.assistantUnitPrize = Math.max(0, Number(cloudSettings.assistant_unit_prize) || 0);
+      }
+      if (cloudSettings.assistant_prize_history !== undefined) {
+        mergedSettings.assistantPrizeHistory = sanitizeAssistantPrizeHistory(
+          cloudSettings.assistant_prize_history
+        );
+      }
+      if (cloudSettings.assistant_prize_updated_at !== undefined && cloudSettings.assistant_prize_updated_at !== null) {
+        mergedSettings.assistantPrizeUpdatedAt = String(cloudSettings.assistant_prize_updated_at);
+      }
+      if (cloudSettings.updated_at !== undefined && cloudSettings.updated_at !== null) {
+        mergedSettings.updatedAt = String(cloudSettings.updated_at);
+      }
       if (cloudSettings.enable_customer_details !== undefined) {
         mergedSettings.enableCustomerDetails = Boolean(cloudSettings.enable_customer_details);
       }
@@ -943,11 +976,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? restSettings.customerDetailsByShop
           : currentSettings.customerDetailsByShop;
 
-    const updatedSettings = {
+    const updatedSettings: any = {
       ...currentSettings,
       ...restSettings,
       ...(mergedShopMap !== undefined ? { customerDetailsByShop: mergedShopMap } : {}),
     };
+
+    const isUpdatingTargetsOrPrizes =
+      restSettings.assistantFaidaTarget !== undefined ||
+      restSettings.assistantFaidaPrize !== undefined ||
+      restSettings.assistantUnitTarget !== undefined ||
+      restSettings.assistantUnitPrize !== undefined;
+
+    if (isUpdatingTargetsOrPrizes) {
+      const nowIso = new Date().toISOString();
+      const todayYMD = getLocalYMD(nowIso);
+      const nextTargets = getAssistantTargets(updatedSettings);
+      updatedSettings.assistantPrizeUpdatedAt = nowIso;
+      updatedSettings.assistantPrizeHistory = upsertAssistantPrizeHistory(
+        restSettings.assistantPrizeHistory ?? currentSettings.assistantPrizeHistory,
+        nextTargets,
+        todayYMD,
+        nowIso
+      );
+    }
 
     const payloadToSync = {
       ...updatedSettings,
