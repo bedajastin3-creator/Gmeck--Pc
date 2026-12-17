@@ -245,6 +245,9 @@ export interface Sale {
   // compatibility; when missing, consumers fall back to createdAt.slice(0,10).
   saleDate?: string;
 
+  // True when sale is auto-generated upon settling a stock-loan debt whose stock was already deducted at lend time
+  skipStockDeduction?: boolean;
+
   items: SaleItem[];
 }
 
@@ -646,11 +649,26 @@ export interface DebtPayment {
   createdAt: string;
 }
 
+export interface DebtStockItem {
+  id: string;
+  productId: string;
+  productName: string;
+  sku?: string;
+  unit?: string;
+  shopId: string;
+  quantity: number;
+  unitPrice: number;
+  purchasePrice: number;
+  total: number;
+  referencePrice?: number;
+  referenceType?: 'PROPOSED' | 'SELLING';
+}
+
 export interface DebtRecord {
   id: string;
   type: DebtType; // 'WE_DEMAND' (Tunadai - People who owe us) | 'THEY_DEMAND' (Wanatudai - People we owe)
   debtorName: string; // Required (Customer/Person or Supplier/Entity)
-  productDescription?: string; // Manually typed plain text ONLY (e.g., "Daftari", "Simenti") - NO link to Products
+  productDescription?: string; // Plain text description or auto-summary of lent items
   amount: number; // Required, Original Total Debt in TSh
   paidAmount?: number; // Total amount paid so far
   remainingAmount?: number; // amount - (paidAmount || 0)
@@ -665,7 +683,15 @@ export interface DebtRecord {
   paymentNotes?: string;
   createdByUserId: string;
   createdByName: string;
-  shopId?: string; // Optional context tag
+  shopId?: string; // Optional context tag (required for stock loans)
+  shopName?: string;
+  isStockLoan?: boolean; // True when goods were lent directly from shop stock
+  items?: DebtStockItem[]; // Structured stock items lent on credit
+  assistantName?: string; // Sales assistant credited when loan converts to sale
+  stockDeducted?: boolean; // True once stock has been deducted from shop inventory
+  convertedSaleId?: string; // Sale ID auto-created on the day the debt finishes paying
+  convertedReceiptNumber?: string; // Receipt number of the auto-created sale
+  convertedSaleDate?: string; // YYYY-MM-DD of the day the debt was settled
   purchaseId?: string; // Derived or linked Purchase ID for supplier credit purchases
   purchaseNumber?: string; // Derived or linked PO #
   createdAt: string;

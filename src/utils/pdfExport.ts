@@ -1,4 +1,4 @@
-import type { BusinessSettings, Category, InventoryMovement, Product, Purchase, Sale, Shop } from '../types';
+import type { BusinessSettings, Category, DebtRecord, InventoryMovement, Product, Purchase, Sale, Shop } from '../types';
 import type {
   ShopProfitLossRow,
   ShopProfitLossSummary,
@@ -2719,4 +2719,466 @@ export async function printProductsCatalogPdf(
     };
   }
 }
+
+export interface DebtLedgerPdfMeta {
+  title: string;
+  scopeSlug: string;
+  filterNotes?: string;
+}
+
+function buildDebtLedgerDoc(
+  debts: DebtRecord[],
+  settings: BusinessSettings,
+  meta: DebtLedgerPdfMeta
+) {
+  const doc = createPdfBuilder();
+  const cur = settings.currencySymbol || 'TSh';
+
+  doc.drawBanner(
+    settings,
+    meta.title || 'DEBT LEDGER REPORT',
+    `${debts.length} Record${debts.length === 1 ? '' : 's'}`,
+    `Generated: ${new Date().toLocaleString()}`
+  );
+
+  const totalAmount = debts.reduce((s, d) => s + Number(d.amount || 0), 0);
+  const totalPaid = debts.reduce(
+    (s, d) => s + Number(d.paidAmount ?? (d.status === 'PAID' ? d.amount : 0)),
+    0
+  );
+  const totalRemaining = debts.reduce((s, d) => {
+    const paid = Number(d.paidAmount ?? (d.status === 'PAID' ? d.amount : 0));
+    const rem =
+      d.remainingAmount !== undefined
+        ? Number(d.remainingAmount)
+        : d.status === 'PAID'
+        ? 0
+        : Math.max(0, Number(d.amount || 0) - paid);
+    return s + rem;
+  }, 0);
+  const paidCount = debts.filter(d => d.status === 'PAID').length;
+  const activeCount = debts.length - paidCount;
+
+  const y0 = doc.getY();
+  doc.drawRect(doc.marginLeft, y0 - 44, doc.contentWidth, 48, [0.95, 0.97, 0.99]);
+  doc.drawText(
+    `Records: ${debts.length}  |  Active: ${activeCount}  |  Paid: ${paidCount}`,
+    doc.marginLeft + 10,
+    y0 - 12,
+    8.5,
+    true,
+    [0.12, 0.25, 0.5]
+  );
+  doc.drawText(
+    truncate(meta.filterNotes || 'Scope: All Filtered Records', 64),
+    doc.marginLeft + 10,
+    y0 - 27,
+    7.8,
+    false,
+    [0.4, 0.45, 0.55]
+  );
+
+  doc.drawRightText(
+    `Total: ${formatCurrency(totalAmount, cur)}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 10,
+    8,
+    true,
+    [0.1, 0.14, 0.2]
+  );
+  doc.drawRightText(
+    `Paid: ${formatCurrency(totalPaid, cur)}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 22,
+    8,
+    true,
+    [0.02, 0.52, 0.35]
+  );
+  doc.drawRightText(
+    `Balance: ${formatCurrency(totalRemaining, cur)}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 34,
+    8.2,
+    true,
+    [0.75, 0.38, 0.04]
+  );
+  doc.advanceY(58);
+
+  const drawHeader = () => {
+    doc.drawRect(doc.marginLeft, doc.getY() - 15, doc.contentWidth, 18, [0.12, 0.16, 0.24]);
+    const yH = doc.getY() - 9;
+    doc.drawText('DEBTOR / DESCRIPTION', doc.marginLeft + 6, yH, 7.3, true, [1, 1, 1]);
+    doc.drawText('TYPE', doc.marginLeft + 198, yH, 7.3, true, [1, 1, 1]);
+    doc.drawRightText('TOTAL', doc.marginLeft + 318, yH, 7.3, true, [1, 1, 1]);
+    doc.drawRightText('PAID', doc.marginLeft + 388, yH, 7.3, true, [1, 1, 1]);
+    doc.drawRightText('REMAINING', doc.marginLeft + 458, yH, 7.3, true, [1, 1, 1]);
+    doc.drawRightText('STATUS', doc.pageWidth - doc.marginRight - 6, yH, 7.3, true, [1, 1, 1]);
+    doc.advanceY(22);
+  };
+
+  drawHeader();
+
+  debts.forEach(d => {
+    doc.ensureSpace(32, drawHeader);
+    const y = doc.getY();
+    const paid = Number(d.paidAmount ?? (d.status === 'PAID' ? d.amount : 0));
+    const rem =
+      d.remainingAmount !== undefined
+        ? Number(d.remainingAmount)
+        : d.status === 'PAID'
+        ? 0
+        : Math.max(0, Number(d.amount || 0) - paid);
+    const typeLabel =
+      d.type === 'WE_DEMAND'
+        ? d.isStockLoan
+          ? 'Tunadai (Stock)'
+          : 'Tunadai'
+        : 'Wanatudai';
+    const subParts = [
+      d.contact || null,
+      d.shopName || null,
+      d.productDescription || null,
+      d.dueDate ? `Due: ${d.dueDate.slice(0, 10)}` : null,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    doc.drawText(truncate(d.debtorName || '-', 30), doc.marginLeft + 6, y, 8, true);
+    doc.drawText(
+      truncate(subParts || '-', 42),
+      doc.marginLeft + 6,
+      y - 10,
+      6.8,
+      false,
+      [0.45, 0.5, 0.6]
+    );
+    doc.drawText(
+      typeLabel,
+      doc.marginLeft + 198,
+      y,
+      7.4,
+      true,
+      d.type === 'WE_DEMAND' ? [0.02, 0.52, 0.35] : [0.75, 0.38, 0.04]
+    );
+    doc.drawRightText(formatCurrency(d.amount || 0, cur), doc.marginLeft + 318, y, 7.6);
+    doc.drawRightText(
+      formatCurrency(paid, cur),
+      doc.marginLeft + 388,
+      y,
+      7.6,
+      false,
+      [0.02, 0.52, 0.35]
+    );
+    doc.drawRightText(
+      formatCurrency(rem, cur),
+      doc.marginLeft + 458,
+      y,
+      7.8,
+      true,
+      rem > 0 ? [0.75, 0.15, 0.22] : [0.02, 0.52, 0.35]
+    );
+    doc.drawRightText(
+      d.status || 'PENDING',
+      doc.pageWidth - doc.marginRight - 6,
+      y,
+      7,
+      true,
+      d.status === 'PAID'
+        ? [0.02, 0.52, 0.35]
+        : d.status === 'OVERDUE'
+        ? [0.75, 0.15, 0.22]
+        : [0.3, 0.38, 0.48]
+    );
+
+    doc.advanceY(19);
+    doc.drawLine(
+      doc.marginLeft,
+      doc.getY() + 3,
+      doc.pageWidth - doc.marginRight,
+      doc.getY() + 3,
+      0.4,
+      [0.9, 0.92, 0.95]
+    );
+    doc.advanceY(5);
+  });
+
+  const slug = (meta.scopeSlug || 'debts')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const fileName = `${slug || 'debts'}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  return { doc, fileName };
+}
+
+export async function downloadDebtLedgerPdf(
+  debts: DebtRecord[],
+  settings: BusinessSettings,
+  meta: DebtLedgerPdfMeta
+): Promise<boolean> {
+  try {
+    const { doc, fileName } = buildDebtLedgerDoc(debts, settings, meta);
+    return doc.download(fileName);
+  } catch (err) {
+    console.error('[pdfExport] downloadDebtLedgerPdf failed:', err);
+    return false;
+  }
+}
+
+export async function printDebtLedgerPdf(
+  debts: DebtRecord[],
+  settings: BusinessSettings,
+  meta: DebtLedgerPdfMeta
+): Promise<PdfPrintResult> {
+  try {
+    const { doc, fileName } = buildDebtLedgerDoc(debts, settings, meta);
+    return await doc.print(fileName);
+  } catch (err: any) {
+    console.error('[pdfExport] printDebtLedgerPdf failed:', err);
+    return {
+      ok: false,
+      error: err?.message || 'Failed to prepare debt list for printing.',
+    };
+  }
+}
+
+function buildDebtDetailDoc(debt: DebtRecord, settings: BusinessSettings) {
+  const doc = createPdfBuilder();
+  const cur = settings.currencySymbol || 'TSh';
+  const paid = Number(debt.paidAmount ?? (debt.status === 'PAID' ? debt.amount : 0));
+  const rem =
+    debt.remainingAmount !== undefined
+      ? Number(debt.remainingAmount)
+      : debt.status === 'PAID'
+      ? 0
+      : Math.max(0, Number(debt.amount || 0) - paid);
+  const typeLabel =
+    debt.type === 'WE_DEMAND'
+      ? debt.isStockLoan
+        ? 'TUNADAI (STOCK LOAN)'
+        : 'TUNADAI (WE DEMAND)'
+      : 'WANAOTUDAI (THEY DEMAND)';
+
+  doc.drawBanner(
+    settings,
+    'DEBT STATEMENT & HISTORY',
+    typeLabel,
+    `Printed: ${new Date().toLocaleString()}`
+  );
+
+  // Party & Metadata Box
+  const y0 = doc.getY();
+  doc.drawRect(doc.marginLeft, y0 - 54, doc.contentWidth, 58, [0.95, 0.97, 0.99]);
+  doc.drawText(`Party: ${truncate(debt.debtorName || '-', 42)}`, doc.marginLeft + 10, y0 - 12, 9.5, true);
+  doc.drawText(
+    `Contact: ${debt.contact || '—'}${debt.shopName ? `  |  Shop: ${debt.shopName}` : ''}${
+      debt.assistantName ? `  |  Assistant: ${debt.assistantName}` : ''
+    }`,
+    doc.marginLeft + 10,
+    y0 - 26,
+    8,
+    false,
+    [0.35, 0.42, 0.52]
+  );
+  doc.drawText(
+    `Created: ${(debt.createdAt || '').slice(0, 10)}${
+      debt.dueDate ? `  |  Due: ${debt.dueDate.slice(0, 10)}` : ''
+    }${debt.convertedReceiptNumber ? `  |  Sale: #${debt.convertedReceiptNumber} (${debt.convertedSaleDate || debt.paidAt || ''})` : ''}`,
+    doc.marginLeft + 10,
+    y0 - 40,
+    7.8,
+    false,
+    [0.35, 0.42, 0.52]
+  );
+
+  doc.drawRightText(
+    `Total: ${formatCurrency(debt.amount || 0, cur)}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 12,
+    8.5,
+    true
+  );
+  doc.drawRightText(
+    `Paid: ${formatCurrency(paid, cur)}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 26,
+    8.5,
+    true,
+    [0.02, 0.52, 0.35]
+  );
+  doc.drawRightText(
+    `Balance: ${formatCurrency(rem, cur)}`,
+    doc.pageWidth - doc.marginRight - 10,
+    y0 - 40,
+    8.5,
+    true,
+    rem > 0 ? [0.75, 0.15, 0.22] : [0.02, 0.52, 0.35]
+  );
+  doc.advanceY(68);
+
+  if (debt.productDescription || debt.notes) {
+    doc.drawText(
+      `Description: ${truncate(debt.productDescription || '—', 84)}`,
+      doc.marginLeft,
+      doc.getY(),
+      8.3,
+      true
+    );
+    doc.advanceY(14);
+    if (debt.notes) {
+      doc.drawText(
+        `Notes: ${truncate(debt.notes, 88)}`,
+        doc.marginLeft,
+        doc.getY(),
+        8,
+        false,
+        [0.4, 0.45, 0.55]
+      );
+      doc.advanceY(14);
+    }
+    doc.advanceY(4);
+  }
+
+  // Lent Items Table (if stock loan)
+  if (debt.isStockLoan && Array.isArray(debt.items) && debt.items.length > 0) {
+    const drawItemsHeader = () => {
+      doc.drawText(`LENT STOCK ITEMS (${debt.items!.length})`, doc.marginLeft, doc.getY(), 8.8, true, [0.12, 0.25, 0.5]);
+      doc.advanceY(14);
+      doc.drawRect(doc.marginLeft, doc.getY() - 15, doc.contentWidth, 18, [0.12, 0.16, 0.24]);
+      const yH = doc.getY() - 9;
+      doc.drawText('PRODUCT', doc.marginLeft + 6, yH, 7.5, true, [1, 1, 1]);
+      doc.drawRightText('QTY', doc.marginLeft + 320, yH, 7.5, true, [1, 1, 1]);
+      doc.drawRightText('UNIT PRICE', doc.marginLeft + 420, yH, 7.5, true, [1, 1, 1]);
+      doc.drawRightText('TOTAL', doc.pageWidth - doc.marginRight - 6, yH, 7.5, true, [1, 1, 1]);
+      doc.advanceY(22);
+    };
+
+    doc.ensureSpace(46);
+    drawItemsHeader();
+
+    debt.items.forEach(item => {
+      doc.ensureSpace(22, drawItemsHeader);
+      const y = doc.getY();
+      doc.drawText(truncate(item.productName || '-', 48), doc.marginLeft + 6, y, 8, true);
+      doc.drawRightText(
+        `${item.quantity} ${item.unit || 'pcs'}`,
+        doc.marginLeft + 320,
+        y,
+        7.8
+      );
+      doc.drawRightText(formatCurrency(item.unitPrice || 0, cur), doc.marginLeft + 420, y, 7.8);
+      doc.drawRightText(
+        formatCurrency(item.total || 0, cur),
+        doc.pageWidth - doc.marginRight - 6,
+        y,
+        8,
+        true,
+        [0.02, 0.52, 0.35]
+      );
+      doc.advanceY(14);
+      doc.drawLine(
+        doc.marginLeft,
+        doc.getY() + 2,
+        doc.pageWidth - doc.marginRight,
+        doc.getY() + 2,
+        0.4,
+        [0.9, 0.92, 0.95]
+      );
+      doc.advanceY(6);
+    });
+    doc.advanceY(10);
+  }
+
+  // Payment History Table
+  const payments = debt.payments || [];
+  const drawPaymentsHeader = () => {
+    doc.drawText(`PAYMENT HISTORY (${payments.length})`, doc.marginLeft, doc.getY(), 8.8, true, [0.12, 0.25, 0.5]);
+    doc.advanceY(14);
+    doc.drawRect(doc.marginLeft, doc.getY() - 15, doc.contentWidth, 18, [0.12, 0.16, 0.24]);
+    const yH = doc.getY() - 9;
+    doc.drawText('DATE', doc.marginLeft + 6, yH, 7.5, true, [1, 1, 1]);
+    doc.drawText('METHOD', doc.marginLeft + 100, yH, 7.5, true, [1, 1, 1]);
+    doc.drawText('RECEIVED BY / NOTES', doc.marginLeft + 195, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('PAID', doc.marginLeft + 435, yH, 7.5, true, [1, 1, 1]);
+    doc.drawRightText('BALANCE AFTER', doc.pageWidth - doc.marginRight - 6, yH, 7.5, true, [1, 1, 1]);
+    doc.advanceY(22);
+  };
+
+  doc.ensureSpace(46);
+  drawPaymentsHeader();
+
+  if (payments.length === 0) {
+    doc.drawText('No payments recorded yet.', doc.marginLeft + 6, doc.getY(), 8, false, [0.45, 0.5, 0.6]);
+    doc.advanceY(16);
+  } else {
+    payments.forEach(p => {
+      doc.ensureSpace(22, drawPaymentsHeader);
+      const y = doc.getY();
+      doc.drawText(String(p.paymentDate || '').slice(0, 10), doc.marginLeft + 6, y, 7.8);
+      doc.drawText(truncate(p.paymentMethod || 'CASH', 14), doc.marginLeft + 100, y, 7.8);
+      const info = [p.paidByName || 'Cashier', p.notes].filter(Boolean).join(' - ');
+      doc.drawText(truncate(info, 34), doc.marginLeft + 195, y, 7.5, false, [0.4, 0.45, 0.55]);
+      doc.drawRightText(
+        formatCurrency(p.amount || 0, cur),
+        doc.marginLeft + 435,
+        y,
+        7.8,
+        true,
+        [0.02, 0.52, 0.35]
+      );
+      doc.drawRightText(
+        p.remainingAfter !== undefined ? formatCurrency(p.remainingAfter, cur) : '-',
+        doc.pageWidth - doc.marginRight - 6,
+        y,
+        7.8
+      );
+      doc.advanceY(14);
+      doc.drawLine(
+        doc.marginLeft,
+        doc.getY() + 2,
+        doc.pageWidth - doc.marginRight,
+        doc.getY() + 2,
+        0.4,
+        [0.9, 0.92, 0.95]
+      );
+      doc.advanceY(6);
+    });
+  }
+
+  const cleanDebtor = (debt.debtorName || 'debt')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const fileName = `debt_${cleanDebtor || 'record'}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  return { doc, fileName };
+}
+
+export async function downloadDebtDetailPdf(
+  debt: DebtRecord,
+  settings: BusinessSettings
+): Promise<boolean> {
+  try {
+    const { doc, fileName } = buildDebtDetailDoc(debt, settings);
+    return doc.download(fileName);
+  } catch (err) {
+    console.error('[pdfExport] downloadDebtDetailPdf failed:', err);
+    return false;
+  }
+}
+
+export async function printDebtDetailPdf(
+  debt: DebtRecord,
+  settings: BusinessSettings
+): Promise<PdfPrintResult> {
+  try {
+    const { doc, fileName } = buildDebtDetailDoc(debt, settings);
+    return await doc.print(fileName);
+  } catch (err: any) {
+    console.error('[pdfExport] printDebtDetailPdf failed:', err);
+    return {
+      ok: false,
+      error: err?.message || 'Failed to prepare debt statement for printing.',
+    };
+  }
+}
+
 

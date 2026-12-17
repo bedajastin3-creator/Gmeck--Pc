@@ -1125,6 +1125,28 @@ export class SyncService {
           typeof cloudDebt.id === 'string' && cloudDebt.id.startsWith('debt-pur-')
             ? cloudDebt.id.slice('debt-pur-'.length)
             : existingLocal?.purchaseId;
+
+        let parsedItems = existingLocal?.items;
+        const rawItemsJson = cloudDebt.items_json ?? cloudDebt.items;
+        if (rawItemsJson) {
+          if (typeof rawItemsJson === 'string') {
+            try {
+              const parsed = JSON.parse(rawItemsJson);
+              if (Array.isArray(parsed)) parsedItems = parsed;
+            } catch {
+              // Keep fallback items if malformed
+            }
+          } else if (Array.isArray(rawItemsJson)) {
+            parsedItems = rawItemsJson;
+          }
+        }
+
+        const isStockLoan = Boolean(
+          cloudDebt.is_stock_loan !== undefined
+            ? Number(cloudDebt.is_stock_loan) === 1
+            : cloudDebt.isStockLoan ?? existingLocal?.isStockLoan
+        );
+
         const debtData = {
           id: cloudDebt.id,
           type: cloudDebt.type,
@@ -1138,13 +1160,31 @@ export class SyncService {
           contact: cloudDebt.contact,
           notes: cloudDebt.notes,
           status: cloudDebt.status,
-          paidAt: cloudDebt.paid_at,
-          paidByUserId: cloudDebt.paid_by_user_id,
-          paidByName: cloudDebt.paid_by_name,
-          paymentNotes: cloudDebt.payment_notes,
+          paidAt: cloudDebt.paid_at ?? existingLocal?.paidAt,
+          paidByUserId: cloudDebt.paid_by_user_id ?? existingLocal?.paidByUserId,
+          paidByName: cloudDebt.paid_by_name ?? existingLocal?.paidByName,
+          paymentNotes: cloudDebt.payment_notes ?? existingLocal?.paymentNotes,
           createdByUserId: cloudDebt.created_by_user_id,
           createdByName: cloudDebt.created_by_name,
-          shopId: cloudDebt.shop_id,
+          shopId: cloudDebt.shop_id ?? existingLocal?.shopId,
+          shopName: cloudDebt.shop_name ?? cloudDebt.shopName ?? existingLocal?.shopName,
+          isStockLoan,
+          items: parsedItems,
+          assistantName: cloudDebt.assistant_name ?? cloudDebt.assistantName ?? existingLocal?.assistantName,
+          stockDeducted:
+            cloudDebt.stock_deducted !== undefined
+              ? Number(cloudDebt.stock_deducted) === 1
+              : cloudDebt.stockDeducted ?? existingLocal?.stockDeducted,
+          convertedSaleId:
+            cloudDebt.converted_sale_id ?? cloudDebt.convertedSaleId ?? existingLocal?.convertedSaleId,
+          convertedReceiptNumber:
+            cloudDebt.converted_receipt_number ??
+            cloudDebt.convertedReceiptNumber ??
+            existingLocal?.convertedReceiptNumber,
+          convertedSaleDate:
+            cloudDebt.converted_sale_date ??
+            cloudDebt.convertedSaleDate ??
+            existingLocal?.convertedSaleDate,
           purchaseId: derivedPurchaseId,
           createdAt: cloudDebt.created_at,
           updatedAt: cloudDebt.updated_at,

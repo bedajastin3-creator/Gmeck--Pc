@@ -1565,6 +1565,10 @@ export const AdminProducts: React.FC = () => {
                   <option value="roll">Roll</option>
                   <option value="liter">Liter</option>
                   <option value="set">Set</option>
+                  {unit &&
+                    !['pcs', 'meter', 'pack', 'box', 'kg', 'pair', 'roll', 'liter', 'set'].includes(
+                      unit
+                    ) && <option value={unit}>{unit}</option>}
                 </select>
               </div>
             </div>

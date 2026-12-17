@@ -13,7 +13,15 @@ export interface ExcelExportResult {
 
 // These 4 headers match ExcelImportService.detectHeaders() exactly
 const IMPORT_HEADERS = ['Product Name', 'Buying Price', 'Selling Price', 'Quantity'];
-const PRODUCT_EXPORT_HEADERS = ['Product Name', 'SKU', 'Category', 'Buying Price', 'Selling Price', 'Quantity'];
+const PRODUCT_EXPORT_HEADERS = [
+  'Product Name',
+  'SKU',
+  'Category',
+  'Unit',
+  'Buying Price',
+  'Selling Price',
+  'Quantity',
+];
 
 function todayStamp(): string {
   const d = new Date();
@@ -39,6 +47,7 @@ function productToRow(p: Product, categoryById: Map<string, string>): (string | 
     p.name || '',
     p.sku || '',
     (p.categoryId && categoryById.get(p.categoryId)) || '',
+    p.unit || 'pcs',
     p.purchasePrice ?? 0,
     p.sellingPrice ?? 0,
     p.currentStock ?? 0,

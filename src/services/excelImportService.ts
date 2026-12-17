@@ -40,6 +40,8 @@ export interface StockModificationRow {
   currentQuantity: number;
   delta: number;
   unit: string;
+  newUnit: string;
+  unitChanged: boolean;
   stockChanged: boolean;
   currentCategoryId: string;
   currentCategoryName: string;
@@ -54,9 +56,72 @@ export interface StockModificationParseResult {
   rows: StockModificationRow[];
   unchangedCount: number;
   categoryUpdatesCount: number;
+  unitUpdatesCount: number;
   newCategoriesToCreate: string[];
   errors: { rowNumber: number; message: string }[];
   sheetName?: string;
+}
+
+const CANONICAL_UNIT_ALIASES: Record<string, string> = {
+  pc: 'pcs',
+  pcs: 'pcs',
+  piece: 'pcs',
+  pieces: 'pcs',
+  'pieces(pcs)': 'pcs',
+  ea: 'pcs',
+  each: 'pcs',
+  unit: 'pcs',
+  units: 'pcs',
+  m: 'meter',
+  meter: 'meter',
+  meters: 'meter',
+  metre: 'meter',
+  metres: 'meter',
+  'meter(m)': 'meter',
+  pack: 'pack',
+  packs: 'pack',
+  pkt: 'pack',
+  pkts: 'pack',
+  packet: 'pack',
+  packets: 'pack',
+  box: 'box',
+  boxes: 'box',
+  bx: 'box',
+  kg: 'kg',
+  kgs: 'kg',
+  kilo: 'kg',
+  kilos: 'kg',
+  kilogram: 'kg',
+  kilograms: 'kg',
+  'kilogram(kg)': 'kg',
+  pair: 'pair',
+  pairs: 'pair',
+  pr: 'pair',
+  roll: 'roll',
+  rolls: 'roll',
+  l: 'liter',
+  lt: 'liter',
+  ltr: 'liter',
+  liter: 'liter',
+  liters: 'liter',
+  litre: 'liter',
+  litres: 'liter',
+  set: 'set',
+  sets: 'set',
+};
+
+function normalizeUnitOfMeasure(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const compactKey = trimmed.toLowerCase().replace(/\s+/g, '');
+  if (CANONICAL_UNIT_ALIASES[compactKey]) {
+    return CANONICAL_UNIT_ALIASES[compactKey];
+  }
+  const spaceKey = trimmed.toLowerCase();
+  if (CANONICAL_UNIT_ALIASES[spaceKey]) {
+    return CANONICAL_UNIT_ALIASES[spaceKey];
+  }
+  return trimmed;
 }
 
 export class ExcelImportService {
@@ -559,6 +624,7 @@ export class ExcelImportService {
     const rows: StockModificationRow[] = [];
     let unchangedCount = 0;
     let categoryUpdatesCount = 0;
+    let unitUpdatesCount = 0;
     const newCategoryNamesMap = new Map<string, string>();
 
     try {
@@ -568,6 +634,7 @@ export class ExcelImportService {
           rows: [],
           unchangedCount: 0,
           categoryUpdatesCount: 0,
+          unitUpdatesCount: 0,
           newCategoriesToCreate: [],
           errors: [{ rowNumber: 0, message: 'Please select a shop first.' }],
         };
@@ -590,6 +657,7 @@ export class ExcelImportService {
           rows: [],
           unchangedCount: 0,
           categoryUpdatesCount: 0,
+          unitUpdatesCount: 0,
           newCategoriesToCreate: [],
           errors: [{ rowNumber: 0, message: 'Excel file has no sheets.' }],
         };
@@ -612,6 +680,7 @@ export class ExcelImportService {
           rows: [],
           unchangedCount: 0,
           categoryUpdatesCount: 0,
+          unitUpdatesCount: 0,
           newCategoriesToCreate: [],
           errors: [{ rowNumber: 0, message: 'Sheet is empty.' }],
           sheetName: firstSheetName,
@@ -624,6 +693,7 @@ export class ExcelImportService {
       let nameHeader: string | undefined;
       let qtyHeader: string | undefined;
       let categoryHeader: string | undefined;
+      let unitHeader: string | undefined;
 
       headers.forEach(h => {
         const n = normalize(h);
@@ -649,21 +719,33 @@ export class ExcelImportService {
           n === 'group'
         ) {
           categoryHeader = h;
+        } else if (
+          n === 'unit' ||
+          n === 'uom' ||
+          n === 'unitofmeasure' ||
+          n === 'measureunit' ||
+          n === 'measuringunit' ||
+          n === 'productunit' ||
+          n === 'newunit' ||
+          n === 'units'
+        ) {
+          unitHeader = h;
         }
       });
 
-      if ((!skuHeader && !nameHeader) || (!qtyHeader && !categoryHeader)) {
+      if ((!skuHeader && !nameHeader) || (!qtyHeader && !categoryHeader && !unitHeader)) {
         return {
           success: false,
           rows: [],
           unchangedCount: 0,
           categoryUpdatesCount: 0,
+          unitUpdatesCount: 0,
           newCategoriesToCreate: [],
           errors: [
             {
               rowNumber: 1,
               message:
-                'Missing required columns. Need "SKU" or "Product Name", plus "Quantity" and/or "Category".',
+                'Missing required columns. Need "SKU" or "Product Name", plus at least one of "Quantity", "Category", or "Unit".',
             },
           ],
           sheetName: firstSheetName,
@@ -734,8 +816,9 @@ export class ExcelImportService {
         const rawQtyStr =
           rawQtyCell === null || rawQtyCell === undefined ? '' : String(rawQtyCell).trim();
         const rawCatVal = categoryHeader ? String(rawRow[categoryHeader] ?? '').trim() : '';
+        const rawUnitVal = unitHeader ? String(rawRow[unitHeader] ?? '').trim() : '';
 
-        if (!skuVal && !nameVal && rawQtyStr === '' && !rawCatVal) return;
+        if (!skuVal && !nameVal && rawQtyStr === '' && !rawCatVal && !rawUnitVal) return;
 
         if (skuVal.toUpperCase() === 'TOTAL' || nameVal.toUpperCase() === 'TOTAL') return;
 
@@ -786,7 +869,7 @@ export class ExcelImportService {
           newQuantity = Number(parsedQty.toFixed(4));
           delta = Number((newQuantity - currentQuantity).toFixed(4));
           stockChanged = Math.abs(delta) > 0.0001 || currentQuantity < 0;
-        } else if (qtyHeader && !rawCatVal) {
+        } else if (qtyHeader && !rawCatVal && !rawUnitVal) {
           errors.push({
             rowNumber: rowNum,
             message: `Missing quantity for "${nameVal || skuVal || 'Row'}" (must be 0 or greater).`,
@@ -822,13 +905,35 @@ export class ExcelImportService {
           }
         }
 
-        if (!stockChanged && !categoryChanged) {
+        const currentUnit = (matched.unit || 'pcs').trim() || 'pcs';
+        let newUnit = currentUnit;
+        let unitChanged = false;
+
+        if (unitHeader && rawUnitVal) {
+          const normalizedUnit = normalizeUnitOfMeasure(rawUnitVal);
+          if (normalizedUnit.length > 24) {
+            errors.push({
+              rowNumber: rowNum,
+              message: `Unit of measure "${rawUnitVal}" for "${matched.name}" is too long (max 24 characters).`,
+            });
+            return;
+          }
+          if (normalizedUnit && normalizedUnit !== currentUnit) {
+            newUnit = normalizedUnit;
+            unitChanged = true;
+          }
+        }
+
+        if (!stockChanged && !categoryChanged && !unitChanged) {
           unchangedCount += 1;
           return;
         }
 
         if (categoryChanged) {
           categoryUpdatesCount += 1;
+        }
+        if (unitChanged) {
+          unitUpdatesCount += 1;
         }
 
         rows.push({
@@ -842,7 +947,9 @@ export class ExcelImportService {
           matchedBy,
           currentQuantity,
           delta,
-          unit: matched.unit || 'pcs',
+          unit: currentUnit,
+          newUnit,
+          unitChanged,
           stockChanged,
           currentCategoryId,
           currentCategoryName,
@@ -859,6 +966,9 @@ export class ExcelImportService {
       if (categoryUpdatesCount > 0) {
         parts.push(`${categoryUpdatesCount.toLocaleString()} category assignment(s)`);
       }
+      if (unitUpdatesCount > 0) {
+        parts.push(`${unitUpdatesCount.toLocaleString()} unit update(s)`);
+      }
 
       onProgress?.({
         stage: 'DONE',
@@ -873,6 +983,7 @@ export class ExcelImportService {
         rows,
         unchangedCount,
         categoryUpdatesCount,
+        unitUpdatesCount,
         newCategoriesToCreate: Array.from(newCategoryNamesMap.values()),
         errors,
         sheetName: firstSheetName,
@@ -883,6 +994,7 @@ export class ExcelImportService {
         rows: [],
         unchangedCount: 0,
         categoryUpdatesCount: 0,
+        unitUpdatesCount: 0,
         newCategoriesToCreate: [],
         errors: [{ rowNumber: 0, message: err.message || 'Failed to read Excel file.' }],
       };
@@ -906,6 +1018,7 @@ export class ExcelImportService {
     updated: number;
     stockUpdated: number;
     categoryUpdated: number;
+    unitUpdated: number;
     categoriesCreated: number;
     errors: string[];
   }> {
@@ -916,6 +1029,7 @@ export class ExcelImportService {
         updated: 0,
         stockUpdated: 0,
         categoryUpdated: 0,
+        unitUpdated: 0,
         categoriesCreated: 0,
         errors: ['Selected shop does not exist.'],
       };
@@ -938,6 +1052,7 @@ export class ExcelImportService {
         updated: 0,
         stockUpdated: 0,
         categoryUpdated: 0,
+        unitUpdated: 0,
         categoriesCreated: 0,
         errors: ['Selected store location does not exist in this shop.'],
       };
@@ -966,6 +1081,7 @@ export class ExcelImportService {
     const cleanReasonNote = reasonNote?.trim();
     let updatedProductCount = 0;
     let categoryUpdatedCount = 0;
+    let unitUpdatedCount = 0;
 
     const yieldToMain = () => new Promise<void>(resolve => window.setTimeout(resolve, 0));
 
@@ -1011,6 +1127,18 @@ export class ExcelImportService {
           resolvedCategoryId = targetCat.id;
           categoryApplied = true;
           categoryUpdatedCount += 1;
+          productMutated = true;
+        }
+      }
+
+      let resolvedUnit = (prod.unit || 'pcs').trim() || 'pcs';
+      let unitApplied = false;
+      if (row.unitChanged && row.newUnit.trim()) {
+        const nextUnit = row.newUnit.trim();
+        if (nextUnit !== resolvedUnit) {
+          resolvedUnit = nextUnit;
+          unitApplied = true;
+          unitUpdatedCount += 1;
           productMutated = true;
         }
       }
@@ -1069,6 +1197,7 @@ export class ExcelImportService {
             prod = {
               ...prod,
               categoryId: resolvedCategoryId,
+              unit: resolvedUnit,
               storeId: prod.storeId || primaryStoreId || targetWarehouseStore.id,
               storeStock: Number(totalWarehouse.toFixed(4)),
               storeStocks: nextStoreStocks,
@@ -1139,6 +1268,7 @@ export class ExcelImportService {
             prod = {
               ...prod,
               categoryId: resolvedCategoryId,
+              unit: resolvedUnit,
               currentStock: safeNewQty,
               ...(nextStoreStocks ? { storeStocks: nextStoreStocks } : {}),
               ...(nextStoreDetails ? { storeDetails: nextStoreDetails } : {}),
@@ -1172,10 +1302,11 @@ export class ExcelImportService {
         }
       }
 
-      if (categoryApplied && !stockApplied) {
+      if ((categoryApplied || unitApplied) && !stockApplied) {
         prod = {
           ...prod,
           categoryId: resolvedCategoryId,
+          unit: resolvedUnit,
           updatedAt: now,
         };
       }
@@ -1184,7 +1315,7 @@ export class ExcelImportService {
         allProducts[idx] = prod;
         updatedProductCount += 1;
 
-        if (categoryApplied) {
+        if (categoryApplied || unitApplied) {
           cloudOps.push({
             id: generateUUID(),
             operation: 'UPDATE_PRODUCT',
@@ -1241,8 +1372,9 @@ export class ExcelImportService {
           updated: 0,
           stockUpdated: 0,
           categoryUpdated: 0,
+          unitUpdated: 0,
           categoriesCreated: 0,
-          errors: [commitRes.error || 'Failed to save stock & category modifications to cloud database.'],
+          errors: [commitRes.error || 'Failed to save stock, category & unit modifications to cloud database.'],
         };
       }
 
@@ -1265,6 +1397,9 @@ export class ExcelImportService {
             createdCategories.length > 0 ? ` (${createdCategories.length} new category/categories created)` : ''
           }`
         );
+      }
+      if (unitUpdatedCount > 0) {
+        noteParts.push(`${unitUpdatedCount} unit(s) updated`);
       }
       db.addImportHistory({
         id: generateUUID(),
@@ -1295,6 +1430,7 @@ export class ExcelImportService {
       updated: updatedProductCount,
       stockUpdated: newMovements.length,
       categoryUpdated: categoryUpdatedCount,
+      unitUpdated: unitUpdatedCount,
       categoriesCreated: createdCategories.length,
       errors,
     };

@@ -388,6 +388,88 @@ async function deleteSeller(db: any, payload: any) {
 }
 
 async function deleteDebt(db: any, payload: any) {
+  await ensureDebtsExtendedColumns(db);
+  const existing = await db
+    .prepare(
+      'SELECT id, debtor_name, shop_id, shop_name, status, is_stock_loan, stock_deducted, converted_sale_id, items_json, created_by_user_id, created_by_name FROM debts WHERE id = ?'
+    )
+    .bind(payload.id)
+    .first()
+    .catch(() => null);
+
+  // Explicit DELETE (only for paid debts) deletes without returning stock;
+  // VOID (or restock: true) returns stock before deleting the full debt.
+  const isExplicitNoRestock =
+    payload?.mode === 'DELETE' || payload?.restock === false;
+
+  if (
+    !isExplicitNoRestock &&
+    existing &&
+    Number(existing.is_stock_loan) === 1 &&
+    Number(existing.stock_deducted) === 1 &&
+    !existing.converted_sale_id &&
+    existing.items_json
+  ) {
+    let lentItems: any[] = [];
+    try {
+      const parsed = JSON.parse(existing.items_json);
+      if (Array.isArray(parsed)) lentItems = parsed;
+    } catch {
+      lentItems = [];
+    }
+
+    if (lentItems.length > 0) {
+      const nowIso = new Date().toISOString();
+      const runningStock = new Map<string, number>();
+      for (let idx = 0; idx < lentItems.length; idx++) {
+        const item = lentItems[idx];
+        const qty = Number(item?.quantity || 0);
+        if (!item?.productId || !Number.isFinite(qty) || qty <= 0) continue;
+
+        let prevQty: number;
+        if (runningStock.has(item.productId)) {
+          prevQty = runningStock.get(item.productId)!;
+        } else {
+          const prodRow = await db
+            .prepare('SELECT current_stock, shop_id, purchase_price, name FROM products WHERE id = ?')
+            .bind(item.productId)
+            .first();
+          if (!prodRow) continue;
+          prevQty = Number(prodRow.current_stock ?? 0);
+        }
+
+        const nextQty = Number((prevQty + qty).toFixed(4));
+        runningStock.set(item.productId, nextQty);
+
+        await db
+          .prepare('UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?')
+          .bind(nextQty, nowIso, item.productId)
+          .run();
+
+        const effectiveShopId = item.shopId || existing.shop_id || '';
+        await syncShopFloorStoreStocksMap(db, item.productId, effectiveShopId, nextQty, nowIso);
+
+        await insertMovementOnly(db, {
+          id: `debt-void-restock-${existing.id}-${idx}`,
+          shopId: effectiveShopId,
+          shopName: existing.shop_name || null,
+          productId: item.productId,
+          productName: item.productName || 'Product',
+          previousQty: prevQty,
+          changeQty: qty,
+          newQty: nextQty,
+          type: 'VOID_RETURN',
+          reason: `Voided stock loan — stock returned (${existing.debtor_name || 'Customer'})`,
+          costValue: Number((qty * Number(item.purchasePrice || 0)).toFixed(2)),
+          referenceId: existing.id,
+          userId: payload?.deletedByUserId || existing.created_by_user_id || 'system',
+          userName: payload?.deletedByName || existing.created_by_name || 'Admin',
+          createdAt: nowIso,
+        });
+      }
+    }
+  }
+
   await db
     .prepare('DELETE FROM debt_payments WHERE debt_id = ?')
     .bind(payload.id)
@@ -1469,7 +1551,8 @@ async function createSale(db: any, sale: any) {
     .first();
 
   const items = sale.items || [];
-  if (!existingSale) {
+  const skipStockDeduction = Boolean(sale.skipStockDeduction);
+  if (!existingSale && !skipStockDeduction) {
     await validateSaleItemsStockAvailability(db, sale.shopName, items);
   }
 
@@ -1657,8 +1740,9 @@ async function createSale(db: any, sale: any) {
       )
       .run();
 
-    // Only deduct stock & record movement once per sale (prevents retry double-deduction)
-    if (!existingSale && item.productId && Number(item.quantity || 0) > 0) {
+    // Only deduct stock & record movement once per sale (prevents retry double-deduction
+    // and skips deduction when sale is settled from an already-deducted stock loan)
+    if (!existingSale && !skipStockDeduction && item.productId && Number(item.quantity || 0) > 0) {
       let prevQty: number;
       if (runningStock.has(item.productId)) {
         prevQty = runningStock.get(item.productId)!;
@@ -4146,6 +4230,49 @@ async function syncDebtPaymentsSafe(db: any, debt: any) {
   }
 }
 
+let debtsExtendedColsChecked = false;
+let hasDebtsExtendedCols = false;
+
+async function ensureDebtsExtendedColumns(db: any): Promise<boolean> {
+  if (debtsExtendedColsChecked) return hasDebtsExtendedCols;
+  debtsExtendedColsChecked = true;
+  try {
+    const info = await db.prepare('PRAGMA table_info(debts)').all();
+    const cols = new Set(
+      (info?.results || []).map((c: any) => String(c.name || '').toLowerCase())
+    );
+    const needed = [
+      { name: 'paid_at', type: 'TEXT' },
+      { name: 'paid_by_user_id', type: 'TEXT' },
+      { name: 'paid_by_name', type: 'TEXT' },
+      { name: 'payment_notes', type: 'TEXT' },
+      { name: 'is_stock_loan', type: 'INTEGER DEFAULT 0' },
+      { name: 'shop_name', type: 'TEXT' },
+      { name: 'items_json', type: 'TEXT' },
+      { name: 'assistant_name', type: 'TEXT' },
+      { name: 'stock_deducted', type: 'INTEGER DEFAULT 0' },
+      { name: 'converted_sale_id', type: 'TEXT' },
+      { name: 'converted_receipt_number', type: 'TEXT' },
+      { name: 'converted_sale_date', type: 'TEXT' },
+    ];
+    for (const col of needed) {
+      if (!cols.has(col.name)) {
+        try {
+          await db.prepare(`ALTER TABLE debts ADD COLUMN ${col.name} ${col.type}`).run();
+          cols.add(col.name);
+        } catch {
+          // Ignore if ALTER TABLE is restricted or concurrent
+        }
+      }
+    }
+    hasDebtsExtendedCols =
+      cols.has('is_stock_loan') && cols.has('items_json') && cols.has('converted_sale_id');
+  } catch {
+    hasDebtsExtendedCols = false;
+  }
+  return hasDebtsExtendedCols;
+}
+
 async function createDebt(db: any, debt: any) {
   const amountVal = Number(debt.amount ?? 0);
   const paidVal = Number(debt.paidAmount ?? 0);
@@ -4154,6 +4281,21 @@ async function createDebt(db: any, debt: any) {
       ? Number(debt.remainingAmount)
       : Math.max(0, amountVal - paidVal);
   const nowIso = new Date().toISOString();
+
+  const hasExtCols = await ensureDebtsExtendedColumns(db);
+  const existingDebt = await db
+    .prepare('SELECT id, stock_deducted FROM debts WHERE id = ?')
+    .bind(debt.id)
+    .first()
+    .catch(() => null);
+
+  const items = Array.isArray(debt.items) ? debt.items : [];
+  const isStockLoan = Boolean(debt.isStockLoan && items.length > 0);
+  const shouldDeductStock = isStockLoan && !existingDebt;
+
+  if (shouldDeductStock) {
+    await validateSaleItemsStockAvailability(db, debt.shopName, items);
+  }
 
   await db
     .prepare(
@@ -4193,6 +4335,83 @@ async function createDebt(db: any, debt: any) {
     )
     .run();
 
+  if (hasExtCols) {
+    await db
+      .prepare(
+        `UPDATE debts SET
+          paid_at = ?, paid_by_user_id = ?, paid_by_name = ?, payment_notes = ?,
+          is_stock_loan = ?, shop_name = ?, items_json = ?, assistant_name = ?,
+          stock_deducted = ?, converted_sale_id = ?, converted_receipt_number = ?, converted_sale_date = ?
+        WHERE id = ?`
+      )
+      .bind(
+        debt.paidAt || null,
+        debt.paidByUserId || null,
+        debt.paidByName || null,
+        debt.paymentNotes || null,
+        isStockLoan ? 1 : 0,
+        debt.shopName || null,
+        items.length > 0 ? JSON.stringify(items) : null,
+        debt.assistantName || null,
+        isStockLoan ? 1 : Number(debt.stockDeducted ? 1 : 0),
+        debt.convertedSaleId || null,
+        debt.convertedReceiptNumber || null,
+        debt.convertedSaleDate || null,
+        debt.id
+      )
+      .run();
+  }
+
+  if (shouldDeductStock) {
+    const runningStock = new Map<string, number>();
+    const shortDebtId = String(debt.id || '').slice(-6);
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      const qty = Number(item?.quantity || 0);
+      if (!item?.productId || !Number.isFinite(qty) || qty <= 0) continue;
+
+      let prevQty: number;
+      if (runningStock.has(item.productId)) {
+        prevQty = runningStock.get(item.productId)!;
+      } else {
+        const prodRow = await db
+          .prepare('SELECT current_stock FROM products WHERE id = ?')
+          .bind(item.productId)
+          .first();
+        prevQty = Number(prodRow?.current_stock ?? 0);
+      }
+
+      const nextQty = Number((prevQty - qty).toFixed(4));
+      runningStock.set(item.productId, nextQty);
+
+      await db
+        .prepare('UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?')
+        .bind(nextQty, nowIso, item.productId)
+        .run();
+
+      const effectiveShopId = item.shopId || debt.shopId || '';
+      await syncShopFloorStoreStocksMap(db, item.productId, effectiveShopId, nextQty, nowIso);
+
+      await insertMovementOnly(db, {
+        id: `debt-lend-mov-${debt.id}-${idx}`,
+        shopId: effectiveShopId,
+        shopName: debt.shopName || null,
+        productId: item.productId,
+        productName: item.productName || 'Product',
+        previousQty: prevQty,
+        changeQty: -qty,
+        newQty: nextQty,
+        type: 'ADJUSTMENT',
+        reason: `Lent from stock to ${debt.debtorName || 'Customer'} (Debt #${shortDebtId})`,
+        costValue: Number((qty * Number(item.purchasePrice || 0)).toFixed(2)),
+        referenceId: debt.id,
+        userId: debt.createdByUserId || 'system',
+        userName: debt.createdByName || 'Staff',
+        createdAt: debt.createdAt || nowIso,
+      });
+    }
+  }
+
   await syncDebtPaymentsSafe(db, debt);
 }
 
@@ -4203,6 +4422,55 @@ async function updateDebt(db: any, debt: any) {
     debt.remainingAmount !== undefined && debt.remainingAmount !== null
       ? Number(debt.remainingAmount)
       : Math.max(0, amountVal - paidVal);
+  const nowIso = new Date().toISOString();
+
+  const hasExtCols = await ensureDebtsExtendedColumns(db);
+  const existing = hasExtCols
+    ? await db
+        .prepare('SELECT id, shop_id, shop_name, is_stock_loan, converted_sale_id, items_json, created_by_user_id, created_by_name FROM debts WHERE id = ?')
+        .bind(debt.id)
+        .first()
+        .catch(() => null)
+    : null;
+
+  const items = Array.isArray(debt.items) ? debt.items : [];
+  if (
+    existing &&
+    Number(existing.is_stock_loan) === 1 &&
+    !existing.converted_sale_id &&
+    debt._stockItemsChanged
+  ) {
+    let oldItems: any[] = [];
+    try {
+      if (existing.items_json) {
+        const parsed = JSON.parse(existing.items_json);
+        if (Array.isArray(parsed)) oldItems = parsed;
+      }
+    } catch {
+      oldItems = [];
+    }
+
+    await validateSaleEditStockAvailability(
+      db,
+      debt.shopName || existing.shop_name,
+      oldItems,
+      items
+    );
+
+    await applySaleItemsStockDelta(db, {
+      saleId: debt.id,
+      shopId: debt.shopId || existing.shop_id,
+      shopName: debt.shopName || existing.shop_name,
+      receiptNumber: `Debt ${debt.debtorName || ''}`,
+      oldItems,
+      newItems: items,
+      userId: debt.updatedByUserId || debt.createdByUserId || existing.created_by_user_id || 'system',
+      userName: debt.updatedByName || debt.createdByName || existing.created_by_name || 'Staff',
+      reason: `Stock Loan Edit (${debt.debtorName || debt.id})`,
+      movementIdPrefix: `debtedit-${debt.id}-${nowIso}`,
+      nowIso,
+    });
+  }
 
   await db
     .prepare(
@@ -4225,10 +4493,48 @@ async function updateDebt(db: any, debt: any) {
       debt.contact || null,
       debt.notes || null,
       debt.status || 'PENDING',
-      new Date().toISOString(),
+      nowIso,
       debt.id
     )
     .run();
+
+  if (hasExtCols) {
+    await db
+      .prepare(
+        `UPDATE debts SET
+          paid_at = COALESCE(?, paid_at),
+          paid_by_user_id = COALESCE(?, paid_by_user_id),
+          paid_by_name = COALESCE(?, paid_by_name),
+          payment_notes = COALESCE(?, payment_notes),
+          shop_id = COALESCE(?, shop_id),
+          shop_name = COALESCE(?, shop_name),
+          is_stock_loan = ?,
+          items_json = COALESCE(?, items_json),
+          assistant_name = ?,
+          stock_deducted = COALESCE(?, stock_deducted),
+          converted_sale_id = COALESCE(?, converted_sale_id),
+          converted_receipt_number = COALESCE(?, converted_receipt_number),
+          converted_sale_date = COALESCE(?, converted_sale_date)
+        WHERE id = ?`
+      )
+      .bind(
+        debt.paidAt || null,
+        debt.paidByUserId || null,
+        debt.paidByName || null,
+        debt.paymentNotes || null,
+        debt.shopId || null,
+        debt.shopName || null,
+        debt.isStockLoan ? 1 : 0,
+        items.length > 0 ? JSON.stringify(items) : null,
+        debt.assistantName || null,
+        debt.stockDeducted !== undefined ? (debt.stockDeducted ? 1 : 0) : null,
+        debt.convertedSaleId || null,
+        debt.convertedReceiptNumber || null,
+        debt.convertedSaleDate || null,
+        debt.id
+      )
+      .run();
+  }
 
   await syncDebtPaymentsSafe(db, debt);
 }
