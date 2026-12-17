@@ -724,7 +724,7 @@ export const AdminSettings: React.FC = () => {
                   Assistant Prize Targets &amp; Rewards
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                  Set Faida and Unit targets so assistants track their progress and win prizes when they hit the goal.
+                  Set Faida and Unit targets. Only #1 in each category wins, and every target milestone reached multiplies the prize.
                 </p>
               </div>
             </div>
@@ -780,7 +780,7 @@ export const AdminSettings: React.FC = () => {
                   <Gift className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   <span>
                     {(Number(faidaTargetInput) || 0) > 0
-                      ? `Hit ${formatCurrency(Number(faidaTargetInput) || 0, currencySymbol)} Faida → Win ${formatCurrency(Number(faidaPrizeInput) || 0, currencySymbol)}`
+                      ? `Each ${formatCurrency(Number(faidaTargetInput) || 0, currencySymbol)} Faida → #1 wins +${formatCurrency(Number(faidaPrizeInput) || 0, currencySymbol)}`
                       : 'Enter a Faida target to activate this prize challenge'}
                   </span>
                 </div>
@@ -827,7 +827,7 @@ export const AdminSettings: React.FC = () => {
                   <Gift className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>
                     {(Number(unitTargetInput) || 0) > 0
-                      ? `Hit ${(Number(unitTargetInput) || 0).toLocaleString()} Units → Win ${formatCurrency(Number(unitPrizeInput) || 0, currencySymbol)}`
+                      ? `Each ${(Number(unitTargetInput) || 0).toLocaleString()} Units → #1 wins +${formatCurrency(Number(unitPrizeInput) || 0, currencySymbol)}`
                       : 'Enter a Units target to activate this prize challenge'}
                   </span>
                 </div>

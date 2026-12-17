@@ -21,6 +21,7 @@ import {
 } from '../../utils/permissions';
 import { formatCurrency } from '../../utils/formatters';
 import {
+  computeMilestonePrize,
   getAssistantPrizeRuleForDay,
   getAssistantTargets,
   hasAnyConfiguredPrize,
@@ -275,88 +276,176 @@ export const PrizeWinnersPage: React.FC = () => {
       }
     >();
 
+    type DayRec = {
+      day: string;
+      assistantKey: string;
+      assistantName: string;
+      orders: number;
+      units: number;
+      _profit: number;
+      _sales: number;
+      shops: Set<string>;
+      sellerContrib: Map<string, { sellerKey: string; sellerName: string; sales: number; orders: number }>;
+    };
+
+    const byDay = new Map<string, DayRec[]>();
     for (const dayRec of byAssistantDay.values()) {
-      const dayRule = getAssistantPrizeRuleForDay(dayRec.day, settings, todayYMD);
-      const wonFaida =
-        dayRule.faidaTarget > 0 &&
-        dayRule.faidaPrize > 0 &&
-        dayRec._profit >= dayRule.faidaTarget;
-      const wonUnits =
-        dayRule.unitTarget > 0 &&
-        dayRule.unitPrize > 0 &&
-        dayRec.units >= dayRule.unitTarget;
+      const list = byDay.get(dayRec.day) || [];
+      list.push(dayRec);
+      byDay.set(dayRec.day, list);
+    }
 
-      if (!wonFaida && !wonUnits) continue;
+    for (const [day, dayRecs] of byDay.entries()) {
+      const dayRule = getAssistantPrizeRuleForDay(day, settings, todayYMD);
 
-      const faidaWinCount = wonFaida ? 1 : 0;
-      const unitWinCount = wonUnits ? 1 : 0;
-      const faidaEarned = wonFaida ? dayRule.faidaPrize : 0;
-      const unitEarned = wonUnits ? dayRule.unitPrize : 0;
-      const dayEarned = faidaEarned + unitEarned;
+      const dayAwards = new Map<
+        string,
+        {
+          dayRec: DayRec;
+          faidaMilestones: number;
+          faidaEarned: number;
+          unitMilestones: number;
+          unitEarned: number;
+        }
+      >();
 
-      // Primary seller for this assistant on this day (highest sales -> highest orders)
-      const primarySeller = Array.from(dayRec.sellerContrib.values()).sort(
-        (a, b) => b.sales - a.sales || b.orders - a.orders || a.sellerName.localeCompare(b.sellerName)
-      )[0] || { sellerKey: 'seller', sellerName: 'Seller', sales: 0, orders: 0 };
+      // 1. Only #1 in BINGWA WA FAIDA wins on this day (multiplied per milestone reached)
+      if (dayRule.faidaTarget > 0 && dayRule.faidaPrize > 0) {
+        const topFaida = [...dayRecs]
+          .filter(r => r.orders > 0)
+          .sort(
+            (a, b) =>
+              b._profit - a._profit ||
+              b._sales - a._sales ||
+              b.orders - a.orders ||
+              a.assistantName.localeCompare(b.assistantName)
+          )[0];
 
-      // 1. Accumulate Assistant Totals
-      if (!assistantTotals.has(dayRec.assistantKey)) {
-        assistantTotals.set(dayRec.assistantKey, {
-          key: dayRec.assistantKey,
-          assistantName: dayRec.assistantName,
-          sellers: new Set<string>(),
-          shops: new Set<string>(),
-          faidaWins: 0,
-          faidaMoneyWon: 0,
-          unitWins: 0,
-          unitMoneyWon: 0,
-          winningDates: new Set<string>(),
-          ordersInWins: 0,
-        });
+        if (topFaida) {
+          const { milestonesHit, earnedPrize } = computeMilestonePrize(
+            topFaida._profit,
+            dayRule.faidaTarget,
+            dayRule.faidaPrize
+          );
+          if (milestonesHit > 0 && earnedPrize > 0) {
+            dayAwards.set(topFaida.assistantKey, {
+              dayRec: topFaida,
+              faidaMilestones: milestonesHit,
+              faidaEarned: earnedPrize,
+              unitMilestones: 0,
+              unitEarned: 0,
+            });
+          }
+        }
       }
-      const asstAcc = assistantTotals.get(dayRec.assistantKey)!;
-      asstAcc.faidaWins += faidaWinCount;
-      asstAcc.faidaMoneyWon += faidaEarned;
-      asstAcc.unitWins += unitWinCount;
-      asstAcc.unitMoneyWon += unitEarned;
-      asstAcc.winningDates.add(dayRec.day);
-      asstAcc.ordersInWins += dayRec.orders;
-      dayRec.sellerContrib.forEach(s => asstAcc.sellers.add(s.sellerName));
-      dayRec.shops.forEach(sh => asstAcc.shops.add(sh));
 
-      // 2. Accumulate Seller Totals
-      if (!sellerTotals.has(primarySeller.sellerKey)) {
-        sellerTotals.set(primarySeller.sellerKey, {
-          sellerKey: primarySeller.sellerKey,
-          sellerName: primarySeller.sellerName,
-          shops: new Set<string>(),
-          faidaWins: 0,
-          faidaMoneyWon: 0,
-          unitWins: 0,
-          unitMoneyWon: 0,
-          assistants: new Map(),
-        });
-      }
-      const sellerAcc = sellerTotals.get(primarySeller.sellerKey)!;
-      sellerAcc.faidaWins += faidaWinCount;
-      sellerAcc.faidaMoneyWon += faidaEarned;
-      sellerAcc.unitWins += unitWinCount;
-      sellerAcc.unitMoneyWon += unitEarned;
-      dayRec.shops.forEach(sh => sellerAcc.shops.add(sh));
+      // 2. Only #1 in ALIYEUZA VITU VINGI wins on this day (multiplied per milestone reached)
+      if (dayRule.unitTarget > 0 && dayRule.unitPrize > 0) {
+        const topUnits = [...dayRecs]
+          .filter(r => r.units > 0)
+          .sort(
+            (a, b) =>
+              b.units - a.units ||
+              b.orders - a.orders ||
+              b._sales - a._sales ||
+              b._profit - a._profit ||
+              a.assistantName.localeCompare(b.assistantName)
+          )[0];
 
-      if (!sellerAcc.assistants.has(dayRec.assistantKey)) {
-        sellerAcc.assistants.set(dayRec.assistantKey, {
-          key: dayRec.assistantKey,
-          assistantName: dayRec.assistantName,
-          totalMoneyWon: 0,
-          faidaWins: 0,
-          unitWins: 0,
-        });
+        if (topUnits) {
+          const { milestonesHit, earnedPrize } = computeMilestonePrize(
+            topUnits.units,
+            dayRule.unitTarget,
+            dayRule.unitPrize
+          );
+          if (milestonesHit > 0 && earnedPrize > 0) {
+            const existing = dayAwards.get(topUnits.assistantKey);
+            if (existing) {
+              existing.unitMilestones = milestonesHit;
+              existing.unitEarned = earnedPrize;
+            } else {
+              dayAwards.set(topUnits.assistantKey, {
+                dayRec: topUnits,
+                faidaMilestones: 0,
+                faidaEarned: 0,
+                unitMilestones: milestonesHit,
+                unitEarned: earnedPrize,
+              });
+            }
+          }
+        }
       }
-      const sa = sellerAcc.assistants.get(dayRec.assistantKey)!;
-      sa.totalMoneyWon += dayEarned;
-      sa.faidaWins += faidaWinCount;
-      sa.unitWins += unitWinCount;
+
+      for (const award of dayAwards.values()) {
+        const { dayRec, faidaMilestones, faidaEarned, unitMilestones, unitEarned } = award;
+        const dayEarned = Number((faidaEarned + unitEarned).toFixed(2));
+
+        // Primary seller for this assistant on this day (highest sales -> highest orders)
+        const primarySeller =
+          Array.from(dayRec.sellerContrib.values()).sort(
+            (a, b) =>
+              b.sales - a.sales || b.orders - a.orders || a.sellerName.localeCompare(b.sellerName)
+          )[0] || { sellerKey: 'seller', sellerName: 'Seller', sales: 0, orders: 0 };
+
+        // Accumulate Assistant Totals
+        if (!assistantTotals.has(dayRec.assistantKey)) {
+          assistantTotals.set(dayRec.assistantKey, {
+            key: dayRec.assistantKey,
+            assistantName: dayRec.assistantName,
+            sellers: new Set<string>(),
+            shops: new Set<string>(),
+            faidaWins: 0,
+            faidaMoneyWon: 0,
+            unitWins: 0,
+            unitMoneyWon: 0,
+            winningDates: new Set<string>(),
+            ordersInWins: 0,
+          });
+        }
+        const asstAcc = assistantTotals.get(dayRec.assistantKey)!;
+        asstAcc.faidaWins += faidaMilestones;
+        asstAcc.faidaMoneyWon += faidaEarned;
+        asstAcc.unitWins += unitMilestones;
+        asstAcc.unitMoneyWon += unitEarned;
+        asstAcc.winningDates.add(dayRec.day);
+        asstAcc.ordersInWins += dayRec.orders;
+        dayRec.sellerContrib.forEach(s => asstAcc.sellers.add(s.sellerName));
+        dayRec.shops.forEach(sh => asstAcc.shops.add(sh));
+
+        // Accumulate Seller Totals
+        if (!sellerTotals.has(primarySeller.sellerKey)) {
+          sellerTotals.set(primarySeller.sellerKey, {
+            sellerKey: primarySeller.sellerKey,
+            sellerName: primarySeller.sellerName,
+            shops: new Set<string>(),
+            faidaWins: 0,
+            faidaMoneyWon: 0,
+            unitWins: 0,
+            unitMoneyWon: 0,
+            assistants: new Map(),
+          });
+        }
+        const sellerAcc = sellerTotals.get(primarySeller.sellerKey)!;
+        sellerAcc.faidaWins += faidaMilestones;
+        sellerAcc.faidaMoneyWon += faidaEarned;
+        sellerAcc.unitWins += unitMilestones;
+        sellerAcc.unitMoneyWon += unitEarned;
+        dayRec.shops.forEach(sh => sellerAcc.shops.add(sh));
+
+        if (!sellerAcc.assistants.has(dayRec.assistantKey)) {
+          sellerAcc.assistants.set(dayRec.assistantKey, {
+            key: dayRec.assistantKey,
+            assistantName: dayRec.assistantName,
+            totalMoneyWon: 0,
+            faidaWins: 0,
+            unitWins: 0,
+          });
+        }
+        const sa = sellerAcc.assistants.get(dayRec.assistantKey)!;
+        sa.totalMoneyWon += dayEarned;
+        sa.faidaWins += faidaMilestones;
+        sa.unitWins += unitMilestones;
+      }
     }
 
     const rankedAssistants: AssistantWinnerRow[] = Array.from(assistantTotals.values())
@@ -585,16 +674,21 @@ export const PrizeWinnersPage: React.FC = () => {
         >
           {targets.faidaTarget > 0 && targets.faidaPrize > 0 && (
             <div className="rounded-xl bg-slate-900 border border-amber-500/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
-                <span className="text-xs font-bold text-amber-200 truncate">
-                  BINGWA WA FAIDA
-                </span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span className="text-xs font-bold text-amber-200 truncate">
+                    BINGWA WA FAIDA (#1 Only)
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                  #1 wins per milestone hit
+                </div>
               </div>
               <span className="text-xs font-mono font-bold text-white shrink-0">
-                {formatCurrency(targets.faidaTarget, currencySymbol)} →{' '}
+                Each {formatCurrency(targets.faidaTarget, currencySymbol)} →{' '}
                 <span className="text-emerald-400">
-                  {formatCurrency(targets.faidaPrize, currencySymbol)}
+                  +{formatCurrency(targets.faidaPrize, currencySymbol)}
                 </span>
               </span>
             </div>
@@ -602,16 +696,21 @@ export const PrizeWinnersPage: React.FC = () => {
 
           {targets.unitTarget > 0 && targets.unitPrize > 0 && (
             <div className="rounded-xl bg-slate-900 border border-emerald-500/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Target className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span className="text-xs font-bold text-emerald-200 truncate">
-                  ALIYEUZA VITU VINGI
-                </span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Target className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="text-xs font-bold text-emerald-200 truncate">
+                    ALIYEUZA VITU VINGI (#1 Only)
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                  #1 wins per milestone hit
+                </div>
               </div>
               <span className="text-xs font-mono font-bold text-white shrink-0">
-                {targets.unitTarget.toLocaleString()} Units →{' '}
+                Each {targets.unitTarget.toLocaleString()} Units →{' '}
                 <span className="text-emerald-400">
-                  {formatCurrency(targets.unitPrize, currencySymbol)}
+                  +{formatCurrency(targets.unitPrize, currencySymbol)}
                 </span>
               </span>
             </div>
@@ -629,7 +728,7 @@ export const PrizeWinnersPage: React.FC = () => {
             {formatCurrency(winnersData.totalPayout, currencySymbol)}
           </div>
           <div className="text-[10px] text-slate-400 mt-0.5">
-            {winnersData.totalWinsCount} target {winnersData.totalWinsCount === 1 ? 'win' : 'wins'}
+            {winnersData.totalWinsCount} milestone {winnersData.totalWinsCount === 1 ? 'win' : 'wins'}
           </div>
         </div>
 
@@ -690,7 +789,7 @@ export const PrizeWinnersPage: React.FC = () => {
             No Prize Winners Found in This Period
           </div>
           <p className="text-xs text-slate-500 max-w-sm mx-auto">
-            Only days when a prize reward was active count toward wins. Try switching between Day, Week, Month, or Custom dates.
+            Only days when a prize reward was active count toward wins, and only #1 in each category wins per milestone reached. Try switching between Day, Week, Month, or Custom dates.
           </p>
         </div>
       ) : (
