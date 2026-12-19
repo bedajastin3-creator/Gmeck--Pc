@@ -283,16 +283,33 @@ export const AdminDashboard: React.FC = () => {
             <span className="text-xs font-semibold uppercase tracking-wider">Net Bottom Line</span>
             <Shield className="w-4 h-4 text-amber-400" />
           </div>
-          <div
-            className={`text-2xl font-bold font-mono ${
-              summary.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
-            }`}
-          >
-            {formatCurrency(summary.netProfit, settings.currencySymbol)}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-1">
-            Net Margin: {summary.netMarginPercent}%
-          </div>
+          {isDashboardHidden ? (
+            <>
+              <div
+                className="flex items-center gap-2 text-2xl font-bold text-slate-400 font-mono"
+                aria-label="Net Bottom Line hidden"
+              >
+                <EyeOff className="w-6 h-6 text-amber-400 shrink-0" />
+                <span>••••••</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 font-medium">
+                Hidden
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                className={`text-2xl font-bold font-mono ${
+                  summary.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {formatCurrency(summary.netProfit, settings.currencySymbol)}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                Net Margin: {summary.netMarginPercent}%
+              </div>
+            </>
+          )}
         </div>
       </div>
 

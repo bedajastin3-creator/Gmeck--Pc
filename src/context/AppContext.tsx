@@ -14,6 +14,10 @@ import {
   upsertAssistantPrizeHistory,
 } from '../utils/assistantChallenge';
 import { getLocalYMD } from '../utils/saleDate';
+import {
+  sanitizeCustomExpenseCategories,
+  writeLocalCustomExpenseCategories,
+} from '../utils/expenseCategories';
 
 export type StoresSubTab = 'stores' | 'inventory' | 'transfer' | 'list' | 'transfer_view';
 export type ShopsSubTab = 'list' | 'add';
@@ -917,6 +921,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (cloudSettings.assistant_prize_updated_at !== undefined && cloudSettings.assistant_prize_updated_at !== null) {
         mergedSettings.assistantPrizeUpdatedAt = String(cloudSettings.assistant_prize_updated_at);
+      }
+      if (cloudSettings.custom_expense_categories !== undefined) {
+        const cleanExpenseCats = sanitizeCustomExpenseCategories(
+          cloudSettings.custom_expense_categories
+        );
+        mergedSettings.customExpenseCategories = cleanExpenseCats;
+        writeLocalCustomExpenseCategories(cleanExpenseCats);
       }
       if (cloudSettings.updated_at !== undefined && cloudSettings.updated_at !== null) {
         mergedSettings.updatedAt = String(cloudSettings.updated_at);

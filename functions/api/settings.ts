@@ -24,6 +24,7 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
   hasCustomerDetailsByShop: boolean;
   hasAssistantTargets: boolean;
   hasAssistantPrizeHistory: boolean;
+  hasCustomExpenseCategories: boolean;
 }> {
   let cols = new Set<string>();
   try {
@@ -38,6 +39,7 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
       hasCustomerDetailsByShop: false,
       hasAssistantTargets: false,
       hasAssistantPrizeHistory: false,
+      hasCustomExpenseCategories: false,
     };
   }
 
@@ -78,6 +80,10 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
       'assistant_prize_updated_at',
       'ALTER TABLE settings ADD COLUMN assistant_prize_updated_at TEXT',
     ],
+    [
+      'custom_expense_categories',
+      "ALTER TABLE settings ADD COLUMN custom_expense_categories TEXT NOT NULL DEFAULT '[]'",
+    ],
   ];
 
   let attemptedAlter = false;
@@ -115,7 +121,33 @@ async function ensureSettingsFeatureColumns(db: any): Promise<{
       cols.has('assistant_unit_prize'),
     hasAssistantPrizeHistory:
       cols.has('assistant_prize_history') && cols.has('assistant_prize_updated_at'),
+    hasCustomExpenseCategories: cols.has('custom_expense_categories'),
   };
+}
+
+function sanitizeCustomExpenseCategories(input: unknown) {
+  let raw = input;
+  if (typeof input === 'string') {
+    try {
+      raw = JSON.parse(input);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, { id: string; label: string; isCustom: true }>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const label = String((item as any).label || '').trim().slice(0, 120);
+    if (!label) continue;
+    const id = String((item as any).id || `CUSTOM_${label.toUpperCase().replace(/\s+/g, '_')}`)
+      .trim()
+      .slice(0, 120);
+    if (!id) continue;
+    if (byId.size >= 500) break;
+    byId.set(id, { id, label, isCustom: true });
+  }
+  return Array.from(byId.values());
 }
 
 function sanitizePrizeHistory(input: unknown) {
@@ -230,6 +262,7 @@ export async function onRequestPut(context: any) {
       hasCustomerDetailsByShop,
       hasAssistantTargets,
       hasAssistantPrizeHistory,
+      hasCustomExpenseCategories,
     } = await ensureSettingsFeatureColumns(env.DB);
     let existingRow = await env.DB.prepare("SELECT * FROM settings WHERE id = 'global'").first();
     const now = new Date().toISOString();
@@ -378,6 +411,15 @@ export async function onRequestPut(context: any) {
           ? settings.assistantPrizeUpdatedAt || null
           : existingRow?.assistant_prize_updated_at || null
       );
+    }
+    if (hasCustomExpenseCategories) {
+      const existingCats = sanitizeCustomExpenseCategories(existingRow?.custom_expense_categories);
+      const nextCats =
+        settings.customExpenseCategories !== undefined
+          ? sanitizeCustomExpenseCategories(settings.customExpenseCategories)
+          : existingCats;
+      setClauses.push('custom_expense_categories = ?');
+      params.push(JSON.stringify(nextCats));
     }
 
     await env.DB.prepare(`UPDATE settings SET ${setClauses.join(', ')} WHERE id = 'global'`)

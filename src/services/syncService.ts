@@ -6,6 +6,10 @@ import { CloudflareApi } from './cloudflareApi';
 import { PersistentCacheService } from './persistentCacheService';
 import { normalizeShopAssistants } from '../../shared/shopAssistants';
 import { sanitizeAssistantPrizeHistory } from '../utils/assistantChallenge';
+import {
+  sanitizeCustomExpenseCategories,
+  writeLocalCustomExpenseCategories,
+} from '../utils/expenseCategories';
 
 export type SyncState = 'OFFLINE_LOCAL' | 'PENDING_SYNC' | 'SYNCING' | 'SYNCED';
 
@@ -1333,6 +1337,13 @@ export class SyncService {
         );
       if (cloudData.settings.assistant_prize_updated_at)
         mergedSettings.assistantPrizeUpdatedAt = String(cloudData.settings.assistant_prize_updated_at);
+      if (cloudData.settings.custom_expense_categories !== undefined) {
+        const cleanExpenseCats = sanitizeCustomExpenseCategories(
+          cloudData.settings.custom_expense_categories
+        );
+        mergedSettings.customExpenseCategories = cleanExpenseCats;
+        writeLocalCustomExpenseCategories(cleanExpenseCats);
+      }
       if (cloudData.settings.updated_at)
         mergedSettings.updatedAt = String(cloudData.settings.updated_at);
       if (cloudData.settings.enable_customer_details !== undefined)

@@ -433,6 +433,12 @@ export interface AssistantPrizeHistoryEntry {
   updatedAt?: string;
 }
 
+export interface CustomExpenseCategory {
+  id: string;
+  label: string;
+  isCustom: true;
+}
+
 export interface BusinessSettings {
   businessName: string;
   tagline: string;
@@ -450,6 +456,7 @@ export interface BusinessSettings {
   assistantUnitPrize?: number;
   assistantPrizeHistory?: AssistantPrizeHistoryEntry[];
   assistantPrizeUpdatedAt?: string;
+  customExpenseCategories?: CustomExpenseCategory[];
   updatedAt?: string;
   enableCustomerDetails?: boolean;
   customerDetailsByShop?: Record<string, boolean>;

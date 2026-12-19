@@ -30,28 +30,17 @@ import {
   isPlatformAdmin,
   isShopAdmin,
 } from '../../utils/permissions';
-
-const DEFAULT_EXPENSE_CATEGORIES: { id: string; label: string; isCustom?: boolean }[] = [
-  { id: 'RENT', label: 'Store Rent & Lease' },
-  { id: 'ELECTRICITY', label: 'Electricity & Utilities' },
-  { id: 'SALARIES', label: 'Staff Salaries & Payroll' },
-  { id: 'TRANSPORT', label: 'Transport & Logistics' },
-  { id: 'INTERNET', label: 'Internet & Communications' },
-  { id: 'MAINTENANCE', label: 'Maintenance & Repairs' },
-  { id: 'MARKETING', label: 'Marketing & Advertising' },
-  { id: 'SUPPLIES', label: 'Store Supplies & Consumables' },
-  { id: 'OTHER', label: 'General / Miscellaneous' },
-];
-
-const CUSTOM_CATEGORIES_KEY = 'omnibiz_custom_expense_categories';
+import {
+  CUSTOM_EXPENSE_CATEGORIES_MIGRATED_KEY,
+  readLocalCustomExpenseCategories,
+  sanitizeCustomExpenseCategories,
+  writeLocalCustomExpenseCategories,
+} from '../../utils/expenseCategories';
+import { CustomExpenseCategory } from '../../types';
 
 type PeriodFilter = 'today' | 'week' | 'month' | 'year' | 'custom' | 'all';
 
-interface CustomCategory {
-  id: string;
-  label: string;
-  isCustom: true;
-}
+type CustomCategory = CustomExpenseCategory;
 
 export const AdminExpenses: React.FC = () => {
   const {
@@ -62,6 +51,8 @@ export const AdminExpenses: React.FC = () => {
     expensesSubTab,
     setExpensesSubTab,
     expensesNavTick,
+    updateSettings,
+    refreshSettingsFromCloud,
   } = useApp();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
@@ -78,21 +69,18 @@ export const AdminExpenses: React.FC = () => {
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
 
-  // Custom Categories State
-  const [customCategories, setCustomCategories] = useState<CustomCategory[]>(() => {
-    try {
-      const stored = localStorage.getItem(CUSTOM_CATEGORIES_KEY);
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Custom Categories State (mirrored locally so instant refresh never flashes empty,
+  // and synced to cloud settings so categories survive reloads, logouts, and devices)
+  const [localFallbackCategories, setLocalFallbackCategories] = useState<CustomCategory[]>(() =>
+    readLocalCustomExpenseCategories()
+  );
+  const [isSavingCategory, setIsSavingCategory] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
   const [categoryError, setCategoryError] = useState('');
 
   // Form State
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<string>('ELECTRICITY');
+  const [category, setCategory] = useState<string>('');
   const [amount, setAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
   const [reference, setReference] = useState('');
@@ -100,10 +88,17 @@ export const AdminExpenses: React.FC = () => {
   const [expenseShopId, setExpenseShopId] = useState<string>('GENERAL');
   const [formError, setFormError] = useState('');
 
-  // All categories = default + custom
-  const allCategories = useMemo(() => {
-    return [...DEFAULT_EXPENSE_CATEGORIES, ...customCategories];
-  }, [customCategories]);
+  // Prefer cloud-synced categories once available; fall back to local cache before load
+  const cloudExpenseCategories = dbState.settings.customExpenseCategories;
+  const customCategories = useMemo<CustomCategory[]>(() => {
+    if (Array.isArray(cloudExpenseCategories)) {
+      return sanitizeCustomExpenseCategories(cloudExpenseCategories);
+    }
+    return localFallbackCategories;
+  }, [cloudExpenseCategories, localFallbackCategories]);
+
+  // All categories = user-created custom categories only
+  const allCategories = useMemo(() => customCategories, [customCategories]);
 
   const platformAdmin = currentUser ? isPlatformAdmin(currentUser) : false;
   const shopAdmin = currentUser ? isShopAdmin(currentUser) : false;
@@ -140,10 +135,84 @@ export const AdminExpenses: React.FC = () => {
 
   const settings = dbState.settings;
 
-  // Save custom categories to localStorage
-  const saveCustomCategories = (cats: CustomCategory[]) => {
-    setCustomCategories(cats);
-    localStorage.setItem(CUSTOM_CATEGORIES_KEY, JSON.stringify(cats));
+  // Load latest cloud settings on mount so categories stay fresh across refreshes/devices
+  useEffect(() => {
+    void refreshSettingsFromCloud();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep localStorage mirror in sync whenever cloud categories arrive/change
+  useEffect(() => {
+    if (Array.isArray(cloudExpenseCategories)) {
+      const clean = sanitizeCustomExpenseCategories(cloudExpenseCategories);
+      writeLocalCustomExpenseCategories(clean);
+      setLocalFallbackCategories(clean);
+    }
+  }, [cloudExpenseCategories]);
+
+  // One-time migration: push any pre-existing localStorage categories to cloud settings
+  useEffect(() => {
+    if (!canManageExpenseAdmin || !Array.isArray(cloudExpenseCategories)) return;
+    if (cloudExpenseCategories.length > 0) {
+      try {
+        window.localStorage.setItem(CUSTOM_EXPENSE_CATEGORIES_MIGRATED_KEY, '1');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    try {
+      if (window.localStorage.getItem(CUSTOM_EXPENSE_CATEGORIES_MIGRATED_KEY) === '1') return;
+    } catch {
+      return;
+    }
+    const legacyCats = readLocalCustomExpenseCategories();
+    if (legacyCats.length === 0) {
+      try {
+        window.localStorage.setItem(CUSTOM_EXPENSE_CATEGORIES_MIGRATED_KEY, '1');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    try {
+      window.localStorage.setItem(CUSTOM_EXPENSE_CATEGORIES_MIGRATED_KEY, '1');
+    } catch {
+      // ignore
+    }
+    void updateSettings({ customExpenseCategories: legacyCats });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canManageExpenseAdmin, cloudExpenseCategories]);
+
+  // Save custom categories to both local mirror and Cloudflare D1 settings
+  const saveCustomCategories = async (
+    nextCats: CustomCategory[]
+  ): Promise<{ success: boolean; error?: string }> => {
+    const clean = sanitizeCustomExpenseCategories(nextCats);
+    const previous = customCategories;
+
+    // Optimistic local mirror so refresh doesn't drop anything
+    setLocalFallbackCategories(clean);
+    writeLocalCustomExpenseCategories(clean);
+
+    try {
+      window.localStorage.setItem(CUSTOM_EXPENSE_CATEGORIES_MIGRATED_KEY, '1');
+    } catch {
+      // ignore
+    }
+
+    setIsSavingCategory(true);
+    const res = await updateSettings({ customExpenseCategories: clean });
+    setIsSavingCategory(false);
+
+    if (!res.success) {
+      // Revert local mirror if cloud commit failed
+      setLocalFallbackCategories(previous);
+      writeLocalCustomExpenseCategories(previous);
+      return { success: false, error: res.error || 'Failed to save category to cloud.' };
+    }
+
+    return { success: true };
   };
 
   // Compute date range
@@ -234,7 +303,7 @@ export const AdminExpenses: React.FC = () => {
   const openAddModal = () => {
     setEditingExpense(null);
     setTitle('');
-    setCategory('ELECTRICITY');
+    setCategory(customCategories[0]?.id || '');
     setAmount('');
     setPaymentMethod('CASH');
     setReference('');
@@ -281,6 +350,11 @@ export const AdminExpenses: React.FC = () => {
 
     if (!platformAdmin && (!expenseShopId || expenseShopId === 'GENERAL')) {
       setFormError('Please select your shop for this expense.');
+      return;
+    }
+
+    if (!category.trim()) {
+      setFormError('Please create and select an expense category first.');
       return;
     }
 
@@ -374,7 +448,8 @@ export const AdminExpenses: React.FC = () => {
   };
 
   // Category management functions
-  const handleCreateCategory = () => {
+  const handleCreateCategory = async () => {
+    if (isSavingCategory) return;
     setCategoryError('');
 
     if (!newCategoryName.trim()) {
@@ -402,12 +477,25 @@ export const AdminExpenses: React.FC = () => {
       isCustom: true,
     };
 
-    saveCustomCategories([...customCategories, newCat]);
+    const res = await saveCustomCategories([...customCategories, newCat]);
+    if (!res.success) {
+      setCategoryError(res.error || 'Could not save category. Please check your connection.');
+      addToast({
+        type: 'error',
+        title: 'Save Failed',
+        description: res.error || 'Could not save category to cloud.',
+      });
+      return;
+    }
+
+    if (!category) {
+      setCategory(newCat.id);
+    }
     setNewCategoryName('');
     addToast({
       type: 'success',
       title: 'Category Created',
-      description: `Custom category "${cleanName}" added.`,
+      description: `Category "${cleanName}" saved.`,
     });
   };
 
@@ -418,8 +506,9 @@ export const AdminExpenses: React.FC = () => {
     setIsCategoryModalOpen(true);
   };
 
-  const handleSaveEditedCategory = () => {
-    if (!editingCategory) return;
+  const handleSaveEditedCategory = async () => {
+    if (!editingCategory || isSavingCategory) return;
+    setCategoryError('');
 
     if (!newCategoryName.trim()) {
       setCategoryError('Category name is required.');
@@ -431,7 +520,17 @@ export const AdminExpenses: React.FC = () => {
       c.id === editingCategory.id ? { ...c, label: cleanName } : c
     );
 
-    saveCustomCategories(updatedCats);
+    const res = await saveCustomCategories(updatedCats);
+    if (!res.success) {
+      setCategoryError(res.error || 'Could not update category.');
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        description: res.error || 'Could not update category in cloud.',
+      });
+      return;
+    }
+
     setEditingCategory(null);
     setNewCategoryName('');
     setCategoryError('');
@@ -442,23 +541,34 @@ export const AdminExpenses: React.FC = () => {
     });
   };
 
-  const handleDeleteCategory = () => {
-    if (!deletingCategory) return;
+  const handleDeleteCategory = async () => {
+    if (!deletingCategory || isSavingCategory) return;
 
-    const updatedCats = customCategories.filter(c => c.id !== deletingCategory.id);
-    saveCustomCategories(updatedCats);
+    const target = deletingCategory;
+    const updatedCats = customCategories.filter(c => c.id !== target.id);
+    const res = await saveCustomCategories(updatedCats);
 
-    if (categoryFilter === deletingCategory.id) {
+    if (!res.success) {
+      addToast({
+        type: 'error',
+        title: 'Delete Failed',
+        description: res.error || 'Could not delete category from cloud.',
+      });
+      setDeletingCategory(null);
+      return;
+    }
+
+    if (categoryFilter === target.id) {
       setCategoryFilter('ALL');
     }
-    if (category === deletingCategory.id) {
-      setCategory('ELECTRICITY');
+    if (category === target.id) {
+      setCategory(updatedCats[0]?.id || '');
     }
 
     addToast({
       type: 'success',
       title: 'Category Deleted',
-      description: `Category "${deletingCategory.label}" removed.`,
+      description: `Category "${target.label}" removed.`,
     });
     setDeletingCategory(null);
   };
@@ -557,9 +667,9 @@ export const AdminExpenses: React.FC = () => {
             <span className="text-xs font-semibold uppercase tracking-wider">Categories</span>
             <Tag className="w-4 h-4 text-amber-400" />
           </div>
-          <div className="text-lg font-bold text-amber-300">{allCategories.length}</div>
+          <div className="text-lg font-bold text-amber-300">{customCategories.length}</div>
           <p className="text-[11px] text-slate-400 mt-1">
-            {customCategories.length} custom + {DEFAULT_EXPENSE_CATEGORIES.length} default
+            {customCategories.length === 1 ? 'Your created category' : 'Your created categories'}
           </p>
         </div>
       </div>
@@ -639,21 +749,12 @@ export const AdminExpenses: React.FC = () => {
             onChange={e => setCategoryFilter(e.target.value)}
             className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
           >
-            <option value="ALL">All Categories ({allCategories.length})</option>
-            {DEFAULT_EXPENSE_CATEGORIES.map(c => (
+            <option value="ALL">All Categories ({customCategories.length})</option>
+            {customCategories.map(c => (
               <option key={c.id} value={c.id}>
                 {c.label}
               </option>
             ))}
-            {customCategories.length > 0 && (
-              <optgroup label="Custom Categories">
-                {customCategories.map(c => (
-                  <option key={c.id} value={c.id}>
-                    {c.label}
-                  </option>
-                ))}
-              </optgroup>
-            )}
           </select>
 
           {(periodFilter !== 'today' || searchQuery || categoryFilter !== 'ALL') && (
@@ -838,26 +939,37 @@ export const AdminExpenses: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-slate-300 font-medium mb-1">Category</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-slate-300 font-medium">Category *</label>
+                    {canManageExpenseAdmin && customCategories.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={handleOpenCategoryModal}
+                        className="text-[10px] font-semibold text-amber-400 hover:text-amber-300"
+                      >
+                        + Create Category
+                      </button>
+                    )}
+                  </div>
                   <select
+                    required
                     value={category}
                     onChange={e => setCategory(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                   >
-                    {DEFAULT_EXPENSE_CATEGORIES.map(c => (
+                    {customCategories.length === 0 && !category && (
+                      <option value="">No categories yet — create one</option>
+                    )}
+                    {editingExpense &&
+                      category &&
+                      !customCategories.some(c => c.id === category) && (
+                        <option value={category}>{getCategoryLabel(category)}</option>
+                      )}
+                    {customCategories.map(c => (
                       <option key={c.id} value={c.id}>
                         {c.label}
                       </option>
                     ))}
-                    {customCategories.length > 0 && (
-                      <optgroup label="Custom Categories">
-                        {customCategories.map(c => (
-                          <option key={c.id} value={c.id}>
-                            {c.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
                   </select>
                 </div>
 
@@ -968,22 +1080,31 @@ export const AdminExpenses: React.FC = () => {
                   type="text"
                   value={newCategoryName}
                   onChange={e => setNewCategoryName(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void (editingCategory ? handleSaveEditedCategory() : handleCreateCategory());
+                    }
+                  }}
                   placeholder="e.g. Water Bills, Repairs..."
-                  className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  disabled={isSavingCategory}
+                  className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-amber-500 disabled:opacity-50"
                 />
                 <button
-                  onClick={editingCategory ? handleSaveEditedCategory : handleCreateCategory}
-                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition flex items-center gap-1"
+                  type="button"
+                  disabled={isSavingCategory}
+                  onClick={() => void (editingCategory ? handleSaveEditedCategory() : handleCreateCategory())}
+                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition flex items-center gap-1 disabled:opacity-50"
                 >
                   {editingCategory ? (
                     <>
                       <Save className="w-3.5 h-3.5" />
-                      Save
+                      {isSavingCategory ? 'Saving...' : 'Save'}
                     </>
                   ) : (
                     <>
                       <Plus className="w-3.5 h-3.5" />
-                      Add
+                      {isSavingCategory ? 'Saving...' : 'Add'}
                     </>
                   )}
                 </button>
@@ -1044,22 +1165,6 @@ export const AdminExpenses: React.FC = () => {
                 ))
               )}
             </div>
-
-            <div className="mt-5 space-y-2">
-              <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-                Default Categories ({DEFAULT_EXPENSE_CATEGORIES.length}) — Read Only
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {DEFAULT_EXPENSE_CATEGORIES.map(cat => (
-                  <div
-                    key={cat.id}
-                    className="p-2 rounded-lg bg-slate-950/60 border border-slate-800/60 text-[11px] text-slate-400"
-                  >
-                    {cat.label}
-                  </div>
-                ))}
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -1117,16 +1222,20 @@ export const AdminExpenses: React.FC = () => {
             </p>
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
               <button
+                type="button"
+                disabled={isSavingCategory}
                 onClick={() => setDeletingCategory(null)}
-                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                onClick={handleDeleteCategory}
-                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+                type="button"
+                disabled={isSavingCategory}
+                onClick={() => void handleDeleteCategory()}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold disabled:opacity-50"
               >
-                Delete Category
+                {isSavingCategory ? 'Deleting...' : 'Delete Category'}
               </button>
             </div>
           </div>

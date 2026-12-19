@@ -634,7 +634,7 @@ export const AdminSettings: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Turn <span className="text-slate-200 font-medium">OFF</span> to hide <span className="text-slate-200 font-medium">Gross Profit</span> figures on the Home dashboard in this browser while keeping <span className="text-slate-200 font-medium">Gross Sales</span> visible. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show it again.
+                  Turn <span className="text-slate-200 font-medium">OFF</span> to hide <span className="text-slate-200 font-medium">Gross Profit</span> and <span className="text-slate-200 font-medium">Net Bottom Line</span> on the Home dashboard in this browser while keeping <span className="text-slate-200 font-medium">Gross Sales</span> visible. Turn <span className="text-slate-200 font-medium">ON</span> anytime to show them again.
                 </p>
               </div>
             </div>
