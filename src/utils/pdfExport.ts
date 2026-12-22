@@ -2117,18 +2117,23 @@ export interface SoldProductsSummaryPdfMeta {
 function buildSoldProductsSummaryDoc(
   rows: SoldProductSummaryRow[],
   settings: BusinessSettings,
-  meta: SoldProductsSummaryPdfMeta
+  meta: SoldProductsSummaryPdfMeta,
+  mode: 'remained' | 'sold' = 'remained'
 ) {
+  const isSoldMode = mode === 'sold';
   const doc = createPdfBuilder();
 
   doc.drawBanner(
     settings,
-    'SOLD PRODUCTS SUMMARY',
+    isSoldMode ? 'SOLD PRODUCTS (SOLD QTY)' : 'SOLD PRODUCTS SUMMARY',
     `${meta.shopLabel} | ${meta.periodLabel}`,
     `Dates: ${meta.dateRangeText}`
   );
 
-  const totalRemainedUnits = rows.reduce((s, r) => s + (Number(r.totalRemained) || 0), 0);
+  const totalMetricUnits = rows.reduce(
+    (s, r) => s + (Number(isSoldMode ? r.totalSold : r.totalRemained) || 0),
+    0
+  );
 
   const y0 = doc.getY();
   doc.drawRect(doc.marginLeft, y0 - 40, doc.contentWidth, 44, [0.95, 0.97, 0.99]);
@@ -2156,17 +2161,17 @@ function buildSoldProductsSummaryDoc(
     [0.35, 0.4, 0.5]
   );
   doc.drawRightText(
-    `Total Remained Qty: ${Number(totalRemainedUnits.toFixed(3)).toLocaleString()}`,
+    `${isSoldMode ? 'Total Sold Qty' : 'Total Remained Qty'}: ${Number(totalMetricUnits.toFixed(3)).toLocaleString()}`,
     doc.pageWidth - doc.marginRight - 10,
     y0 - 20,
     8.8,
     true,
-    [0.15, 0.38, 0.72]
+    isSoldMode ? [0.06, 0.48, 0.32] : [0.15, 0.38, 0.72]
   );
   doc.advanceY(54);
 
-  const remainedColDividerX = doc.marginLeft + 264;
-  const remainedColTextX = remainedColDividerX + 10;
+  const qtyColDividerX = doc.marginLeft + 264;
+  const qtyColTextX = qtyColDividerX + 10;
   const writeColDividerX = doc.marginLeft + 378;
   const tableRightX = doc.pageWidth - doc.marginRight;
 
@@ -2174,12 +2179,19 @@ function buildSoldProductsSummaryDoc(
     const headerTop = doc.getY() + 3;
     const headerBottom = doc.getY() - 15;
     doc.drawRect(doc.marginLeft, headerBottom, doc.contentWidth, 18, [0.12, 0.16, 0.24]);
-    doc.drawLine(remainedColDividerX, headerBottom, remainedColDividerX, headerTop, 0.6, [0.3, 0.36, 0.46]);
+    doc.drawLine(qtyColDividerX, headerBottom, qtyColDividerX, headerTop, 0.6, [0.3, 0.36, 0.46]);
     doc.drawLine(writeColDividerX, headerBottom, writeColDividerX, headerTop, 0.6, [0.3, 0.36, 0.46]);
     const yH = doc.getY() - 9;
     doc.drawText('#', doc.marginLeft + 6, yH, 7.5, true, [1, 1, 1]);
     doc.drawText('PRODUCT NAME', doc.marginLeft + 28, yH, 7.5, true, [1, 1, 1]);
-    doc.drawText('REMAINED QUANTITY', remainedColTextX, yH, 7.5, true, [1, 1, 1]);
+    doc.drawText(
+      isSoldMode ? 'SOLD QUANTITY' : 'REMAINED QUANTITY',
+      qtyColTextX,
+      yH,
+      7.5,
+      true,
+      [1, 1, 1]
+    );
     doc.advanceY(22);
   };
 
@@ -2203,25 +2215,30 @@ function buildSoldProductsSummaryDoc(
       const y = doc.getY();
       const rowTop = y + 9;
       const unitSuffix = row.unit ? ` ${row.unit}` : '';
-      const remainedStr = `${Number((Number(row.totalRemained) || 0).toFixed(3))}${unitSuffix}`;
+      const qtyValue = Number(isSoldMode ? row.totalSold : row.totalRemained) || 0;
+      const qtyStr = `${Number(qtyValue.toFixed(3))}${unitSuffix}`;
 
       doc.drawText(String(idx + 1), doc.marginLeft + 6, y, 8, false, [0.4, 0.45, 0.55]);
       doc.drawText(truncate(row.productName || 'Unnamed Product', 42), doc.marginLeft + 28, y, 8.2, true);
       doc.drawText(
-        remainedStr,
-        remainedColTextX,
+        qtyStr,
+        qtyColTextX,
         y,
         8.4,
         true,
-        row.totalRemained <= 0 ? [0.75, 0.15, 0.22] : [0.15, 0.38, 0.72]
+        isSoldMode
+          ? [0.06, 0.48, 0.32]
+          : row.totalRemained <= 0
+            ? [0.75, 0.15, 0.22]
+            : [0.15, 0.38, 0.72]
       );
 
       doc.advanceY(15);
       const rowBottom = doc.getY() + 3;
       doc.drawLine(
-        remainedColDividerX,
+        qtyColDividerX,
         rowBottom,
-        remainedColDividerX,
+        qtyColDividerX,
         rowTop,
         0.5,
         [0.86, 0.89, 0.93]
@@ -2261,7 +2278,9 @@ function buildSoldProductsSummaryDoc(
         : `${meta.startDate}_to_${meta.endDate}`
       : new Date().toISOString().slice(0, 10);
   const cleanShop = (meta.shopLabel || 'all').toLowerCase().replace(/[^a-z0-9]+/g, '_');
-  const fileName = `sold_products_${meta.periodKey}_${cleanShop}_${dateTag}.pdf`;
+  const fileName = isSoldMode
+    ? `sold_products_qty_${meta.periodKey}_${cleanShop}_${dateTag}.pdf`
+    : `sold_products_${meta.periodKey}_${cleanShop}_${dateTag}.pdf`;
   return { doc, fileName };
 }
 
@@ -2271,7 +2290,7 @@ export async function downloadSoldProductsSummaryPdf(
   meta: SoldProductsSummaryPdfMeta
 ): Promise<boolean> {
   try {
-    const { doc, fileName } = buildSoldProductsSummaryDoc(rows, settings, meta);
+    const { doc, fileName } = buildSoldProductsSummaryDoc(rows, settings, meta, 'remained');
     return doc.download(fileName);
   } catch (err) {
     console.error('[pdfExport] downloadSoldProductsSummaryPdf failed:', err);
@@ -2285,13 +2304,44 @@ export async function printSoldProductsSummaryPdf(
   meta: SoldProductsSummaryPdfMeta
 ): Promise<PdfPrintResult> {
   try {
-    const { doc, fileName } = buildSoldProductsSummaryDoc(rows, settings, meta);
+    const { doc, fileName } = buildSoldProductsSummaryDoc(rows, settings, meta, 'remained');
     return await doc.print(fileName);
   } catch (err: any) {
     console.error('[pdfExport] printSoldProductsSummaryPdf failed:', err);
     return {
       ok: false,
       error: err?.message || 'Failed to prepare sold products summary for printing.',
+    };
+  }
+}
+
+export async function downloadSoldProductsSoldQtyPdf(
+  rows: SoldProductSummaryRow[],
+  settings: BusinessSettings,
+  meta: SoldProductsSummaryPdfMeta
+): Promise<boolean> {
+  try {
+    const { doc, fileName } = buildSoldProductsSummaryDoc(rows, settings, meta, 'sold');
+    return doc.download(fileName);
+  } catch (err) {
+    console.error('[pdfExport] downloadSoldProductsSoldQtyPdf failed:', err);
+    return false;
+  }
+}
+
+export async function printSoldProductsSoldQtyPdf(
+  rows: SoldProductSummaryRow[],
+  settings: BusinessSettings,
+  meta: SoldProductsSummaryPdfMeta
+): Promise<PdfPrintResult> {
+  try {
+    const { doc, fileName } = buildSoldProductsSummaryDoc(rows, settings, meta, 'sold');
+    return await doc.print(fileName);
+  } catch (err: any) {
+    console.error('[pdfExport] printSoldProductsSoldQtyPdf failed:', err);
+    return {
+      ok: false,
+      error: err?.message || 'Failed to prepare sold products sold quantity report for printing.',
     };
   }
 }

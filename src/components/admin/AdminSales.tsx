@@ -36,6 +36,8 @@ import {
   printSalesReportPdf,
   downloadSoldProductsSummaryPdf,
   printSoldProductsSummaryPdf,
+  downloadSoldProductsSoldQtyPdf,
+  printSoldProductsSoldQtyPdf,
   SoldProductSummaryRow,
 } from '../../utils/pdfExport';
 import {
@@ -189,6 +191,8 @@ export const AdminSales: React.FC = () => {
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [isDownloadingSoldProductsPdf, setIsDownloadingSoldProductsPdf] = useState(false);
   const [isPrintingSoldProductsPdf, setIsPrintingSoldProductsPdf] = useState(false);
+  const [isDownloadingSoldQtyPdf, setIsDownloadingSoldQtyPdf] = useState(false);
+  const [isPrintingSoldQtyPdf, setIsPrintingSoldQtyPdf] = useState(false);
   const [isPrintingEdits, setIsPrintingEdits] = useState(false);
   const [isDownloadingEditList, setIsDownloadingEditList] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -914,9 +918,12 @@ export const AdminSales: React.FC = () => {
           agg.set(key, {
             productName: fullName,
             totalRemained: getRemainingShopQty(item.productId),
+            totalSold: 0,
             unit: matchedProd?.unit,
           });
         }
+        const entry = agg.get(key)!;
+        entry.totalSold = Number(((entry.totalSold || 0) + qty).toFixed(3));
       }
     }
 
@@ -975,6 +982,47 @@ export const AdminSales: React.FC = () => {
       }
     } finally {
       setIsPrintingSoldProductsPdf(false);
+    }
+  };
+
+  const handleDownloadSoldQtyPdf = async () => {
+    if (isDownloadingSoldQtyPdf) return;
+    setIsDownloadingSoldQtyPdf(true);
+    try {
+      const ok = await downloadSoldProductsSoldQtyPdf(soldProductsSummaryRows, settings, buildSoldProductsPdfMeta());
+      if (ok) {
+        addToast({
+          type: 'success',
+          title: `Sold Quantity PDF Downloaded (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`,
+          description: `Exported ${soldProductsSummaryRows.length} unique sold product(s) with sold quantities.`,
+        });
+      } else {
+        addToast({ type: 'error', title: 'PDF Export Failed', description: 'Could not save Sold Products & Sold Quantity PDF.' });
+      }
+    } finally {
+      setIsDownloadingSoldQtyPdf(false);
+    }
+  };
+
+  const handlePrintSoldQtyPdf = async () => {
+    if (isPrintingSoldQtyPdf) return;
+    setIsPrintingSoldQtyPdf(true);
+    try {
+      const res = await printSoldProductsSoldQtyPdf(soldProductsSummaryRows, settings, buildSoldProductsPdfMeta());
+      if (res.ok) {
+        addToast({
+          type: 'success',
+          title: res.mode === 'fallback_download' ? 'Opened Sold Quantity PDF' : 'Print Dialog Opened',
+          description:
+            res.mode === 'fallback_download'
+              ? 'Use the printer icon in your PDF viewer to print.'
+              : `Ready to print ${soldProductsSummaryRows.length} unique sold product(s) with sold quantities.`,
+        });
+      } else {
+        addToast({ type: 'error', title: 'Print Failed', description: res.error || 'Could not print Sold Products & Sold Quantity.' });
+      }
+    } finally {
+      setIsPrintingSoldQtyPdf(false);
     }
   };
 
@@ -1661,6 +1709,42 @@ export const AdminSales: React.FC = () => {
               {isPrintingSoldProductsPdf
                 ? 'Printing Sold Products...'
                 : `Print Sold Products (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
+            </span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            id="sales-sold-qty-pdf-btn"
+            type="button"
+            onClick={handleDownloadSoldQtyPdf}
+            disabled={isDownloadingSoldQtyPdf}
+            className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-sky-600/20 hover:bg-sky-600 active:bg-sky-700 text-sky-300 hover:text-white border border-sky-500/40 text-xs font-semibold shadow transition disabled:opacity-50"
+          >
+            <Package className="w-3.5 h-3.5 shrink-0" />
+            {isDownloadingSoldQtyPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
+            <span className="truncate">
+              {isDownloadingSoldQtyPdf
+                ? 'Saving Sold Qty PDF...'
+                : `Sold Products & Qty PDF (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
+            </span>
+            <span className="px-1.5 py-0.5 rounded-full bg-sky-500/25 text-[10px] font-mono font-bold shrink-0">
+              {soldProductsSummaryRows.length}
+            </span>
+          </button>
+
+          <button
+            id="sales-sold-qty-print-btn"
+            type="button"
+            onClick={handlePrintSoldQtyPdf}
+            disabled={isPrintingSoldQtyPdf}
+            className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600 active:bg-indigo-700 text-indigo-300 hover:text-white border border-indigo-500/40 text-xs font-semibold shadow transition disabled:opacity-50"
+          >
+            {isPrintingSoldQtyPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Printer className="w-3.5 h-3.5 shrink-0" />}
+            <span className="truncate">
+              {isPrintingSoldQtyPdf
+                ? 'Printing Sold Qty...'
+                : `Print Sold Products & Qty (${isSearchingAllDates ? 'Search' : activePeriodMeta.shortLabel})`}
             </span>
           </button>
         </div>
