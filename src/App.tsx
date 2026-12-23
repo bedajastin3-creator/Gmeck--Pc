@@ -27,6 +27,7 @@ import { AdminDashboard } from './components/admin/AdminDashboard';
 import { AdminShops } from './components/admin/AdminShops';
 import { AdminStores } from './components/admin/AdminStores';
 import { AdminSales } from './components/admin/AdminSales';
+import { AdminSaleReturns } from './components/admin/AdminSaleReturns';
 import { AdminProducts } from './components/admin/AdminProducts';
 import { AdminInventory } from './components/admin/AdminInventory';
 import { AdminSellers } from './components/admin/AdminSellers';
@@ -170,6 +171,11 @@ const MainLayout: React.FC = () => {
             return <AdminSales />;
           }
           return <SellerDashboard />;
+        case 'sales_returns':
+          if (permissions.canEditSales || permissions.canDeleteSales || getShopAdminShopIds(currentUser).length > 0) {
+            return <AdminSaleReturns />;
+          }
+          return <SellerDashboard />;
         case 'inventory':
           // Only if seller has canManageInventory permission or Shop Admin access
           if (permissions.canManageInventory || hasAdminAccess(currentUser)) {
@@ -233,6 +239,8 @@ const MainLayout: React.FC = () => {
         return <AdminStores />;
       case 'sales':
         return <AdminSales />;
+      case 'sales_returns':
+        return <AdminSaleReturns />;
       case 'products':
         return <AdminProducts />;
       case 'inventory':

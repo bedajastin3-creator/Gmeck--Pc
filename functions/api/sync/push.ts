@@ -169,6 +169,10 @@ async function processOperation(db: any, op: any) {
     case 'VOID_SALE':
       await voidSale(db, payload);
       break;
+    case 'CREATE_SALE_RETURN': {
+      const extra = await createSaleReturn(db, payload);
+      return { entityType: op.entityType, entityId: op.entityId, ...(extra || {}) };
+    }
 
     case 'CREATE_PURCHASE': {
       const extra = await createPurchase(db, payload);
@@ -311,6 +315,20 @@ async function deleteShop(db: any, payload: any) {
     .prepare('DELETE FROM purchases WHERE shop_id = ?')
     .bind(payload.id)
     .run();
+  try {
+    await db
+      .prepare(
+        'DELETE FROM sale_return_items WHERE return_id IN (SELECT id FROM sale_returns WHERE shop_id = ?)'
+      )
+      .bind(payload.id)
+      .run();
+    await db
+      .prepare('DELETE FROM sale_returns WHERE shop_id = ?')
+      .bind(payload.id)
+      .run();
+  } catch {
+    // Ignore if sale_returns tables are absent
+  }
   try {
     await db
       .prepare(
@@ -1994,6 +2012,504 @@ async function voidSale(db: any, payload: any) {
       saleId
     )
     .run();
+}
+
+let saleReturnSchemaReady = false;
+
+async function ensureSaleReturnsSchema(db: any): Promise<void> {
+  if (saleReturnSchemaReady) return;
+  try {
+    await db
+      .prepare(
+        `
+        CREATE TABLE IF NOT EXISTS sale_returns (
+          id TEXT PRIMARY KEY,
+          return_number TEXT NOT NULL,
+          sale_id TEXT NOT NULL,
+          receipt_number TEXT,
+          shop_id TEXT NOT NULL,
+          shop_name TEXT,
+          seller_id TEXT,
+          seller_name TEXT,
+          return_type TEXT NOT NULL DEFAULT 'PARTIAL',
+          payment_method TEXT,
+          total_return_qty REAL DEFAULT 0,
+          total_return_amount REAL DEFAULT 0,
+          total_cost_value REAL DEFAULT 0,
+          total_profit_reversed REAL DEFAULT 0,
+          reason TEXT,
+          returned_by_user_id TEXT,
+          returned_by_name TEXT,
+          return_date TEXT,
+          created_at TEXT NOT NULL,
+          last_synced_at TEXT
+        )
+      `
+      )
+      .run();
+
+    await db
+      .prepare(
+        `
+        CREATE TABLE IF NOT EXISTS sale_return_items (
+          id TEXT PRIMARY KEY,
+          return_id TEXT NOT NULL,
+          sale_item_id TEXT,
+          product_id TEXT NOT NULL,
+          product_name TEXT,
+          sku TEXT,
+          original_qty REAL DEFAULT 0,
+          return_qty REAL DEFAULT 0,
+          remaining_qty REAL DEFAULT 0,
+          unit_price REAL DEFAULT 0,
+          purchase_price REAL DEFAULT 0,
+          discount_share REAL DEFAULT 0,
+          return_total REAL DEFAULT 0
+        )
+      `
+      )
+      .run();
+    saleReturnSchemaReady = true;
+  } catch (err) {
+    console.warn('[Push] ensureSaleReturnsSchema warning:', err);
+  }
+}
+
+async function createSaleReturn(db: any, ret: any) {
+  if (!ret?.id || !ret?.saleId) {
+    throw new Error('Invalid sale return payload: missing id or saleId.');
+  }
+  const cleanReason = String(ret.reason || '').trim();
+  if (!cleanReason) {
+    throw new Error('A return reason is required.');
+  }
+
+  await ensureSaleReturnsSchema(db);
+  const nowIso = new Date().toISOString();
+  const createdAt = ret.createdAt || nowIso;
+
+  // Idempotency guard so retries never double-restore stock
+  const existingRet = await db
+    .prepare('SELECT id FROM sale_returns WHERE id = ?')
+    .bind(ret.id)
+    .first();
+  if (existingRet) {
+    return {};
+  }
+
+  const existingSale = await db
+    .prepare('SELECT * FROM sales WHERE id = ?')
+    .bind(ret.saleId)
+    .first();
+  if (!existingSale) {
+    throw new Error('Original sale was not found in database.');
+  }
+  if (existingSale.status === 'VOIDED') {
+    throw new Error('This sale has already been voided or fully returned.');
+  }
+
+  const dbItemsRes = await db
+    .prepare('SELECT * FROM sale_items WHERE sale_id = ?')
+    .bind(ret.saleId)
+    .all();
+  const dbItems: any[] = dbItemsRes?.results || [];
+  if (dbItems.length === 0) {
+    throw new Error('No line items found for this sale.');
+  }
+
+  const requestedItems: any[] = Array.isArray(ret.items) ? ret.items : [];
+  if (requestedItems.length === 0) {
+    throw new Error('Select at least one product to return.');
+  }
+
+  const reqBySaleItemId = new Map<string, number>();
+  const reqByProductId = new Map<string, number>();
+  for (const rItem of requestedItems) {
+    const qty = Number(rItem?.returnQty || 0);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    if (rItem.saleItemId) {
+      reqBySaleItemId.set(
+        String(rItem.saleItemId),
+        Number(((reqBySaleItemId.get(String(rItem.saleItemId)) || 0) + qty).toFixed(4))
+      );
+    } else if (rItem.productId) {
+      reqByProductId.set(
+        String(rItem.productId),
+        Number(((reqByProductId.get(String(rItem.productId)) || 0) + qty).toFixed(4))
+      );
+    }
+  }
+
+  const returnItemsToInsert: any[] = [];
+  const remainingSaleItems: any[] = [];
+  let totalReturnQty = 0;
+  let totalReturnItemSubtotal = 0;
+  let totalReturnCost = 0;
+  let remainingSubtotal = 0;
+  let remainingCost = 0;
+
+  for (const dbItem of dbItems) {
+    const originalQty = Number(dbItem.quantity || 0);
+    if (originalQty <= 0) continue;
+
+    let rawReturnQty = 0;
+    if (reqBySaleItemId.has(String(dbItem.id))) {
+      rawReturnQty = reqBySaleItemId.get(String(dbItem.id)) || 0;
+      reqBySaleItemId.delete(String(dbItem.id));
+    } else if (reqByProductId.has(String(dbItem.product_id))) {
+      const pool = reqByProductId.get(String(dbItem.product_id)) || 0;
+      rawReturnQty = Math.min(pool, originalQty);
+      const leftover = Number((pool - rawReturnQty).toFixed(4));
+      if (leftover > 0.0001) {
+        reqByProductId.set(String(dbItem.product_id), leftover);
+      } else {
+        reqByProductId.delete(String(dbItem.product_id));
+      }
+    }
+
+    if (rawReturnQty > originalQty + 0.0001) {
+      throw new Error(
+        `Return quantity (${rawReturnQty}) for "${dbItem.product_name || 'Product'}" exceeds sold quantity (${originalQty}).`
+      );
+    }
+
+    const returnQty = Number(Math.min(rawReturnQty, originalQty).toFixed(4));
+    const remainingQty = Math.max(0, Number((originalQty - returnQty).toFixed(4)));
+    const unitPrice = Number(dbItem.unit_price || 0);
+    const purchasePrice = Number(dbItem.purchase_price || 0);
+    const origDiscount = Number(dbItem.discount || 0);
+
+    if (returnQty > 0) {
+      const discountShare =
+        originalQty > 0 ? Number(((origDiscount * returnQty) / originalQty).toFixed(2)) : 0;
+      const returnTotal = Math.max(0, Number((returnQty * unitPrice - discountShare).toFixed(2)));
+      const costValue = Number((returnQty * purchasePrice).toFixed(2));
+
+      totalReturnQty = Number((totalReturnQty + returnQty).toFixed(4));
+      totalReturnItemSubtotal = Number((totalReturnItemSubtotal + returnTotal).toFixed(2));
+      totalReturnCost = Number((totalReturnCost + costValue).toFixed(2));
+
+      returnItemsToInsert.push({
+        id: crypto.randomUUID(),
+        saleItemId: dbItem.id,
+        productId: dbItem.product_id,
+        productName: dbItem.product_name || 'Product',
+        sku: dbItem.sku || '',
+        originalQty,
+        returnQty,
+        remainingQty,
+        unitPrice,
+        purchasePrice,
+        discountShare,
+        returnTotal,
+      });
+    }
+
+    if (remainingQty > 0.0001) {
+      const remDiscount =
+        originalQty > 0 ? Number(((origDiscount * remainingQty) / originalQty).toFixed(2)) : 0;
+      const remTotal = Math.max(0, Number((remainingQty * unitPrice - remDiscount).toFixed(2)));
+      remainingSubtotal = Number((remainingSubtotal + remTotal).toFixed(2));
+      remainingCost = Number((remainingCost + remainingQty * purchasePrice).toFixed(2));
+
+      remainingSaleItems.push({
+        ...dbItem,
+        quantity: remainingQty,
+        discount: remDiscount,
+        total: remTotal,
+      });
+    }
+  }
+
+  if (returnItemsToInsert.length === 0 || totalReturnQty <= 0) {
+    throw new Error('No matching sale items were found for the requested return quantities.');
+  }
+
+  const isFullReturn = remainingSaleItems.length === 0;
+  const oldSubtotal = Number(existingSale.subtotal || 0);
+  const oldOrderDiscount = Number(existingSale.discount || 0);
+  const oldTotal = Number(existingSale.total || 0);
+  const oldGrossProfit = Number(existingSale.gross_profit || 0);
+  const oldCostOfGoods = Number(existingSale.cost_of_goods || 0);
+
+  let finalRefundAmount = totalReturnItemSubtotal;
+  let finalCostValue = totalReturnCost;
+  let finalProfitReversed = 0;
+  let newOrderDiscount = 0;
+  let newTotal = 0;
+  let newGrossProfit = 0;
+
+  if (isFullReturn) {
+    finalRefundAmount = Number(oldTotal.toFixed(2));
+    finalCostValue = Number(oldCostOfGoods.toFixed(2));
+    finalProfitReversed = Number(oldGrossProfit.toFixed(2));
+  } else {
+    newOrderDiscount =
+      oldSubtotal > 0
+        ? Math.min(remainingSubtotal, Number(((oldOrderDiscount * remainingSubtotal) / oldSubtotal).toFixed(2)))
+        : 0;
+    newTotal = Number(Math.max(0, remainingSubtotal - newOrderDiscount).toFixed(2));
+    newGrossProfit = Number((newTotal - remainingCost).toFixed(2));
+    finalRefundAmount = Number(Math.max(0, oldTotal - newTotal).toFixed(2));
+    finalCostValue = Number(Math.max(0, oldCostOfGoods - remainingCost).toFixed(2));
+    finalProfitReversed = Number((oldGrossProfit - newGrossProfit).toFixed(2));
+  }
+
+  const returnType = isFullReturn ? 'FULL' : 'PARTIAL';
+  const returnNumber = String(ret.returnNumber || `SR-${createdAt.slice(0, 10).replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`);
+  const returnDate =
+    typeof ret.returnDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ret.returnDate)
+      ? ret.returnDate
+      : createdAt.slice(0, 10);
+  const returnedByUserId = String(ret.returnedByUserId || 'system');
+  const returnedByName = String(ret.returnedByName || 'Admin');
+  const paymentMethod = String(ret.paymentMethod || existingSale.payment_method || 'CASH');
+
+  // Insert sale_returns header (20 columns, 20 placeholders)
+  await db
+    .prepare(
+      `
+      INSERT INTO sale_returns (
+        id, return_number, sale_id, receipt_number, shop_id, shop_name,
+        seller_id, seller_name, return_type, payment_method,
+        total_return_qty, total_return_amount, total_cost_value, total_profit_reversed,
+        reason, returned_by_user_id, returned_by_name, return_date, created_at, last_synced_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `
+    )
+    .bind(
+      ret.id,
+      returnNumber,
+      existingSale.id,
+      existingSale.receipt_number || '',
+      existingSale.shop_id || '',
+      existingSale.shop_name || null,
+      existingSale.seller_id || null,
+      existingSale.seller_name || null,
+      returnType,
+      paymentMethod,
+      totalReturnQty,
+      finalRefundAmount,
+      finalCostValue,
+      finalProfitReversed,
+      cleanReason,
+      returnedByUserId,
+      returnedByName,
+      returnDate,
+      createdAt,
+      nowIso
+    )
+    .run();
+
+  // Insert sale_return_items + restore stock atomically
+  const runningStock = new Map<string, number>();
+  const touchedProductIds: string[] = [];
+  const syncedMovements: any[] = [];
+
+  for (let idx = 0; idx < returnItemsToInsert.length; idx++) {
+    const rItem = returnItemsToInsert[idx];
+    // 13 columns, 13 placeholders
+    await db
+      .prepare(
+        `
+        INSERT INTO sale_return_items (
+          id, return_id, sale_item_id, product_id, product_name, sku,
+          original_qty, return_qty, remaining_qty, unit_price, purchase_price,
+          discount_share, return_total
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+      `
+      )
+      .bind(
+        rItem.id,
+        ret.id,
+        rItem.saleItemId || null,
+        rItem.productId,
+        rItem.productName,
+        rItem.sku || null,
+        rItem.originalQty,
+        rItem.returnQty,
+        rItem.remainingQty,
+        rItem.unitPrice,
+        rItem.purchasePrice,
+        rItem.discountShare,
+        rItem.returnTotal
+      )
+      .run();
+
+    if (rItem.productId && rItem.returnQty > 0) {
+      let prevQty: number;
+      if (runningStock.has(rItem.productId)) {
+        prevQty = runningStock.get(rItem.productId)!;
+      } else {
+        const prodRow = await db
+          .prepare('SELECT current_stock, name, shop_id FROM products WHERE id = ?')
+          .bind(rItem.productId)
+          .first();
+        if (!prodRow) continue;
+        prevQty = Number(prodRow.current_stock ?? 0);
+      }
+
+      const nextQty = Number((prevQty + rItem.returnQty).toFixed(4));
+      runningStock.set(rItem.productId, nextQty);
+      if (!touchedProductIds.includes(rItem.productId)) {
+        touchedProductIds.push(rItem.productId);
+      }
+
+      await db
+        .prepare('UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?')
+        .bind(nextQty, nowIso, rItem.productId)
+        .run();
+
+      await syncShopFloorStoreStocksMap(
+        db,
+        rItem.productId,
+        existingSale.shop_id,
+        nextQty,
+        nowIso
+      );
+
+      const mov = {
+        id: `sr-mov-${ret.id}-${rItem.saleItemId || rItem.productId}-${idx}`,
+        shopId: existingSale.shop_id || '',
+        shopName: existingSale.shop_name || null,
+        productId: rItem.productId,
+        productName: rItem.productName,
+        previousQty: prevQty,
+        changeQty: rItem.returnQty,
+        newQty: nextQty,
+        type: 'RETURN',
+        reason: `Sale Return ${returnNumber} (${returnType === 'FULL' ? 'Full' : 'Partial'} • #${existingSale.receipt_number || existingSale.id}): ${cleanReason}`,
+        costValue: Number((rItem.returnQty * rItem.purchasePrice).toFixed(2)),
+        referenceId: existingSale.id,
+        userId: returnedByUserId,
+        userName: returnedByName,
+        createdAt,
+      };
+      await insertMovementOnly(db, mov);
+      syncedMovements.push(mov);
+    }
+  }
+
+  // Update sale & sale_items
+  const returnNote = `\n[Sale Return ${returnNumber} (${returnType}) by ${returnedByName}: ${totalReturnQty} unit(s), Refund ${finalRefundAmount} - ${cleanReason}]`;
+  const nextNotes = `${existingSale.notes || ''}${returnNote}`;
+
+  if (isFullReturn) {
+    await db
+      .prepare(
+        `
+        UPDATE sales SET
+          status = 'VOIDED',
+          void_reason = ?,
+          voided_at = ?,
+          voided_by = ?,
+          notes = ?,
+          updated_at = ?
+        WHERE id = ?
+      `
+      )
+      .bind(
+        `Full Sale Return ${returnNumber}: ${cleanReason}`,
+        createdAt,
+        returnedByName,
+        nextNotes,
+        nowIso,
+        existingSale.id
+      )
+      .run();
+  } else {
+    await db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(existingSale.id).run();
+    for (const rem of remainingSaleItems) {
+      await db
+        .prepare(
+          `
+          INSERT INTO sale_items (
+            id, sale_id, shop_id, product_id, product_name, sku,
+            unit_price, purchase_price, quantity, discount, total,
+            reference_price, reference_type
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO NOTHING
+        `
+        )
+        .bind(
+          rem.id || crypto.randomUUID(),
+          existingSale.id,
+          rem.shop_id || existingSale.shop_id,
+          rem.product_id,
+          rem.product_name,
+          rem.sku,
+          Number(rem.unit_price || 0),
+          Number(rem.purchase_price || 0),
+          Number(rem.quantity || 0),
+          Number(rem.discount || 0),
+          Number(rem.total || 0),
+          rem.reference_price ?? null,
+          rem.reference_type ?? null
+        )
+        .run();
+    }
+
+    await db
+      .prepare(
+        `
+        UPDATE sales SET
+          subtotal = ?,
+          discount = ?,
+          total = ?,
+          cost_of_goods = ?,
+          gross_profit = ?,
+          amount_received = ?,
+          notes = ?,
+          updated_at = ?
+        WHERE id = ?
+      `
+      )
+      .bind(
+        remainingSubtotal,
+        newOrderDiscount,
+        newTotal,
+        Number(remainingCost.toFixed(2)),
+        newGrossProfit,
+        newTotal,
+        nextNotes,
+        nowIso,
+        existingSale.id
+      )
+      .run();
+  }
+
+  const syncedProducts = await fetchProductsSnapshotByIds(db, touchedProductIds);
+  const syncedSale = await db
+    .prepare('SELECT * FROM sales WHERE id = ?')
+    .bind(existingSale.id)
+    .first();
+  const syncedSaleItemsRes = await db
+    .prepare('SELECT * FROM sale_items WHERE sale_id = ?')
+    .bind(existingSale.id)
+    .all();
+
+  const syncedSaleReturn = await db
+    .prepare('SELECT * FROM sale_returns WHERE id = ?')
+    .bind(ret.id)
+    .first();
+  const syncedSaleReturnItemsRes = await db
+    .prepare('SELECT * FROM sale_return_items WHERE return_id = ?')
+    .bind(ret.id)
+    .all();
+
+  return {
+    syncedProducts,
+    syncedSale,
+    syncedSaleItems: syncedSaleItemsRes?.results || [],
+    syncedMovements,
+    syncedSaleReturn,
+    syncedSaleReturnItems: syncedSaleReturnItemsRes?.results || [],
+  };
 }
 
 // ──────────────────────────────────────────────────────────

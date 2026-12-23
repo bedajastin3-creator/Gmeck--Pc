@@ -21,6 +21,7 @@ const PERSISTENT_KEYS = [
   'sales',
   'purchases',
   'purchaseReturns',
+  'saleReturns',
   'expenses',
   'movements',
   'settings',
@@ -470,6 +471,7 @@ export class PersistentCacheService {
       (s.sales?.length || 0) +
       (s.purchases?.length || 0) +
       (s.purchaseReturns?.length || 0) +
+      (s.saleReturns?.length || 0) +
       (s.expenses?.length || 0) +
       (s.movements?.length || 0) +
       (s.debts?.length || 0) +

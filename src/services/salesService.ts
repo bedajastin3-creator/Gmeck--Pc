@@ -1,7 +1,19 @@
 import { db } from '../db/storage';
-import { Sale, SaleItem, PaymentMethod, User, SaleEditRequest } from '../types';
+import {
+  Sale,
+  SaleItem,
+  SaleReturn,
+  SaleReturnItem,
+  PaymentMethod,
+  User,
+  SaleEditRequest,
+} from '../types';
 import { generateUUID } from '../utils/crypto';
-import { generateReceiptNumber, formatDateTime } from '../utils/formatters';
+import {
+  generateReceiptNumber,
+  generateSaleReturnNumber,
+  formatDateTime,
+} from '../utils/formatters';
 import { NotificationService } from './notificationService';
 import { CloudflareApi } from './cloudflareApi';
 import { CloudOperation, SyncService } from './syncService';
@@ -430,6 +442,415 @@ export class SalesService {
     });
 
     return { success: true };
+  }
+
+  /**
+   * Process a full or partial (single-unit / multi-item) sales return.
+   * Atomically creates the sale return record on Cloudflare D1, restores stock,
+   * records RETURN inventory movements, and updates or voids the original sale.
+   */
+  public static async returnSaleItems(
+    params: {
+      saleId: string;
+      selections: Array<{ saleItemId?: string; productId: string; returnQty: number }>;
+      reason: string;
+      paymentMethod?: PaymentMethod;
+    },
+    currentUser: User
+  ): Promise<{ success: boolean; saleReturn?: SaleReturn; error?: string }> {
+    const canReturn =
+      isPlatformAdmin(currentUser) ||
+      hasAdminAccess(currentUser) ||
+      Boolean(currentUser.permissions?.canDeleteSales) ||
+      Boolean(currentUser.permissions?.canEditSales);
+    if (!canReturn) {
+      return {
+        success: false,
+        error: 'Permission Denied: You do not have permission to process sales returns.',
+      };
+    }
+
+    const cleanReason = params.reason?.trim();
+    if (!cleanReason) {
+      return { success: false, error: 'Please provide a reason for this return.' };
+    }
+
+    const sales = db.getSales();
+    const saleIndex = sales.findIndex(s => s.id === params.saleId);
+    if (saleIndex === -1) {
+      return { success: false, error: 'Sale record not found.' };
+    }
+    const targetSale = sales[saleIndex];
+
+    if (!isPlatformAdmin(currentUser)) {
+      const managedIds = getShopAdminShopIds(currentUser);
+      const allowedIds = managedIds.length > 0 ? managedIds : currentUser.assignedShopIds || [];
+      if (!allowedIds.includes(targetSale.shopId)) {
+        return {
+          success: false,
+          error: 'Permission Denied: You can only return sales inside your managed shops.',
+        };
+      }
+    }
+
+    if (targetSale.status === 'VOIDED') {
+      return { success: false, error: 'This sale has already been voided or fully returned.' };
+    }
+
+    const saleItems = targetSale.items || [];
+    if (saleItems.length === 0) {
+      return { success: false, error: 'This sale has no line items to return.' };
+    }
+
+    if (!params.selections || params.selections.length === 0) {
+      return { success: false, error: 'Select at least one product quantity to return.' };
+    }
+
+    const reqByItemId = new Map<string, number>();
+    const reqByProductId = new Map<string, number>();
+    for (const sel of params.selections) {
+      const qty = Number(sel.returnQty);
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      if (sel.saleItemId) {
+        reqByItemId.set(
+          sel.saleItemId,
+          Number(((reqByItemId.get(sel.saleItemId) || 0) + qty).toFixed(4))
+        );
+      } else if (sel.productId) {
+        reqByProductId.set(
+          sel.productId,
+          Number(((reqByProductId.get(sel.productId) || 0) + qty).toFixed(4))
+        );
+      }
+    }
+
+    if (reqByItemId.size === 0 && reqByProductId.size === 0) {
+      return { success: false, error: 'Return quantity must be greater than 0.' };
+    }
+
+    const returnItems: SaleReturnItem[] = [];
+    const remainingSaleItems: SaleItem[] = [];
+    let totalReturnQty = 0;
+    let totalReturnItemSubtotal = 0;
+    let totalReturnCost = 0;
+    let remainingSubtotal = 0;
+    let remainingCost = 0;
+
+    for (const item of saleItems) {
+      const originalQty = Number(item.quantity || 0);
+      if (originalQty <= 0) continue;
+
+      let requestedQty = 0;
+      if (reqByItemId.has(item.id)) {
+        requestedQty = reqByItemId.get(item.id) || 0;
+        reqByItemId.delete(item.id);
+      } else if (reqByProductId.has(item.productId)) {
+        const pool = reqByProductId.get(item.productId) || 0;
+        requestedQty = Math.min(pool, originalQty);
+        const leftover = Number((pool - requestedQty).toFixed(4));
+        if (leftover > 0.0001) {
+          reqByProductId.set(item.productId, leftover);
+        } else {
+          reqByProductId.delete(item.productId);
+        }
+      }
+
+      if (requestedQty > originalQty + 0.0001) {
+        return {
+          success: false,
+          error: `Return quantity (${requestedQty}) for "${item.productName}" exceeds sold quantity (${originalQty}).`,
+        };
+      }
+
+      const returnQty = Number(Math.min(requestedQty, originalQty).toFixed(4));
+      const remainingQty = Math.max(0, Number((originalQty - returnQty).toFixed(4)));
+      const unitPrice = Number(item.unitPrice || 0);
+      const purchasePrice = Number(item.purchasePrice || 0);
+      const origDiscount = Number(item.discount || 0);
+
+      if (returnQty > 0) {
+        const discountShare =
+          originalQty > 0 ? Number(((origDiscount * returnQty) / originalQty).toFixed(2)) : 0;
+        const returnTotal = Math.max(0, Number((returnQty * unitPrice - discountShare).toFixed(2)));
+        const costVal = Number((returnQty * purchasePrice).toFixed(2));
+
+        totalReturnQty = Number((totalReturnQty + returnQty).toFixed(4));
+        totalReturnItemSubtotal = Number((totalReturnItemSubtotal + returnTotal).toFixed(2));
+        totalReturnCost = Number((totalReturnCost + costVal).toFixed(2));
+
+        returnItems.push({
+          id: generateUUID(),
+          saleItemId: item.id,
+          productId: item.productId,
+          productName: item.productName,
+          sku: item.sku,
+          originalQty,
+          returnQty,
+          remainingQty,
+          unitPrice,
+          purchasePrice,
+          discountShare,
+          returnTotal,
+        });
+      }
+
+      if (remainingQty > 0.0001) {
+        const remDiscount =
+          originalQty > 0 ? Number(((origDiscount * remainingQty) / originalQty).toFixed(2)) : 0;
+        const remTotal = Math.max(0, Number((remainingQty * unitPrice - remDiscount).toFixed(2)));
+        remainingSubtotal = Number((remainingSubtotal + remTotal).toFixed(2));
+        remainingCost = Number((remainingCost + remainingQty * purchasePrice).toFixed(2));
+
+        remainingSaleItems.push({
+          ...item,
+          quantity: remainingQty,
+          discount: remDiscount,
+          total: remTotal,
+        });
+      }
+    }
+
+    if (returnItems.length === 0 || totalReturnQty <= 0) {
+      return { success: false, error: 'No matching sale line items selected to return.' };
+    }
+
+    const isFullReturn = remainingSaleItems.length === 0;
+    const oldSubtotal = Number(targetSale.subtotal || 0);
+    const oldOrderDiscount = Number(targetSale.discount || 0);
+    const oldTotal = Number(targetSale.total || 0);
+    const oldGrossProfit = Number(targetSale.grossProfit || 0);
+    const oldCostOfGoods = Number(targetSale.costOfGoods || 0);
+
+    let finalRefundAmount = totalReturnItemSubtotal;
+    let finalCostValue = totalReturnCost;
+    let finalProfitReversed = 0;
+    let newOrderDiscount = 0;
+    let newTotal = 0;
+    let newGrossProfit = 0;
+
+    if (isFullReturn) {
+      finalRefundAmount = Number(oldTotal.toFixed(2));
+      finalCostValue = Number(oldCostOfGoods.toFixed(2));
+      finalProfitReversed = Number(oldGrossProfit.toFixed(2));
+    } else {
+      newOrderDiscount =
+        oldSubtotal > 0
+          ? Math.min(
+              remainingSubtotal,
+              Number(((oldOrderDiscount * remainingSubtotal) / oldSubtotal).toFixed(2))
+            )
+          : 0;
+      newTotal = Number(Math.max(0, remainingSubtotal - newOrderDiscount).toFixed(2));
+      newGrossProfit = Number((newTotal - remainingCost).toFixed(2));
+      finalRefundAmount = Number(Math.max(0, oldTotal - newTotal).toFixed(2));
+      finalCostValue = Number(Math.max(0, oldCostOfGoods - remainingCost).toFixed(2));
+      finalProfitReversed = Number((oldGrossProfit - newGrossProfit).toFixed(2));
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const returnDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const returnNumber = generateSaleReturnNumber();
+    const paymentMethod = params.paymentMethod || targetSale.paymentMethod;
+
+    const saleReturn: SaleReturn = {
+      id: generateUUID(),
+      returnNumber,
+      saleId: targetSale.id,
+      receiptNumber: targetSale.receiptNumber,
+      shopId: targetSale.shopId,
+      shopName: targetSale.shopName,
+      sellerId: targetSale.sellerId,
+      sellerName: targetSale.sellerName,
+      returnType: isFullReturn ? 'FULL' : 'PARTIAL',
+      paymentMethod,
+      items: returnItems,
+      totalReturnQty,
+      totalReturnAmount: finalRefundAmount,
+      totalCostValue: finalCostValue,
+      totalProfitReversed: finalProfitReversed,
+      reason: cleanReason,
+      returnedByUserId: currentUser.id,
+      returnedByName: currentUser.name,
+      returnDate,
+      createdAt: nowIso,
+    };
+
+    const commit = await SyncService.commitOperation({
+      operation: 'CREATE_SALE_RETURN',
+      entityType: 'SALE_RETURN',
+      entityId: saleReturn.id,
+      payload: saleReturn,
+    });
+
+    if (!commit.success) {
+      return { success: false, error: commit.error || CloudflareApi.OFFLINE_ERROR_MESSAGE };
+    }
+
+    const reconciled = SyncService.reconcileSaleReturnPushResult(commit.result);
+
+    // Fallback local updates in case server response omitted any snapshot
+    if (!reconciled.reconciledProducts) {
+      const nextProducts = [...db.getProducts()];
+      for (const rItem of returnItems) {
+        const prodIdx = nextProducts.findIndex(
+          p => p.id === rItem.productId && p.shopId === targetSale.shopId
+        );
+        if (prodIdx !== -1) {
+          const prod = nextProducts[prodIdx];
+          nextProducts[prodIdx] = {
+            ...prod,
+            currentStock: Number((Number(prod.currentStock || 0) + rItem.returnQty).toFixed(4)),
+            updatedAt: nowIso,
+          };
+        }
+      }
+      db.saveProducts(nextProducts);
+    }
+
+    if (!reconciled.reconciledMovements) {
+      const productsNow = db.getProducts();
+      const movs = returnItems.map((rItem, idx) => {
+        const prod = productsNow.find(p => p.id === rItem.productId);
+        const newQty = Number(prod?.currentStock || 0);
+        return {
+          id: `sr-mov-${saleReturn.id}-${rItem.saleItemId || rItem.productId}-${idx}`,
+          shopId: targetSale.shopId,
+          shopName: targetSale.shopName,
+          productId: rItem.productId,
+          productName: rItem.productName,
+          previousQty: Math.max(0, Number((newQty - rItem.returnQty).toFixed(4))),
+          changeQty: rItem.returnQty,
+          newQty,
+          type: 'RETURN' as const,
+          reason: `Sale Return ${returnNumber} (${isFullReturn ? 'Full' : 'Partial'} • #${targetSale.receiptNumber}): ${cleanReason}`,
+          costValue: Number((rItem.returnQty * rItem.purchasePrice).toFixed(2)),
+          referenceId: targetSale.id,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          createdAt: nowIso,
+        };
+      });
+      db.saveMovements([...movs, ...db.getMovements()]);
+    }
+
+    if (!reconciled.reconciledSale) {
+      const returnNote = `\n[Sale Return ${returnNumber} (${isFullReturn ? 'FULL' : 'PARTIAL'}) by ${currentUser.name}: ${totalReturnQty} unit(s), Refund ${finalRefundAmount} - ${cleanReason}]`;
+      const updatedSales = [...sales];
+      updatedSales[saleIndex] = isFullReturn
+        ? {
+            ...targetSale,
+            status: 'VOIDED' as const,
+            voidReason: `Full Sale Return ${returnNumber}: ${cleanReason}`,
+            voidedAt: nowIso,
+            voidedBy: currentUser.name,
+            notes: `${targetSale.notes || ''}${returnNote}`,
+          }
+        : {
+            ...targetSale,
+            items: remainingSaleItems,
+            subtotal: remainingSubtotal,
+            discount: newOrderDiscount,
+            total: newTotal,
+            costOfGoods: Number(remainingCost.toFixed(2)),
+            grossProfit: newGrossProfit,
+            amountReceived: newTotal,
+            notes: `${targetSale.notes || ''}${returnNote}`,
+          };
+      db.saveSales(updatedSales);
+    }
+
+    if (!reconciled.reconciledReturn) {
+      db.saveSaleReturns([saleReturn, ...db.getSaleReturns()]);
+    }
+
+    db.addAuditLog({
+      id: generateUUID(),
+      userId: currentUser.id,
+      userName: currentUser.name,
+      action: 'SALE_RETURN',
+      details: `${isFullReturn ? 'Full' : 'Partial'} sale return ${returnNumber} on receipt #${targetSale.receiptNumber} (${totalReturnQty} unit(s) restocked, refund ${finalRefundAmount}). Reason: ${cleanReason}`,
+      entityType: 'SALE',
+      entityId: targetSale.id,
+      shopId: targetSale.shopId,
+      timestamp: nowIso,
+    });
+
+    return { success: true, saleReturn };
+  }
+
+  /**
+   * Query sales returns scoped to the current user's permissions.
+   */
+  public static getSaleReturns(
+    options: {
+      shopId?: string;
+      returnType?: 'ALL' | 'FULL' | 'PARTIAL';
+      search?: string;
+      startDate?: string;
+      endDate?: string;
+    },
+    currentUser: User
+  ): SaleReturn[] {
+    let returns = db.getSaleReturns() || [];
+    if (!Array.isArray(returns)) return [];
+
+    const platformAdmin = isPlatformAdmin(currentUser);
+    const shopAdmin = isShopAdmin(currentUser);
+    const canManageTeamSales =
+      platformAdmin ||
+      shopAdmin ||
+      Boolean(currentUser.permissions?.canEditSales) ||
+      Boolean(currentUser.permissions?.canDeleteSales);
+
+    if (!canManageTeamSales) {
+      returns = returns.filter(
+        r => r.sellerId === currentUser.id || r.returnedByUserId === currentUser.id
+      );
+    } else if (!platformAdmin) {
+      const managedIds = getShopAdminShopIds(currentUser);
+      const allowedShopIds = managedIds.length > 0 ? managedIds : currentUser.assignedShopIds || [];
+      returns = returns.filter(r => allowedShopIds.includes(r.shopId));
+    }
+
+    if (options.shopId && options.shopId !== 'ALL') {
+      returns = returns.filter(r => r.shopId === options.shopId);
+    }
+
+    if (options.returnType && options.returnType !== 'ALL') {
+      returns = returns.filter(r => r.returnType === options.returnType);
+    }
+
+    if (options.startDate) {
+      const s = options.startDate.trim();
+      returns = returns.filter(r => (r.returnDate || r.createdAt.slice(0, 10)) >= s);
+    }
+    if (options.endDate) {
+      const e = options.endDate.trim();
+      returns = returns.filter(r => (r.returnDate || r.createdAt.slice(0, 10)) <= e);
+    }
+
+    if (options.search && options.search.trim()) {
+      const q = options.search.toLowerCase().trim();
+      returns = returns.filter(
+        r =>
+          (r.returnNumber || '').toLowerCase().includes(q) ||
+          (r.receiptNumber || '').toLowerCase().includes(q) ||
+          (r.shopName || '').toLowerCase().includes(q) ||
+          (r.sellerName || '').toLowerCase().includes(q) ||
+          (r.returnedByName || '').toLowerCase().includes(q) ||
+          (r.reason || '').toLowerCase().includes(q) ||
+          (r.items || []).some(
+            i =>
+              (i.productName || '').toLowerCase().includes(q) ||
+              (i.sku || '').toLowerCase().includes(q)
+          )
+      );
+    }
+
+    return [...returns].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
   }
 
   /**

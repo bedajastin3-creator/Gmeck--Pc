@@ -91,7 +91,11 @@ export const Sidebar: React.FC = () => {
 
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     shops: activeTab === 'shops',
-    sell: activeTab === 'new_sale' || activeTab === 'sales' || activeTab === 'my_sales',
+    sell:
+      activeTab === 'new_sale' ||
+      activeTab === 'sales' ||
+      activeTab === 'sales_returns' ||
+      activeTab === 'my_sales',
     stores: activeTab === 'stores',
     inventory: activeTab === 'inventory',
     purchases: activeTab === 'purchases',
@@ -101,7 +105,12 @@ export const Sidebar: React.FC = () => {
   });
 
   useEffect(() => {
-    if (activeTab === 'new_sale' || activeTab === 'sales' || activeTab === 'my_sales') {
+    if (
+      activeTab === 'new_sale' ||
+      activeTab === 'sales' ||
+      activeTab === 'sales_returns' ||
+      activeTab === 'my_sales'
+    ) {
       setExpandedGroups(prev => ({ ...prev, sell: true }));
     } else if (
       activeTab === 'shops' ||
@@ -170,6 +179,9 @@ export const Sidebar: React.FC = () => {
       managedShopIds.includes(t.destShopId)
   ).length;
   const accessibleReturnsCount = (dbState.purchaseReturns || []).filter(
+    r => !scopedShopIds || scopedShopIds.length === 0 || scopedShopIds.includes(r.shopId)
+  ).length;
+  const accessibleSaleReturnsCount = (dbState.saleReturns || []).filter(
     r => !scopedShopIds || scopedShopIds.length === 0 || scopedShopIds.includes(r.shopId)
   ).length;
 
@@ -329,6 +341,13 @@ export const Sidebar: React.FC = () => {
           label: 'All Sales Reports',
           icon: History,
           iconColor: 'text-indigo-400',
+        },
+        {
+          id: 'sales_returns',
+          label: 'Sales Return List',
+          icon: RotateCcw,
+          iconColor: 'text-amber-400',
+          badge: accessibleSaleReturnsCount || undefined,
         },
       ],
     },
@@ -529,6 +548,7 @@ export const Sidebar: React.FC = () => {
               item.id === 'sell'
                 ? activeTab === 'new_sale' ||
                   activeTab === 'sales' ||
+                  activeTab === 'sales_returns' ||
                   (!showAdminMenu && activeTab === 'my_sales')
                 : activeTab === item.id;
             const hasChildren = Boolean(item.children && item.children.length > 0);

@@ -56,6 +56,7 @@ const OP_ORDER: Record<string, number> = {
   CREATE_SALE: 5,
   UPDATE_SALE: 5,
   VOID_SALE: 5,
+  CREATE_SALE_RETURN: 5,
   CREATE_SALE_EDIT_REQUEST: 5,
   REVIEW_SALE_EDIT_REQUEST: 5,
   CREATE_EXPENSE: 5,
@@ -324,6 +325,131 @@ export class SyncService {
       }
 
       return { reconciledProducts, reconciledPurchase, reconciledMovements };
+    });
+  }
+
+  /**
+   * Reconcile authoritative Cloudflare D1 snapshots returned by CREATE_SALE_RETURN
+   * directly into MemoryDatabase so stock, sale, movements, and return history match D1 immediately.
+   */
+  public static reconcileSaleReturnPushResult(pushResults: any[] | any | undefined): {
+    reconciledProducts: boolean;
+    reconciledSale: boolean;
+    reconciledMovements: boolean;
+    reconciledReturn: boolean;
+  } {
+    const list = Array.isArray(pushResults)
+      ? pushResults.filter(Boolean)
+      : pushResults
+        ? [pushResults]
+        : [];
+
+    if (list.length === 0) {
+      return {
+        reconciledProducts: false,
+        reconciledSale: false,
+        reconciledMovements: false,
+        reconciledReturn: false,
+      };
+    }
+
+    const syncedProducts: any[] = [];
+    const syncedSales: any[] = [];
+    const syncedSaleItems: any[] = [];
+    const syncedMovements: any[] = [];
+    const syncedSaleReturns: any[] = [];
+    const syncedSaleReturnItems: any[] = [];
+
+    for (const item of list) {
+      if (Array.isArray(item.syncedProducts) && item.syncedProducts.length > 0) {
+        syncedProducts.push(...item.syncedProducts);
+      }
+      if (item.syncedSale && item.syncedSale.id) {
+        syncedSales.push(item.syncedSale);
+      }
+      if (Array.isArray(item.syncedSaleItems) && item.syncedSaleItems.length > 0) {
+        syncedSaleItems.push(...item.syncedSaleItems);
+      }
+      if (Array.isArray(item.syncedMovements) && item.syncedMovements.length > 0) {
+        syncedMovements.push(...item.syncedMovements);
+      }
+      if (item.syncedSaleReturn && item.syncedSaleReturn.id) {
+        syncedSaleReturns.push(item.syncedSaleReturn);
+      }
+      if (Array.isArray(item.syncedSaleReturnItems) && item.syncedSaleReturnItems.length > 0) {
+        syncedSaleReturnItems.push(...item.syncedSaleReturnItems);
+      }
+    }
+
+    return db.runBatch(() => {
+      let reconciledProducts = false;
+      if (syncedProducts.length > 0) {
+        this.applyCloudData({ products: syncedProducts }, false);
+        reconciledProducts = true;
+      }
+
+      let reconciledSale = false;
+      if (syncedSales.length > 0) {
+        this.applyCloudData(
+          {
+            sales: syncedSales,
+            saleItems: syncedSaleItems,
+          },
+          false
+        );
+        reconciledSale = true;
+      }
+
+      let reconciledMovements = false;
+      if (syncedMovements.length > 0) {
+        const existingMovements = [...db.getMovements()];
+        const movMap = new Map(existingMovements.map(m => [m.id, m]));
+        for (const raw of syncedMovements) {
+          if (!raw?.id) continue;
+          movMap.set(raw.id, {
+            id: raw.id,
+            shopId: raw.shopId ?? raw.shop_id ?? '',
+            shopName: raw.shopName ?? raw.shop_name ?? '',
+            storeId: (raw.storeId ?? raw.store_id) || undefined,
+            productId: raw.productId ?? raw.product_id ?? '',
+            productName: raw.productName ?? raw.product_name ?? '',
+            previousQty: Number(raw.previousQty ?? raw.previous_qty ?? 0),
+            changeQty: Number(raw.changeQty ?? raw.change_qty ?? 0),
+            newQty: Number(raw.newQty ?? raw.new_qty ?? 0),
+            type: raw.type,
+            reason: raw.reason ?? '',
+            costValue:
+              raw.costValue !== undefined && raw.costValue !== null
+                ? Number(raw.costValue)
+                : raw.cost_value !== undefined && raw.cost_value !== null
+                  ? Number(raw.cost_value)
+                  : undefined,
+            referenceId: raw.referenceId ?? raw.reference_id ?? undefined,
+            userId: raw.userId ?? raw.user_id ?? '',
+            userName: raw.userName ?? raw.user_name ?? '',
+            createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
+          });
+        }
+        const nextMovements = Array.from(movMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        db.saveMovements(nextMovements);
+        reconciledMovements = true;
+      }
+
+      let reconciledReturn = false;
+      if (syncedSaleReturns.length > 0) {
+        this.applyCloudData(
+          {
+            saleReturns: syncedSaleReturns,
+            saleReturnItems: syncedSaleReturnItems,
+          },
+          false
+        );
+        reconciledReturn = true;
+      }
+
+      return { reconciledProducts, reconciledSale, reconciledMovements, reconciledReturn };
     });
   }
 
@@ -902,6 +1028,9 @@ export class SyncService {
           amountReceived: Number(cloudSale.amount_received ?? 0),
           change: Number(cloudSale.change ?? 0),
           status: cloudSale.status,
+          voidReason: cloudSale.void_reason ?? existingSale?.voidReason ?? undefined,
+          voidedAt: cloudSale.voided_at ?? existingSale?.voidedAt ?? undefined,
+          voidedBy: cloudSale.voided_by ?? existingSale?.voidedBy ?? undefined,
           notes: cloudSale.notes,
           createdAt: cloudSale.created_at,
           // Accounting date used for period filtering & totals.
@@ -1033,6 +1162,67 @@ export class SyncService {
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       );
       db.savePurchaseReturns(mergedReturns);
+    }
+
+    // Apply sale returns
+    if (Array.isArray(cloudData.saleReturns)) {
+      const mergedSaleReturns = isFullPull ? [] : [...db.getSaleReturns()];
+
+      cloudData.saleReturns.forEach((cloudRet: any) => {
+        if (!cloudRet?.id) return;
+        const index = mergedSaleReturns.findIndex(r => r.id === cloudRet.id);
+
+        const returnItems = (cloudData.saleReturnItems || [])
+          .filter((item: any) => item.return_id === cloudRet.id)
+          .map((item: any) => ({
+            id: item.id,
+            saleItemId: item.sale_item_id || undefined,
+            productId: item.product_id,
+            productName: item.product_name || 'Product',
+            sku: item.sku || undefined,
+            originalQty: Number(item.original_qty) || 0,
+            returnQty: Number(item.return_qty) || 0,
+            remainingQty: Number(item.remaining_qty) || 0,
+            unitPrice: Number(item.unit_price) || 0,
+            purchasePrice: Number(item.purchase_price) || 0,
+            discountShare: Number(item.discount_share) || 0,
+            returnTotal: Number(item.return_total) || 0,
+          }));
+
+        const returnData = {
+          id: cloudRet.id,
+          returnNumber: cloudRet.return_number,
+          saleId: cloudRet.sale_id,
+          receiptNumber: cloudRet.receipt_number || '',
+          shopId: cloudRet.shop_id,
+          shopName: cloudRet.shop_name || undefined,
+          sellerId: cloudRet.seller_id || undefined,
+          sellerName: cloudRet.seller_name || undefined,
+          returnType: (cloudRet.return_type === 'FULL' ? 'FULL' : 'PARTIAL') as 'FULL' | 'PARTIAL',
+          paymentMethod: cloudRet.payment_method || undefined,
+          items: returnItems,
+          totalReturnQty: Number(cloudRet.total_return_qty) || 0,
+          totalReturnAmount: Number(cloudRet.total_return_amount) || 0,
+          totalCostValue: Number(cloudRet.total_cost_value) || 0,
+          totalProfitReversed: Number(cloudRet.total_profit_reversed) || 0,
+          reason: cloudRet.reason || '',
+          returnedByUserId: cloudRet.returned_by_user_id || 'system',
+          returnedByName: cloudRet.returned_by_name || 'Admin',
+          returnDate: cloudRet.return_date || String(cloudRet.created_at || '').slice(0, 10),
+          createdAt: cloudRet.created_at,
+        };
+
+        if (index === -1) {
+          mergedSaleReturns.push(returnData);
+        } else {
+          mergedSaleReturns[index] = { ...mergedSaleReturns[index], ...returnData };
+        }
+      });
+
+      mergedSaleReturns.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      db.saveSaleReturns(mergedSaleReturns);
     }
 
     // Apply expenses

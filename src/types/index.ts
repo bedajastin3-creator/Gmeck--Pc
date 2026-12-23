@@ -251,6 +251,46 @@ export interface Sale {
   items: SaleItem[];
 }
 
+export type SaleReturnType = 'FULL' | 'PARTIAL';
+
+export interface SaleReturnItem {
+  id: string;
+  saleItemId?: string;
+  productId: string;
+  productName: string;
+  sku?: string;
+  originalQty: number;
+  returnQty: number;
+  remainingQty: number;
+  unitPrice: number;
+  purchasePrice: number;
+  discountShare?: number;
+  returnTotal: number;
+}
+
+export interface SaleReturn {
+  id: string;
+  returnNumber: string;
+  saleId: string;
+  receiptNumber: string;
+  shopId: string;
+  shopName?: string;
+  sellerId?: string;
+  sellerName?: string;
+  returnType: SaleReturnType;
+  paymentMethod?: PaymentMethod;
+  items: SaleReturnItem[];
+  totalReturnQty: number;
+  totalReturnAmount: number;
+  totalCostValue: number;
+  totalProfitReversed: number;
+  reason: string;
+  returnedByUserId: string;
+  returnedByName: string;
+  returnDate: string;
+  createdAt: string;
+}
+
 // ==========================================
 // SALE EDIT REQUEST (APPROVAL WORKFLOW)
 // ==========================================
@@ -559,6 +599,7 @@ export type SyncOperation =
   | 'CREATE_SALE'
   | 'UPDATE_SALE'
   | 'VOID_SALE'
+  | 'CREATE_SALE_RETURN'
   | 'CREATE_PURCHASE'
   | 'UPDATE_PURCHASE'
   | 'DELETE_PURCHASE'

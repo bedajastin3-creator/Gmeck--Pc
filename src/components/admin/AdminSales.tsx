@@ -19,12 +19,14 @@ import {
   ChevronDown,
   Loader2,
   Package,
+  Minus,
+  Plus,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SalesService, CartItemInput } from '../../services/salesService';
 import { CloudflareApi } from '../../services/cloudflareApi';
 import { db } from '../../db/storage';
-import { Product, Sale, SaleEditRequest } from '../../types';
+import { PaymentMethod, Product, Sale, SaleEditRequest } from '../../types';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import {
   downloadSaleEditsReportPdf,
@@ -143,7 +145,7 @@ const getMonthWeekMeta = (
 };
 
 export const AdminSales: React.FC = () => {
-  const { currentUser, showReceipt, dbState, addToast, pullLatestNow } = useApp();
+  const { currentUser, showReceipt, dbState, addToast, pullLatestNow, setActiveTab } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCurrentPeriodOnly, setSearchCurrentPeriodOnly] = useState(false);
   const [sellerFilter, setSellerFilter] = useState('ALL');
@@ -216,6 +218,14 @@ export const AdminSales: React.FC = () => {
   const [voidReason, setVoidReason] = useState('');
   const [isVoiding, setIsVoiding] = useState(false);
 
+  // Return Dialog (Full Sale or Single-Unit / Partial Return)
+  const [returningSale, setReturningSale] = useState<Sale | null>(null);
+  const [returnMode, setReturnMode] = useState<'ALL' | 'PARTIAL'>('ALL');
+  const [returnQtyMap, setReturnQtyMap] = useState<Record<string, string>>({});
+  const [returnReason, setReturnReason] = useState('');
+  const [returnPaymentMethod, setReturnPaymentMethod] = useState<PaymentMethod>('CASH');
+  const [isProcessingReturn, setIsProcessingReturn] = useState(false);
+
   // Edit Dialog — now includes editable sale date
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [editItems, setEditItems] = useState<CartItemInput[]>([]);
@@ -280,7 +290,12 @@ export const AdminSales: React.FC = () => {
   const managedShopIds = getShopAdminShopIds(currentUser);
   const canEditSale = hasAdminAccess(currentUser) || currentUser.permissions?.canEditSales;
   const canVoidSale = hasAdminAccess(currentUser) || currentUser.permissions?.canDeleteSales;
+  const canReturnSale =
+    hasAdminAccess(currentUser) ||
+    currentUser.permissions?.canDeleteSales ||
+    currentUser.permissions?.canEditSales;
   const isAdmin = hasAdminAccess(currentUser);
+  const scopedSaleReturnsCount = SalesService.getSaleReturns({}, currentUser).length;
 
   const refreshEditRequests = async () => {
     setIsRefreshing(true);
@@ -688,6 +703,192 @@ export const AdminSales: React.FC = () => {
         type: 'error',
         title: 'Void Failed',
         description: res.error || 'Could not void transaction.',
+      });
+    }
+  };
+
+  const openReturnSale = (sale: Sale) => {
+    setReturningSale(sale);
+    setReturnMode('ALL');
+    const initialMap: Record<string, string> = {};
+    for (const item of sale.items || []) {
+      initialMap[item.id] = String(item.quantity);
+    }
+    setReturnQtyMap(initialMap);
+    setReturnReason('');
+    setReturnPaymentMethod(sale.paymentMethod || 'CASH');
+  };
+
+  const switchReturnMode = (mode: 'ALL' | 'PARTIAL') => {
+    if (!returningSale) return;
+    setReturnMode(mode);
+    const nextMap: Record<string, string> = {};
+    for (const item of returningSale.items || []) {
+      nextMap[item.id] = mode === 'ALL' ? String(item.quantity) : '0';
+    }
+    setReturnQtyMap(nextMap);
+  };
+
+  const setItemReturnQty = (saleItemId: string, maxQty: number, nextRaw: string) => {
+    if (nextRaw === '') {
+      setReturnQtyMap(prev => ({ ...prev, [saleItemId]: '' }));
+      return;
+    }
+    const parsed = Number(nextRaw);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.max(0, Math.min(maxQty, Number(parsed.toFixed(4))));
+    setReturnQtyMap(prev => ({ ...prev, [saleItemId]: String(clamped) }));
+  };
+
+  const stepItemReturnQty = (saleItemId: string, maxQty: number, delta: number) => {
+    const current = Number(returnQtyMap[saleItemId] || 0);
+    const next = Math.max(0, Math.min(maxQty, Number((current + delta).toFixed(4))));
+    setReturnQtyMap(prev => ({ ...prev, [saleItemId]: String(next) }));
+  };
+
+  const returnPreview = (() => {
+    if (!returningSale) {
+      return {
+        selectedUnits: 0,
+        selectedItemsCount: 0,
+        refundAmount: 0,
+        profitReversed: 0,
+        remainingTotal: 0,
+        isFullReturn: false,
+        selections: [] as Array<{ saleItemId: string; productId: string; returnQty: number }>,
+      };
+    }
+
+    const items = returningSale.items || [];
+    let selectedUnits = 0;
+    let selectedItemsCount = 0;
+    let remainingSubtotal = 0;
+    let remainingCost = 0;
+    let hasRemaining = false;
+    const selections: Array<{ saleItemId: string; productId: string; returnQty: number }> = [];
+
+    for (const item of items) {
+      const origQty = Number(item.quantity || 0);
+      const rawQty = returnMode === 'ALL' ? origQty : Number(returnQtyMap[item.id] || 0);
+      const retQty = Number.isFinite(rawQty) ? Math.max(0, Math.min(origQty, Number(rawQty.toFixed(4)))) : 0;
+      const remQty = Math.max(0, Number((origQty - retQty).toFixed(4)));
+      const origDiscount = Number(item.discount || 0);
+
+      if (retQty > 0) {
+        selectedUnits = Number((selectedUnits + retQty).toFixed(4));
+        selectedItemsCount += 1;
+        selections.push({
+          saleItemId: item.id,
+          productId: item.productId,
+          returnQty: retQty,
+        });
+      }
+
+      if (remQty > 0.0001) {
+        hasRemaining = true;
+        const remDiscount = origQty > 0 ? Number(((origDiscount * remQty) / origQty).toFixed(2)) : 0;
+        const remTotal = Math.max(0, Number((remQty * Number(item.unitPrice || 0) - remDiscount).toFixed(2)));
+        remainingSubtotal = Number((remainingSubtotal + remTotal).toFixed(2));
+        remainingCost = Number((remainingCost + remQty * Number(item.purchasePrice || 0)).toFixed(2));
+      }
+    }
+
+    const isFullReturn = selectedItemsCount > 0 && !hasRemaining;
+    const oldSubtotal = Number(returningSale.subtotal || 0);
+    const oldOrderDiscount = Number(returningSale.discount || 0);
+    const oldTotal = Number(returningSale.total || 0);
+    const oldGrossProfit = Number(returningSale.grossProfit || 0);
+
+    if (selectedItemsCount === 0) {
+      return {
+        selectedUnits: 0,
+        selectedItemsCount: 0,
+        refundAmount: 0,
+        profitReversed: 0,
+        remainingTotal: oldTotal,
+        isFullReturn: false,
+        selections,
+      };
+    }
+
+    if (isFullReturn) {
+      return {
+        selectedUnits,
+        selectedItemsCount,
+        refundAmount: Number(oldTotal.toFixed(2)),
+        profitReversed: Number(oldGrossProfit.toFixed(2)),
+        remainingTotal: 0,
+        isFullReturn: true,
+        selections,
+      };
+    }
+
+    const newOrderDiscount =
+      oldSubtotal > 0
+        ? Math.min(remainingSubtotal, Number(((oldOrderDiscount * remainingSubtotal) / oldSubtotal).toFixed(2)))
+        : 0;
+    const remainingTotal = Number(Math.max(0, remainingSubtotal - newOrderDiscount).toFixed(2));
+    const newGrossProfit = Number((remainingTotal - remainingCost).toFixed(2));
+    return {
+      selectedUnits,
+      selectedItemsCount,
+      refundAmount: Number(Math.max(0, oldTotal - remainingTotal).toFixed(2)),
+      profitReversed: Number((oldGrossProfit - newGrossProfit).toFixed(2)),
+      remainingTotal,
+      isFullReturn: false,
+      selections,
+    };
+  })();
+
+  const handleConfirmReturn = async () => {
+    if (!returningSale || !currentUser || isProcessingReturn) return;
+    if (returnPreview.selections.length === 0 || returnPreview.selectedUnits <= 0) {
+      addToast({
+        type: 'warning',
+        title: 'No Items Selected',
+        description: 'Select at least one product unit to return.',
+      });
+      return;
+    }
+    if (!returnReason.trim()) {
+      addToast({
+        type: 'warning',
+        title: 'Reason Required',
+        description: 'Please enter a reason for this sales return.',
+      });
+      return;
+    }
+
+    setIsProcessingReturn(true);
+    const res = await SalesService.returnSaleItems(
+      {
+        saleId: returningSale.id,
+        selections: returnPreview.selections,
+        reason: returnReason.trim(),
+        paymentMethod: returnPaymentMethod,
+      },
+      currentUser
+    );
+    setIsProcessingReturn(false);
+
+    if (res.success && res.saleReturn) {
+      const ret = res.saleReturn;
+      addToast({
+        type: 'success',
+        title:
+          ret.returnType === 'FULL'
+            ? 'Full Sale Returned & Restocked'
+            : 'Product Unit Returned & Restocked',
+        description: `${ret.returnNumber}: +${ret.totalReturnQty} unit(s) returned to stock. Refund: ${formatCurrency(ret.totalReturnAmount, settings.currencySymbol)}.`,
+      });
+      setReturningSale(null);
+      setReturnReason('');
+      setReturnQtyMap({});
+    } else {
+      addToast({
+        type: 'error',
+        title: 'Return Failed',
+        description: res.error || 'Could not process sales return.',
       });
     }
   };
@@ -1607,17 +1808,31 @@ export const AdminSales: React.FC = () => {
               Audit store sales, filter by cashier or payment gateway, and manage voiding
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowEditListPage(true)}
-            className="shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl bg-violet-600/20 hover:bg-violet-600 text-violet-300 hover:text-white border border-violet-500/40 text-xs font-semibold transition active:scale-95"
-          >
-            <ClipboardList className="w-3.5 h-3.5" />
-            <span>Edit List</span>
-            <span className="px-1.5 py-0.5 rounded-full bg-violet-500/30 text-[10px] font-bold">
-              {handledEditRequests.length}
-            </span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            <button
+              type="button"
+              id="sales-open-return-list-btn"
+              onClick={() => setActiveTab('sales_returns')}
+              className="shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-500/40 text-xs font-semibold transition active:scale-95"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Return List</span>
+              <span className="px-1.5 py-0.5 rounded-full bg-amber-500/25 text-[10px] font-bold">
+                {scopedSaleReturnsCount}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowEditListPage(true)}
+              className="shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl bg-violet-600/20 hover:bg-violet-600 text-violet-300 hover:text-white border border-violet-500/40 text-xs font-semibold transition active:scale-95"
+            >
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span>Edit List</span>
+              <span className="px-1.5 py-0.5 rounded-full bg-violet-500/30 text-[10px] font-bold">
+                {handledEditRequests.length}
+              </span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
@@ -2302,10 +2517,10 @@ export const AdminSales: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800/60">
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-800/60">
                     <button
                       onClick={() => showReceipt(sale)}
-                      className="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 text-[11px] font-semibold transition"
+                      className="flex-1 min-w-[70px] py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-200 text-[11px] font-semibold transition"
                     >
                       Receipt
                     </button>
@@ -2313,10 +2528,20 @@ export const AdminSales: React.FC = () => {
                     {!isVoided && canEditSale && (
                       <button
                         onClick={() => openEditSale(sale)}
-                        className="flex-1 flex items-center justify-center gap-1 py-2 rounded-lg bg-blue-500/15 hover:bg-blue-600 active:bg-blue-700 text-blue-300 hover:text-white text-[11px] font-semibold border border-blue-500/30 transition"
+                        className="flex-1 min-w-[65px] flex items-center justify-center gap-1 py-2 rounded-lg bg-blue-500/15 hover:bg-blue-600 active:bg-blue-700 text-blue-300 hover:text-white text-[11px] font-semibold border border-blue-500/30 transition"
                       >
                         <Pencil className="w-3 h-3" />
                         Edit
+                      </button>
+                    )}
+
+                    {!isVoided && canReturnSale && (
+                      <button
+                        onClick={() => openReturnSale(sale)}
+                        className="flex-1 min-w-[72px] flex items-center justify-center gap-1 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500 active:bg-amber-600 text-amber-300 hover:text-slate-950 text-[11px] font-semibold border border-amber-500/35 transition"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Return
                       </button>
                     )}
 
@@ -2326,7 +2551,7 @@ export const AdminSales: React.FC = () => {
                           setVoidingSale(sale);
                           setVoidReason('');
                         }}
-                        className="flex-1 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-600 active:bg-rose-700 text-rose-300 hover:text-white text-[11px] font-semibold border border-rose-500/30 transition"
+                        className="flex-1 min-w-[60px] py-2 rounded-lg bg-rose-500/15 hover:bg-rose-600 active:bg-rose-700 text-rose-300 hover:text-white text-[11px] font-semibold border border-rose-500/30 transition"
                       >
                         Void
                       </button>
@@ -2436,6 +2661,15 @@ export const AdminSales: React.FC = () => {
                                   >
                                     <Pencil className="w-3 h-3 inline mr-0.5" />
                                     Edit
+                                  </button>
+                                )}
+                                {canReturnSale && (
+                                  <button
+                                    onClick={() => openReturnSale(sale)}
+                                    className="px-2 py-1.5 rounded bg-amber-500/15 hover:bg-amber-500 hover:text-slate-950 text-amber-300 text-[11px] font-semibold border border-amber-500/35 transition"
+                                  >
+                                    <RotateCcw className="w-3 h-3 inline mr-0.5" />
+                                    Return
                                   </button>
                                 )}
                                 {canVoidSale && (
@@ -2856,6 +3090,347 @@ export const AdminSales: React.FC = () => {
                 className="px-4 py-2.5 rounded-lg bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
               >
                 {isEditing ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Return Sale Modal (Full Sale or Single-Unit / Partial Return) */}
+      {returningSale && canReturnSale && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm sm:p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-t-2xl sm:rounded-2xl max-w-2xl w-full p-4 sm:p-6 shadow-2xl max-h-[95vh] overflow-y-auto my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/30 shrink-0">
+                  <RotateCcw className="w-4 h-4 text-amber-400" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                    Return Sale #{returningSale.receiptNumber}
+                  </h3>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    {returningSale.shopName || 'Shop'} • Original Total:{' '}
+                    <span className="font-mono text-white font-semibold">
+                      {formatCurrency(returningSale.total, settings.currencySymbol)}
+                    </span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReturningSale(null)}
+                className="text-slate-400 hover:text-white p-1 shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Mode Selector: Return All Sale vs Single Unit / Partial Product */}
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              <button
+                type="button"
+                id="sale-return-mode-all"
+                onClick={() => switchReturnMode('ALL')}
+                className={`p-3 rounded-xl border text-left transition ${
+                  returnMode === 'ALL'
+                    ? 'bg-amber-500/15 border-amber-500 text-white shadow-sm'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <div className="text-xs font-bold flex items-center gap-1.5">
+                  <RotateCcw className={`w-3.5 h-3.5 ${returnMode === 'ALL' ? 'text-amber-400' : 'text-slate-500'}`} />
+                  <span>Return All Sale</span>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Return every item and restock full receipt quantity
+                </p>
+              </button>
+
+              <button
+                type="button"
+                id="sale-return-mode-partial"
+                onClick={() => switchReturnMode('PARTIAL')}
+                className={`p-3 rounded-xl border text-left transition ${
+                  returnMode === 'PARTIAL'
+                    ? 'bg-amber-500/15 border-amber-500 text-white shadow-sm'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <div className="text-xs font-bold flex items-center gap-1.5">
+                  <Package className={`w-3.5 h-3.5 ${returnMode === 'PARTIAL' ? 'text-amber-400' : 'text-slate-500'}`} />
+                  <span>Single / Partial Unit</span>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Pick specific product(s) or quantity to return
+                </p>
+              </button>
+            </div>
+
+            {/* Product Items Selector */}
+            <div className="mb-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Products in Sale ({(returningSale.items || []).length})
+                </span>
+                {returnMode === 'PARTIAL' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleared: Record<string, string> = {};
+                      for (const item of returningSale.items || []) cleared[item.id] = '0';
+                      setReturnQtyMap(cleared);
+                    }}
+                    className="text-[10px] font-semibold text-slate-400 hover:text-white transition"
+                  >
+                    Clear quantities
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
+                {(returningSale.items || []).map(item => {
+                  const maxQty = Number(item.quantity || 0);
+                  const selectedQty =
+                    returnMode === 'ALL'
+                      ? maxQty
+                      : Number(returnQtyMap[item.id] ?? 0);
+                  const isSelected = selectedQty > 0;
+                  const origDiscount = Number(item.discount || 0);
+                  const lineRefund =
+                    maxQty > 0 && selectedQty > 0
+                      ? Math.max(
+                          0,
+                          Number(
+                            (
+                              selectedQty * Number(item.unitPrice || 0) -
+                              (origDiscount * selectedQty) / maxQty
+                            ).toFixed(2)
+                          )
+                        )
+                      : 0;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3 rounded-xl border transition ${
+                        isSelected
+                          ? 'bg-amber-500/5 border-amber-500/40'
+                          : 'bg-slate-950 border-slate-800'
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-white break-words">
+                            {item.productName}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                            Sold: <span className="text-blue-400 font-bold">{maxQty}</span> ×{' '}
+                            {formatCurrency(item.unitPrice, settings.currencySymbol)}
+                            {item.sku ? ` • ${item.sku}` : ''}
+                          </div>
+                        </div>
+
+                        {returnMode === 'ALL' ? (
+                          <div className="text-right shrink-0">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono font-bold text-emerald-300">
+                              +{maxQty} to stock
+                            </span>
+                            <div className="text-[11px] font-mono font-bold text-rose-300 mt-0.5">
+                              -{formatCurrency(lineRefund, settings.currencySymbol)}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReturnQtyMap(prev => ({
+                                    ...prev,
+                                    [item.id]: String(Math.min(1, maxQty)),
+                                  }))
+                                }
+                                className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-amber-300 border border-slate-700"
+                              >
+                                1
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReturnQtyMap(prev => ({
+                                    ...prev,
+                                    [item.id]: String(maxQty),
+                                  }))
+                                }
+                                className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-200 border border-slate-700"
+                              >
+                                All
+                              </button>
+                            </div>
+
+                            <div className="flex items-center gap-1 bg-slate-900 border border-slate-700 rounded-lg p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => stepItemReturnQty(item.id, maxQty, -1)}
+                                className="p-1.5 rounded hover:bg-slate-800 text-slate-300"
+                                aria-label="Decrease return quantity"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                min="0"
+                                max={maxQty}
+                                step="any"
+                                value={returnQtyMap[item.id] ?? '0'}
+                                onChange={e => setItemReturnQty(item.id, maxQty, e.target.value)}
+                                className="w-12 bg-transparent text-center font-mono text-xs font-bold text-white focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => stepItemReturnQty(item.id, maxQty, 1)}
+                                className="p-1.5 rounded hover:bg-slate-800 text-slate-300"
+                                aria-label="Increase return quantity"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      {returnMode === 'PARTIAL' && isSelected && (
+                        <div className="mt-2 pt-2 border-t border-slate-800/70 flex items-center justify-between text-[10px] font-mono">
+                          <span className="text-emerald-400 font-semibold">
+                            Restocks +{selectedQty} unit{selectedQty === 1 ? '' : 's'} (keeps{' '}
+                            {Math.max(0, Number((maxQty - selectedQty).toFixed(4)))})
+                          </span>
+                          <span className="text-rose-300 font-bold">
+                            Refund: {formatCurrency(lineRefund, settings.currencySymbol)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Refund Method & Reason */}
+            <div className="space-y-3 mb-4 text-xs">
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1">Refund Method</label>
+                <select
+                  value={returnPaymentMethod}
+                  onChange={e => setReturnPaymentMethod(e.target.value as PaymentMethod)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                >
+                  <option value="CASH">Cash</option>
+                  <option value="MOBILE_MONEY">Mobile Money</option>
+                  <option value="BANK">Bank</option>
+                  <option value="CARD">Card</option>
+                  <option value="OTHER">Other</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1">Return Reason *</label>
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {[
+                    'Customer changed mind',
+                    'Damaged / defective',
+                    'Wrong item sold',
+                    'Size / color exchange',
+                  ].map(preset => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setReturnReason(preset)}
+                      className={`px-2 py-1 rounded-md text-[10px] font-medium border transition ${
+                        returnReason === preset
+                          ? 'bg-amber-500/25 border-amber-500/50 text-amber-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <textarea
+                  rows={2}
+                  value={returnReason}
+                  onChange={e => setReturnReason(e.target.value)}
+                  placeholder="Enter reason for this return..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-white text-xs focus:outline-none focus:ring-1 focus:ring-amber-500"
+                />
+              </div>
+            </div>
+
+            {/* Live Impact Summary */}
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 mb-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Units Returning to Stock</span>
+                <span className="font-mono font-bold text-emerald-400">
+                  +{returnPreview.selectedUnits}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Refund Amount</span>
+                <span className="font-mono font-bold text-rose-400">
+                  {formatCurrency(returnPreview.refundAmount, settings.currencySymbol)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Profit Adjustment</span>
+                <span className="font-mono font-semibold text-sky-300">
+                  -{formatCurrency(returnPreview.profitReversed, settings.currencySymbol)}
+                </span>
+              </div>
+              <div className="pt-2 border-t border-slate-800 flex items-center justify-between">
+                <span className="text-slate-300 font-semibold">
+                  {returnPreview.isFullReturn ? 'Sale Status After Return' : 'Remaining Sale Total'}
+                </span>
+                {returnPreview.isFullReturn ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                    Fully Returned (Voided)
+                  </span>
+                ) : (
+                  <span className="font-mono font-bold text-white">
+                    {formatCurrency(returnPreview.remainingTotal, settings.currencySymbol)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setReturningSale(null)}
+                className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="confirm-sale-return-btn"
+                onClick={handleConfirmReturn}
+                disabled={isProcessingReturn || returnPreview.selectedUnits <= 0}
+                className="px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {isProcessingReturn ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Processing...
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {returnPreview.isFullReturn
+                      ? 'Confirm Full Return & Restock'
+                      : `Confirm Return (+${returnPreview.selectedUnits} Restock)`}
+                  </>
+                )}
               </button>
             </div>
           </div>

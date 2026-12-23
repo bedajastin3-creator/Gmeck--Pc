@@ -17,6 +17,7 @@ import {
   SaleEditRequest,
   StockTransfer,
   PurchaseReturn,
+  SaleReturn,
   CustomerRecord,
   ProductAuditLog,
 } from '../types';
@@ -41,6 +42,7 @@ export interface DatabaseState {
   saleEditRequests: SaleEditRequest[];
   stockTransfers: StockTransfer[];
   purchaseReturns: PurchaseReturn[];
+  saleReturns: SaleReturn[];
   customerRecords?: CustomerRecord[];
   productAuditLogs?: ProductAuditLog[];
 }
@@ -110,6 +112,7 @@ class MemoryDatabase {
       saleEditRequests: [],
       stockTransfers: [],
       purchaseReturns: [],
+      saleReturns: [],
       customerRecords: [],
       productAuditLogs: [],
     };
@@ -138,6 +141,7 @@ class MemoryDatabase {
       if (Array.isArray(cached.sales)) target.sales = cached.sales;
       if (Array.isArray(cached.purchases)) target.purchases = cached.purchases;
       if (Array.isArray(cached.purchaseReturns)) target.purchaseReturns = cached.purchaseReturns;
+      if (Array.isArray(cached.saleReturns)) target.saleReturns = cached.saleReturns;
       if (Array.isArray(cached.expenses)) target.expenses = cached.expenses;
       if (Array.isArray(cached.movements)) target.movements = cached.movements;
       if (cached.settings && typeof cached.settings === 'object') target.settings = cached.settings;
@@ -298,6 +302,17 @@ class MemoryDatabase {
   public savePurchaseReturns(returns: PurchaseReturn[]): void {
     if (!this.memoryCache) this.init();
     this.memoryCache!.purchaseReturns = returns;
+    this.notify();
+  }
+
+  // --- Sale Returns ---
+  public getSaleReturns(): SaleReturn[] {
+    return this.getState().saleReturns || [];
+  }
+
+  public saveSaleReturns(returns: SaleReturn[]): void {
+    if (!this.memoryCache) this.init();
+    this.memoryCache!.saleReturns = returns;
     this.notify();
   }
 
@@ -573,6 +588,7 @@ class MemoryDatabase {
         saleEditRequests: d.saleEditRequests || [],
         stockTransfers: d.stockTransfers || [],
         purchaseReturns: d.purchaseReturns || [],
+        saleReturns: d.saleReturns || [],
         customerRecords: d.customerRecords || [],
         productAuditLogs: d.productAuditLogs || [],
       };
@@ -673,6 +689,7 @@ class MemoryDatabase {
       saleEditRequests: [],
       stockTransfers: [],
       purchaseReturns: [],
+      saleReturns: [],
       customerRecords: [],
       productAuditLogs: [],
     };

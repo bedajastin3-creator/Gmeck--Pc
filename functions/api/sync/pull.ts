@@ -285,6 +285,34 @@ export async function onRequestGet(context: any) {
     }
 
     // ═══════════════════════════════════════════════════════
+    // SALE RETURNS
+    // ═══════════════════════════════════════════════════════
+    try {
+      const saleReturnsResult = hasSince
+        ? await env.DB.prepare(
+            'SELECT * FROM sale_returns WHERE created_at >= ? ORDER BY created_at DESC'
+          )
+            .bind(since)
+            .all()
+        : await env.DB.prepare('SELECT * FROM sale_returns ORDER BY created_at DESC').all();
+      state.saleReturns = saleReturnsResult.results || [];
+
+      const saleReturnItemsResult = hasSince
+        ? await env.DB.prepare(`
+            SELECT sri.* FROM sale_return_items sri
+            JOIN sale_returns sr ON sri.return_id = sr.id
+            WHERE sr.created_at >= ?
+          `)
+            .bind(since)
+            .all()
+        : await env.DB.prepare('SELECT * FROM sale_return_items').all();
+      state.saleReturnItems = saleReturnItemsResult.results || [];
+    } catch {
+      state.saleReturns = [];
+      state.saleReturnItems = [];
+    }
+
+    // ═══════════════════════════════════════════════════════
     // EXPENSES
     // ═══════════════════════════════════════════════════════
     try {
